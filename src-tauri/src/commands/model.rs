@@ -1,4 +1,4 @@
-//! ONNX model loading, layout detection inference, and model download commands.
+//! Layout model loading (onnx + ggml backends), inference, and model download.
 
 use image::{imageops::FilterType, DynamicImage};
 use models_cat::asynchronous::ModelsCat;
@@ -12,6 +12,12 @@ use super::{
     CachedInference, DetectionResponse, LayoutBox, ModelState, ModelDownloadProgress,
     TauriProgress,
 };
+use crate::ppdl_ffi::{PpdlBackend, PPDL_IMG_SIZE};
+use crate::settings_db::SettingsDb;
+
+pub(crate) const GGUF_MODEL_REPO: &str = "cjc1887415157/ppdoclayoutv3-ggml";
+pub(crate) const GGUF_MODEL_FILE: &str = "model-f32.gguf";
+pub(crate) const GGUF_MODEL_TARGET_NAME: &str = "PP-DocLayoutV3-f32.gguf";
 
 // ── Commands ───────────────────────────────────────────────────────────────
 
@@ -60,13 +66,49 @@ pub(crate) async fn load_model(
 }
 
 #[tauri::command]
+pub(crate) async fn load_ggml_model(
+    model_path: String,
+    state: State<'_, ModelState>,
+) -> Result<String, String> {
+    let resolved = resolve_model_path(&model_path);
+    if !resolved.exists() {
+        return Err(format!("Model file not found: {}", resolved.display()));
+    }
+
+    let resolved_clone = resolved.clone();
+    let backend = tauri::async_runtime::spawn_blocking(move || {
+        PpdlBackend::load_and_init(&resolved_clone)
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))??;
+
+    let msg = if backend.using_cuda {
+        "GGML 后端已加载（CUDA 加速）".to_string()
+    } else {
+        "GGML 后端已加载（GPU 不可用，回退 CPU，速度较慢）".to_string()
+    };
+    *state.ggml.lock().await = Some(backend);
+
+    // Backend switch invalidates every cached inference.
+    state.inference_cache.lock().unwrap().clear();
+    state.prefetch_tasks.lock().unwrap().clear();
+    state.response_cache.lock().unwrap().clear();
+
+    eprintln!("[model] ggml backend ready: {}", resolved.display());
+    Ok(msg)
+}
+
+#[tauri::command]
 pub(crate) async fn run_doclayout(
     file_path: String,
     score_threshold: Option<f32>,
     page_index: Option<u32>,
     state: State<'_, ModelState>,
+    db: State<'_, SettingsDb>,
 ) -> Result<DetectionResponse, String> {
     let threshold = score_threshold.unwrap_or(0.5).clamp(0.0, 1.0);
+    // ui.layoutBackend: "ggml" (default) or "onnx"; persisted by the frontend.
+    let use_ggml = db.get("ui.layoutBackend").ok().flatten().as_deref() != Some("onnx");
 
     // Check cache first
     {
@@ -75,6 +117,11 @@ pub(crate) async fn run_doclayout(
         let cache = state.inference_cache.lock().unwrap();
         if let Some(entry) = cache.get(&cache_key) {
             if let Some(ref pdu) = entry.preview_data_url {
+                eprintln!(
+                    "[layout] cache HIT {} p{} thr={:.2} backend={} boxes={} (skipping inference)",
+                    file_path, page_idx, threshold,
+                    if use_ggml { "ggml" } else { "onnx" }, entry.boxes.len()
+                );
                 let response = DetectionResponse {
                     width: entry.width,
                     height: entry.height,
@@ -110,10 +157,18 @@ pub(crate) async fn run_doclayout(
                 entry.preview_data_url,
             )
         } else {
-            let inferred_boxes = {
+            eprintln!(
+                "[layout] cache MISS {} p{} thr={:.2} -> running {} backend",
+                file_path, page_index, threshold, if use_ggml { "ggml" } else { "onnx" }
+            );
+            let inferred_boxes = if use_ggml {
+                let mut guard = state.ggml.lock().await;
+                let backend = guard.as_mut().ok_or("GGML model not loaded")?;
+                infer_layout_boxes_ggml(backend, &image, threshold, Some((file_path.as_str(), page_index)))?
+            } else {
                 let mut guard = state.session.lock().await;
                 let session = guard.as_mut().ok_or("Model not loaded")?;
-                infer_layout_boxes(session, &image, threshold)?
+                infer_layout_boxes_ctx(session, &image, threshold, Some((file_path.as_str(), page_index)))?
             };
 
             let width = image.width();
@@ -150,7 +205,9 @@ pub(crate) async fn run_doclayout(
             page_count,
             page_index,
             threshold,
+            use_ggml,
             state.session.clone(),
+            state.ggml.clone(),
             state.inference_cache.clone(),
             state.response_cache.clone(),
             state.prefetch_tasks.clone(),
@@ -208,14 +265,86 @@ pub(crate) async fn download_onnx_model(
     Ok(target_file.to_string_lossy().to_string())
 }
 
+/// Debug helper: drop every cached layout inference so the next run_doclayout
+/// recomputes from scratch.
+#[tauri::command]
+pub(crate) async fn clear_layout_cache(state: State<'_, ModelState>) -> Result<(), String> {
+    state.inference_cache.lock().unwrap().clear();
+    state.response_cache.lock().unwrap().clear();
+    state.prefetch_tasks.lock().unwrap().clear();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn download_ggml_model(
+    app: tauri::AppHandle,
+    target_dir: String,
+) -> Result<String, String> {
+    let target_path = resolve_model_path(&target_dir);
+    std::fs::create_dir_all(&target_path).map_err(|e| format!("无法创建目录: {e}"))?;
+
+    let repo = Repo::new_model(GGUF_MODEL_REPO);
+    let mc = ModelsCat::new(repo);
+    let progress = TauriProgress {
+        app: app.clone(),
+        model_type: "layout".to_string(),
+    };
+
+    mc.download_with_progress(GGUF_MODEL_FILE, progress)
+        .await
+        .map_err(|e| format!("下载失败: {e}"))?;
+
+    let cache_dir = mc.repo().cache_dir();
+    copy_from_cache(&cache_dir, GGUF_MODEL_FILE, &target_path)?;
+
+    // Normalize the file name to the app-facing default model path.
+    let target_file = target_path.join(GGUF_MODEL_TARGET_NAME);
+    let staged = target_path.join(GGUF_MODEL_FILE);
+    if staged != target_file {
+        if target_file.exists() {
+            std::fs::remove_file(&target_file).map_err(|e| format!("无法覆盖旧模型: {e}"))?;
+        }
+        std::fs::rename(&staged, &target_file).map_err(|e| format!("重命名失败: {e}"))?;
+    }
+
+    let _ = app.emit(
+        "model-download-progress",
+        ModelDownloadProgress {
+            model_type: "layout".to_string(),
+            filename: String::new(),
+            current: 0,
+            total: 0,
+            progress: 100.0,
+            status: "completed".to_string(),
+            message: "布局分析模型（GGML）下载完成".to_string(),
+        },
+    );
+
+    Ok(target_file.to_string_lossy().to_string())
+}
+
 // ── Internal helpers ───────────────────────────────────────────────────────
 
+/// Compatibility wrapper without log context (used by callers not yet
+/// migrated to per-page logging).
+#[allow(dead_code)]
 pub(crate) fn infer_layout_boxes(
     session: &mut Session,
     image: &DynamicImage,
     threshold: f32,
 ) -> Result<Vec<LayoutBox>, String> {
+    infer_layout_boxes_ctx(session, image, threshold, None)
+}
+
+pub(crate) fn infer_layout_boxes_ctx(
+    session: &mut Session,
+    image: &DynamicImage,
+    threshold: f32,
+    log_ctx: Option<(&str, u32)>,
+) -> Result<Vec<LayoutBox>, String> {
+    let t_all = std::time::Instant::now();
     let (input_blob, preprocess_shape, scale) = preprocess_image_doclayout(image);
+    let preprocess_ms = t_all.elapsed().as_secs_f64() * 1000.0;
 
     let inputs_names: Vec<String> = session
         .inputs()
@@ -237,6 +366,7 @@ pub(crate) fn infer_layout_boxes(
             inputs_names[2].as_str() => scale_tensor,
         ])
         .map_err(|e| e.to_string())?;
+    let session_ms = t_all.elapsed().as_secs_f64() * 1000.0 - preprocess_ms;
 
     let (shape, output_tensor) = outputs[0]
         .try_extract_tensor::<f32>()
@@ -262,11 +392,28 @@ pub(crate) fn infer_layout_boxes(
     }
 
     boxes.sort_by_key(|b| b.read_order);
+    let postprocess_ms = t_all.elapsed().as_secs_f64() * 1000.0 - preprocess_ms - session_ms;
+
+    let ctx = log_ctx
+        .map(|(f, p)| format!("{} p{}",
+            std::path::Path::new(f).file_name().and_then(|s| s.to_str()).unwrap_or(f), p))
+        .unwrap_or_else(|| "-".to_string());
+    let mut top = boxes.iter().cloned().collect::<Vec<_>>();
+    top.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+    let top_desc = top.iter().take(3)
+        .map(|b| format!("cls{}={:.3}", b.cls_id, b.score))
+        .collect::<Vec<_>>()
+        .join(" ");
+    eprintln!(
+        "[onnx] {} backend=ORT-CPU img={}x{} thr={:.2} | preprocess {:.1} ms | session {:.1} ms | post {:.2} ms | total {:.1} ms | dets {} conf, top: {}",
+        ctx, image.width(), image.height(), threshold, preprocess_ms, session_ms,
+        postprocess_ms, t_all.elapsed().as_secs_f64() * 1000.0,
+        boxes.len(), top_desc
+    );
     Ok(boxes)
 }
 
-fn preprocess_image_doclayout(image: &DynamicImage) -> (Array4<f32>, Array2<f32>, Array2<f32>) {
-    let orig_w = image.width() as f32;
+fn preprocess_image_doclayout(image: &DynamicImage) -> (Array4<f32>, Array2<f32>, Array2<f32>) {    let orig_w = image.width() as f32;
     let orig_h = image.height() as f32;
 
     let target_w = 800.0f32;
@@ -296,4 +443,81 @@ fn preprocess_image_doclayout(image: &DynamicImage) -> (Array4<f32>, Array2<f32>
     let scale = Array2::<f32>::from_shape_vec((1, 2), vec![scale_h, scale_w]).expect("valid shape");
 
     (input_blob, preprocess_shape, scale)
+}
+
+// ── ggml backend ───────────────────────────────────────────────────────────
+
+/// ggml-path inference: official preprocessing is resize-to-800×800 + /255
+/// (mean 0, std 1) — unlike the onnx path above, no ImageNet normalization.
+/// The C API restores box coordinates into the original image pixel space,
+/// matching what the onnx path produces.
+pub(crate) fn infer_layout_boxes_ggml(
+    backend: &mut PpdlBackend,
+    image: &DynamicImage,
+    threshold: f32,
+    log_ctx: Option<(&str, u32)>,
+) -> Result<Vec<LayoutBox>, String> {
+    let t_all = std::time::Instant::now();
+    let (input, ori_h, ori_w) = preprocess_image_ggml(image);
+    let preprocess_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+
+    let (dets, infer_ms) = backend.infer(&input, ori_h as i32, ori_w as i32)?;
+
+    let t_post = std::time::Instant::now();
+    let mut boxes = Vec::new();
+    for row in &dets {
+        if row[1] > threshold {
+            boxes.push(LayoutBox {
+                cls_id: row[0] as u32,
+                score: row[1],
+                xmin: row[2],
+                ymin: row[3],
+                xmax: row[4],
+                ymax: row[5],
+                read_order: row[6] as u32,
+            });
+        }
+    }
+    boxes.sort_by_key(|b| b.read_order);
+    let postprocess_ms = t_post.elapsed().as_secs_f64() * 1000.0;
+
+    // detailed per-inference log (stderr; visible in `pnpm tauri dev` console)
+    let mut top = dets.iter().cloned().collect::<Vec<_>>();
+    top.sort_by(|a, b| b[1].partial_cmp(&a[1]).unwrap());
+    let top_desc = top.iter().take(3)
+        .map(|r| format!("cls{}={:.3}", r[0] as u32, r[1]))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ctx = log_ctx
+        .map(|(f, p)| format!("{} p{}",
+            std::path::Path::new(f).file_name().and_then(|s| s.to_str()).unwrap_or(f), p))
+        .unwrap_or_else(|| "-".to_string());
+    eprintln!(
+        "[ggml] {} backend={} img={}x{} thr={:.2} | preprocess {:.1} ms | graph {:.1} ms | post {:.2} ms | total {:.1} ms | dets {} rows, {} conf, top: {}",
+        ctx, if backend.using_cuda { "CUDA" } else { "CPU" },
+        ori_w, ori_h, threshold, preprocess_ms, infer_ms, postprocess_ms,
+        t_all.elapsed().as_secs_f64() * 1000.0,
+        dets.len(), boxes.len(), top_desc
+    );
+    Ok(boxes)
+}
+
+fn preprocess_image_ggml(image: &DynamicImage) -> (Vec<f32>, u32, u32) {
+    let (ori_w, ori_h) = (image.width(), image.height());
+    let resized = image.resize_exact(
+        PPDL_IMG_SIZE as u32,
+        PPDL_IMG_SIZE as u32,
+        FilterType::Triangle,
+    );
+    let rgb = resized.to_rgb8();
+
+    let plane = PPDL_IMG_SIZE * PPDL_IMG_SIZE;
+    let mut blob = vec![0f32; 3 * plane];
+    for (x, y, pixel) in rgb.enumerate_pixels() {
+        let idx = y as usize * PPDL_IMG_SIZE + x as usize;
+        blob[idx] = pixel[0] as f32 / 255.0;
+        blob[plane + idx] = pixel[1] as f32 / 255.0;
+        blob[2 * plane + idx] = pixel[2] as f32 / 255.0;
+    }
+    (blob, ori_h, ori_w)
 }

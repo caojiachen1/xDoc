@@ -24,6 +24,9 @@ import {
 import { VENDOR_PRESETS, type LlmSettings } from "./SettingsDialog";
 
 const DEFAULT_LAYOUT_MODEL_PATH = "model/PP-DocLayoutV3.onnx";
+const DEFAULT_GGML_MODEL_PATH = "model/PP-DocLayoutV3-f32.gguf";
+
+type LayoutBackend = "ggml" | "onnx";
 
 interface DownloadProgress {
   model_type: string;
@@ -60,10 +63,15 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
   const [checking, setChecking] = useState(true);
 
   // Layout model
+  const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>(
+    () => (localStorage.getItem("xdoc.settings.layoutBackend") as LayoutBackend) || "ggml"
+  );
   const [layoutModelOk, setLayoutModelOk] = useState<boolean | null>(null);
   const [layoutDownload, setLayoutDownload] = useState<ModelDownloadState>({
     downloading: false, progress: 0, message: "", status: "idle",
   });
+
+  const layoutModelPath = layoutBackend === "ggml" ? DEFAULT_GGML_MODEL_PATH : DEFAULT_LAYOUT_MODEL_PATH;
 
   // Grobid assets
   const [grobidAssetsOk, setGrobidAssetsOk] = useState<boolean | null>(null);
@@ -148,7 +156,10 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
 
           if (p.model_type === "layout") {
             setLayoutDownload(state);
-            if (p.status === "completed") checkLayoutModel(DEFAULT_LAYOUT_MODEL_PATH);
+            if (p.status === "completed") {
+              const backend = (localStorage.getItem("xdoc.settings.layoutBackend") as LayoutBackend) || "ggml";
+              checkLayoutModel(backend === "ggml" ? DEFAULT_GGML_MODEL_PATH : DEFAULT_LAYOUT_MODEL_PATH);
+            }
           } else if (p.model_type === "ocr") {
             setOcrDownload(state);
             if (p.status === "completed") {
@@ -192,18 +203,33 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
 
   const runChecks = async () => {
     setChecking(true);
-    await checkLayoutModel(DEFAULT_LAYOUT_MODEL_PATH);
+    await checkLayoutModel(layoutBackend === "ggml" ? DEFAULT_GGML_MODEL_PATH : DEFAULT_LAYOUT_MODEL_PATH);
     await checkGrobidAssets();
     setChecking(false);
   };
 
   useEffect(() => { runChecks(); }, []);
 
+  const handleLayoutBackendChange = (backend: LayoutBackend) => {
+    setLayoutBackend(backend);
+    localStorage.setItem("xdoc.settings.layoutBackend", backend);
+    void invoke("db_set_setting", { key: "ui.layoutBackend", value: backend }).catch(() => {});
+    setLayoutModelOk(null);
+    setChecking(true);
+    checkLayoutModel(backend === "ggml" ? DEFAULT_GGML_MODEL_PATH : DEFAULT_LAYOUT_MODEL_PATH)
+      .finally(() => setChecking(false));
+  };
+
   const downloadLayoutModel = async () => {
     setLayoutDownload({ downloading: true, progress: 0, message: "准备下载...", status: "downloading" });
     try {
-      await invoke<string>("download_onnx_model", { targetDir: "model" });
-      localStorage.setItem("xdoc.settings.modelPath", DEFAULT_LAYOUT_MODEL_PATH);
+      if (layoutBackend === "ggml") {
+        await invoke<string>("download_ggml_model", { targetDir: "model" });
+        localStorage.setItem("xdoc.settings.ggmlModelPath", DEFAULT_GGML_MODEL_PATH);
+      } else {
+        await invoke<string>("download_onnx_model", { targetDir: "model" });
+        localStorage.setItem("xdoc.settings.modelPath", DEFAULT_LAYOUT_MODEL_PATH);
+      }
     } catch (e) {
       setLayoutDownload({ downloading: false, progress: 0, message: String(e), status: "error" });
     }
@@ -319,8 +345,29 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
                     </Button>
                   )}
                 </div>
+                <div>
+                  <Text size={100} weight="semibold">推理后端</Text>
+                  <Dropdown
+                    value={layoutBackend === "ggml" ? "GGML · GPU 加速（推荐）" : "ONNX · CPU 兼容"}
+                    selectedOptions={[layoutBackend]}
+                    onOptionSelect={(_, d) => {
+                      const v = d.optionValue as LayoutBackend;
+                      if (v) handleLayoutBackendChange(v);
+                    }}
+                    style={{ width: "100%", marginTop: 4 }}
+                    size="small"
+                  >
+                    <Option key="ggml" value="ggml">GGML · GPU 加速（推荐）</Option>
+                    <Option key="onnx" value="onnx">ONNX · CPU 兼容</Option>
+                  </Dropdown>
+                  {layoutBackend === "ggml" && (
+                    <Text size={100} style={{ color: "gray" }}>
+                      需要 NVIDIA GPU（CUDA 13）；GPU 不可用时自动回退 CPU，速度较慢
+                    </Text>
+                  )}
+                </div>
                 <Text size={100} style={{ color: "gray" }}>
-                  {DEFAULT_LAYOUT_MODEL_PATH}
+                  {layoutModelPath}
                 </Text>
                 <Text size={100} style={{ color: "gray" }}>
                   版面分析，识别 PDF 中的标题、段落、表格等元素

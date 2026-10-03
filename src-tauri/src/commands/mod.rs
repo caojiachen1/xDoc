@@ -94,6 +94,7 @@ pub(crate) struct CachedInference {
 
 pub struct ModelState {
     pub session: Arc<tokio::sync::Mutex<Option<Session>>>,
+    pub ggml: Arc<tokio::sync::Mutex<Option<crate::ppdl_ffi::PpdlBackend>>>,
     pub inference_cache: Arc<Mutex<HashMap<String, CachedInference>>>,
     pub response_cache: Arc<Mutex<HashMap<String, ExtractContentResponse>>>,
     pub prefetch_tasks: Arc<Mutex<HashSet<String>>>,

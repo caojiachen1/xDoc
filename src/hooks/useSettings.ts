@@ -10,10 +10,16 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { VENDOR_PRESETS, FONT_PRESETS, type LlmSettings } from "../components/SettingsDialog";
 import type { ZoomMode } from "../types";
 
+export type LayoutBackend = "ggml" | "onnx";
+
 export function useSettings(environmentReady: boolean) {
   // ── Model ────────────────────────────────────────────────────────
   const [modelPath, setModelPath] = useState("");
   const [modelLoaded, setModelLoaded] = useState(false);
+  const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>("ggml");
+  const [ggmlModelPath, setGgmlModelPath] = useState("model/PP-DocLayoutV3-f32.gguf");
+  const [ggmlLoaded, setGgmlLoaded] = useState(false);
+  const [ggmlUsingCuda, setGgmlUsingCuda] = useState(true);
   const [scoreThreshold, setScoreThreshold] = useState(0.5);
   const [pdfTextExtractionEnabled, setPdfTextExtractionEnabled] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -66,6 +72,46 @@ export function useSettings(environmentReady: boolean) {
     }
   }, []);
 
+  const applyLayoutBackend = useCallback(async (next: LayoutBackend) => {
+    if (next === layoutBackend) return;
+    setLayoutBackend(next);
+    setErrorMessage("");
+    try {
+      setLoading(true);
+      if (next === "ggml") {
+        const msg = await invoke<string>("load_ggml_model", { modelPath: ggmlModelPath });
+        setGgmlLoaded(true);
+        setGgmlUsingCuda(msg.includes("CUDA"));
+      } else {
+        const path = modelPath || "model/PP-DocLayoutV3.onnx";
+        setModelPath(path);
+        await invoke("load_model", { modelPath: path });
+        setModelLoaded(true);
+      }
+    } catch (e) {
+      if (next === "ggml") setGgmlLoaded(false);
+      else setModelLoaded(false);
+      setErrorMessage(`切换布局后端失败: ${String(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [layoutBackend, ggmlModelPath, modelPath]);
+
+  const downloadGgmlModel = useCallback(async (): Promise<boolean> => {
+    setErrorMessage("");
+    try {
+      setLoading(true);
+      await invoke<string>("download_ggml_model", { targetDir: "model" });
+      setGgmlModelPath("model/PP-DocLayoutV3-f32.gguf");
+      return true;
+    } catch (e) {
+      setErrorMessage(`GGML 模型下载失败: ${String(e)}`);
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   const applyScoreThreshold = useCallback(async (nextThreshold: number) => {
     setScoreThreshold(nextThreshold);
     // Caller should invoke runModel with the new threshold if needed
@@ -114,14 +160,33 @@ export function useSettings(environmentReady: boolean) {
 
       const savedModelPath = readStr("ui.modelPath", "") || "model/PP-DocLayoutV3.onnx";
       setModelPath(savedModelPath);
+
+      // Layout backend: ggml (default) or onnx; load the matching model.
+      const savedBackend = readStr("ui.layoutBackend", "ggml") === "onnx" ? "onnx" : "ggml";
+      setLayoutBackend(savedBackend);
+      const savedGgmlPath = readStr("ui.ggmlModelPath", "") || "model/PP-DocLayoutV3-f32.gguf";
+      setGgmlModelPath(savedGgmlPath);
       setLoading(true);
-      invoke("load_model", { modelPath: savedModelPath })
-        .then(() => { setModelLoaded(true); })
-        .catch((e) => {
-          setModelLoaded(false);
-          setErrorMessage(`自动加载模型失败: ${String(e)}`);
-        })
-        .finally(() => { setLoading(false); });
+      if (savedBackend === "ggml") {
+        invoke<string>("load_ggml_model", { modelPath: savedGgmlPath })
+          .then((msg) => {
+            setGgmlLoaded(true);
+            setGgmlUsingCuda(msg.includes("CUDA"));
+          })
+          .catch((e) => {
+            setGgmlLoaded(false);
+            setErrorMessage(`自动加载 GGML 模型失败: ${String(e)}`);
+          })
+          .finally(() => { setLoading(false); });
+      } else {
+        invoke("load_model", { modelPath: savedModelPath })
+          .then(() => { setModelLoaded(true); })
+          .catch((e) => {
+            setModelLoaded(false);
+            setErrorMessage(`自动加载模型失败: ${String(e)}`);
+          })
+          .finally(() => { setLoading(false); });
+      }
 
       // OCR settings
       setOcrEnabled(readBool("ocr.enabled", true));
@@ -197,6 +262,18 @@ export function useSettings(environmentReady: boolean) {
 
   useEffect(() => {
     if (!environmentReady) return;
+    void invoke("db_set_setting", { key: "ui.layoutBackend", value: layoutBackend })
+      .catch((e) => console.warn("[settings] persist ui.layoutBackend failed:", e));
+  }, [layoutBackend, environmentReady]);
+
+  useEffect(() => {
+    if (!environmentReady) return;
+    void invoke("db_set_setting", { key: "ui.ggmlModelPath", value: ggmlModelPath })
+      .catch((e) => console.warn("[settings] persist ui.ggmlModelPath failed:", e));
+  }, [ggmlModelPath, environmentReady]);
+
+  useEffect(() => {
+    if (!environmentReady) return;
     void invoke("db_set_setting", { key: "ocr.enabled", value: String(ocrEnabled) })
       .catch((e) => console.warn("[settings] persist ocr.enabled failed:", e));
   }, [ocrEnabled, environmentReady]);
@@ -259,6 +336,10 @@ export function useSettings(environmentReady: boolean) {
     // Model
     modelPath, setModelPath,
     modelLoaded, setModelLoaded,
+    layoutBackend, applyLayoutBackend,
+    ggmlModelPath, setGgmlModelPath,
+    ggmlLoaded, setGgmlLoaded,
+    ggmlUsingCuda,
     scoreThreshold, setScoreThreshold,
     pdfTextExtractionEnabled, setPdfTextExtractionEnabled,
     loading, setLoading,
@@ -281,5 +362,6 @@ export function useSettings(environmentReady: boolean) {
     // Operations
     selectModel,
     applyScoreThreshold,
+    downloadGgmlModel,
   };
 }

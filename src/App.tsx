@@ -392,11 +392,14 @@ function App() {
 
   // ── Hook initialization (order matters: zoom before annotations, aiChat before ocr) ──
   const settings = useSettings(environmentReady);
-  const zoom = useZoom(imageSize, settings.zoomMode, settings.setZoomMode, "", "");
+  // Whether the active layout backend has a loaded model (gates box-select
+  // mode and image analysis; run_doclayout dispatches on the same backend).
+  const layoutReady = settings.layoutBackend === "ggml" ? settings.ggmlLoaded : settings.modelLoaded;
   const tabs = useTabs((path) => setDocumentPath(path || ""), () => pdfPageIndex);
+  const zoom = useZoom(imageSize, settings.zoomMode, settings.setZoomMode, tabs.activeTabId, previewSrc);
   const papers = usePapers((paper) => {
     const tab = tabs.tabs.find(t => t.type === "reader" && t.documentPath === paper.path);
-    if (tab) tabs.closeTab(tab.id, clearCurrentDocument, loadPageData, grobid.triggerGrobidParse, settings.modelLoaded, settings.scoreThreshold);
+    if (tab) tabs.closeTab(tab.id, clearCurrentDocument, loadPageData, grobid.triggerGrobidParse, layoutReady, settings.scoreThreshold);
   }, (_paperId, oldPath, newPath) => {
     const tab = tabs.tabs.find(t => t.type === "reader" && t.documentPath === oldPath);
     if (tab) {
@@ -413,7 +416,7 @@ function App() {
   const isPdfSelected = useMemo(() => documentPath.toLowerCase().endsWith(".pdf"), [documentPath]);
   const aiChat = useAiChat(
     settings.llmSettings, documentPath, pdfPageIndex, pdfPageCount,
-    isPdfSelected, settings.scoreThreshold, settings.modelLoaded,
+    isPdfSelected, settings.scoreThreshold, layoutReady,
     selectedParagraph, figureImageDataUrl, settings.setErrorMessage,
   );
   const ocr = useOcr(
@@ -659,62 +662,67 @@ function App() {
   }, []);
 
   // ── Keyboard shortcuts (Ctrl+K, Ctrl+O, Ctrl+N, Ctrl+,, etc.) ─────────
+  // The handler is routed through a ref so the listener is attached once but
+  // always sees fresh closures (selectDocument captures modelLoaded, etc.).
+  const keydownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keydownHandlerRef.current = (e: KeyboardEvent) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    switch (e.key) {
+      case "k":
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+        break;
+      case "f":
+        e.preventDefault();
+        search.openSearchDialog();
+        break;
+      case "o":
+        e.preventDefault();
+        void selectDocument();
+        break;
+      case "n":
+        e.preventDefault();
+        tabs.setTabs([{ id: HOME_TAB_ID, title: "主页", type: "home" }]);
+        tabs.setActiveTabId(HOME_TAB_ID);
+        clearCurrentDocument();
+        break;
+      case ",":
+        e.preventDefault();
+        setSettingsOpen((prev) => !prev);
+        break;
+      case "=":
+      case "+":
+        if (isPdfSelected) { e.preventDefault(); zoom.handleZoomIn(); }
+        break;
+      case "-":
+        if (isPdfSelected) { e.preventDefault(); zoom.handleZoomOut(); }
+        break;
+      case "0":
+        if (isPdfSelected) { e.preventDefault(); zoom.handleZoomPreset(1.0); }
+        break;
+    }
+  };
+
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      switch (e.key) {
-        case "k":
-          e.preventDefault();
-          setCommandPaletteOpen((prev) => !prev);
-          break;
-        case "f":
-          e.preventDefault();
-          search.openSearchDialog();
-          break;
-        case "o":
-          e.preventDefault();
-          void selectDocument();
-          break;
-        case "n":
-          e.preventDefault();
-          tabs.setTabs([{ id: HOME_TAB_ID, title: "主页", type: "home" }]);
-          tabs.setActiveTabId(HOME_TAB_ID);
-          clearCurrentDocument();
-          break;
-        case ",":
-          e.preventDefault();
-          setSettingsOpen((prev) => !prev);
-          break;
-        case "=":
-        case "+":
-          if (isPdfSelected) { e.preventDefault(); zoom.handleZoomIn(); }
-          break;
-        case "-":
-          if (isPdfSelected) { e.preventDefault(); zoom.handleZoomOut(); }
-          break;
-        case "0":
-          if (isPdfSelected) { e.preventDefault(); zoom.handleZoomPreset(1.0); }
-          break;
-      }
-    };
+    const handler = (e: KeyboardEvent) => keydownHandlerRef.current(e);
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [isPdfSelected]);
+  }, []);
 
   // ── Auto-switch to text mode when layout model is not available ────────────
   useEffect(() => {
-    if (!settings.modelLoaded && selectMode === "box") {
+    if (!layoutReady && selectMode === "box") {
       setSelectMode("text");
       aiChat.setPdfFloatingMenu({ visible: false, x: 0, y: 0, selectedText: "" });
       window.getSelection()?.removeAllRanges();
       clearPdfSelection();
     }
-  }, [settings.modelLoaded, selectMode, clearPdfSelection]);
+  }, [layoutReady, selectMode, clearPdfSelection]);
 
   // ── runModel — runs layout detection on a document ─────────────────────────
   const runModel = async (targetPageIndex?: number, targetFilePath?: string, thresholdOverride?: number) => {
     const activeFilePath = targetFilePath ?? documentPath;
-    if (!settings.modelLoaded || !activeFilePath) return;
+    if (!layoutReady || !activeFilePath) return;
 
     const activeIsPdf = activeFilePath.toLowerCase().endsWith(".pdf");
     const activeThreshold = thresholdOverride ?? settings.scoreThreshold;
@@ -752,7 +760,7 @@ function App() {
     settings.setLoading(true);
 
     try {
-      if (isPdf && settings.modelLoaded) {
+      if (isPdf && layoutReady) {
         const textResult = await invoke<ExtractContentResponse>("get_pdf_paragraphs", {
           filePath,
           pageIndex: newPage,
@@ -787,7 +795,7 @@ function App() {
         setPdfPageIndex(textResult.page_index);
         setPdfPageCount(textResult.page_count);
         setSegments(textResult.segments);
-      } else if (settings.modelLoaded) {
+      } else if (layoutReady) {
         const modelResult = await invoke<DetectionResponse>("run_doclayout", {
           filePath,
           scoreThreshold: settings.scoreThreshold,
@@ -881,7 +889,7 @@ function App() {
 
       if (selected.toLowerCase().endsWith(".pdf")) {
          await loadPageData(selected, 0);
-         if (settings.modelLoaded) {
+         if (layoutReady) {
            invoke("prefetch_document", {
              filePath: selected,
              currentPage: 0,
@@ -889,7 +897,7 @@ function App() {
            }).catch(() => { /* best-effort */ });
          }
          grobid.triggerGrobidParse(selected);
-      } else if (settings.modelLoaded) {
+      } else if (layoutReady) {
          await runModel(0, selected);
       } else {
          settings.setErrorMessage("布局模型未安装，无法分析图片文件。可先安装布局模型或打开 PDF 文档。");
@@ -923,16 +931,6 @@ function App() {
     });
   }, [grobid.startGrobidBatch, crossValidateAndUpdate]);
 
-  // ── Priority parse with engine init ───────────────────────────────────────
-  const _priorityParseWithInit = useCallback((path: string) => {
-    invoke("grobid_ensure_ready").then(() => {
-      grobid.priorityGrobidParse(path, papers.papersList, crossValidateAndUpdate);
-    }).catch(e => {
-      console.error("[Grobid] engine init failed:", e);
-    });
-  }, [grobid.priorityGrobidParse, papers.papersList, crossValidateAndUpdate]);
-  void _priorityParseWithInit;
-
   // ── Auto-start batch parsing when papers list changes ─────────────────────
   useEffect(() => {
     if (papers.papersList.length > 0) {
@@ -957,9 +955,13 @@ function App() {
   }, [environmentReady]);
 
   // ── Load pdfjs document when a PDF file is opened ──────────────────────────
+  // The doc lives in a ref, so a version counter signals the TextLayer effect
+  // (which depends on it) once loading settles — refs alone can't do that.
+  const [pdfJsDocVersion, setPdfJsDocVersion] = useState(0);
   useEffect(() => {
     if (!documentPath || !isPdfSelected) {
       pdfJsDocRef.current = null;
+      setPdfJsDocVersion(v => v + 1);
       return;
     }
     let cancelled = false;
@@ -967,13 +969,14 @@ function App() {
       try {
         const base64Data = await invoke<string>("read_file_base64", { filePath: documentPath });
         if (cancelled) return;
-        const uint8Array = new Uint8Array(atob(base64Data).length);
         const binStr = atob(base64Data);
+        const uint8Array = new Uint8Array(binStr.length);
         for (let i = 0; i < binStr.length; i++) uint8Array[i] = binStr.charCodeAt(i);
         const loadingTask = getDocument({ data: uint8Array });
         const doc = await loadingTask.promise;
         if (cancelled) { loadingTask.destroy(); return; }
         pdfJsDocRef.current = doc;
+        setPdfJsDocVersion(v => v + 1);
       } catch (e) {
         console.warn("[TextLayer] Failed to load pdfjs document:", e);
       }
@@ -987,6 +990,7 @@ function App() {
           }
         } catch (_) { /* ignore */ }
         pdfJsDocRef.current = null;
+        setPdfJsDocVersion(v => v + 1);
       }
     };
   }, [documentPath, isPdfSelected]);
@@ -996,8 +1000,19 @@ function App() {
 
   // ── Render pdfjs TextLayer when in text mode ──────────────────────────────
   useEffect(() => {
+    const container = textLayerRef.current;
+    const clearLayer = () => {
+      if (container) container.innerHTML = "";
+      textLayerInstanceRef.current = null;
+      pdfCharModelRef.current = null;
+    };
+
+    // Not applicable or doc/size not ready yet: wipe any layer belonging to a
+    // previous document/page so stale text never overlays the current preview.
+    // `pdfJsDocVersion` re-triggers this effect once the pdfjs document loads.
     if (selectMode !== "text" || !isPdfSelected || !pdfJsDocRef.current ||
-        !textLayerRef.current || zoom.displaySize.width === 0 || zoom.displaySize.height === 0) {
+        !container || zoom.displaySize.width === 0 || zoom.displaySize.height === 0) {
+      clearLayer();
       return;
     }
 
@@ -1005,8 +1020,6 @@ function App() {
     let modelTimer = 0;
     (async () => {
       try {
-        const container = textLayerRef.current;
-        if (!container) return;
         container.innerHTML = "";
 
         const doc = pdfJsDocRef.current;
@@ -1055,7 +1068,7 @@ function App() {
       if (modelTimer) window.clearTimeout(modelTimer);
       textLayerInstanceRef.current = null;
     };
-  }, [selectMode, pdfPageIndex, zoom.displaySize.width, zoom.displaySize.height, isPdfSelected]);
+  }, [selectMode, pdfPageIndex, zoom.displaySize.width, zoom.displaySize.height, isPdfSelected, documentPath, pdfJsDocVersion]);
 
   // ── Drag-to-pan (move mode) ────────────────────────────────────────────────
   useEffect(() => {
@@ -1432,9 +1445,6 @@ function App() {
     return nodes;
   }, []);
 
-  // ── Redraw annotation canvas when displaySize/annotations change ───────────
-  useEffect(() => { annotations.setupAnnotationCanvas(); }, [annotations.setupAnnotationCanvas]);
-
   // ── Render ─────────────────────────────────────────────────────────────────
   if (!environmentReady) {
     return <EnvironmentCheck onAllChecksPassed={() => setEnvironmentReady(true)} />;
@@ -1578,7 +1588,7 @@ function App() {
               <MenuList>
                 <MenuItem
                   onClick={() => void aiChat.handleFulltextAiAction()}
-                  disabled={!documentPath || !settings.modelLoaded || settings.loading || aiChat.fulltextExtracting}
+                  disabled={!documentPath || !layoutReady || settings.loading || aiChat.fulltextExtracting}
                 >全文解读</MenuItem>
                 <div className="menu-divider" />
                 <MenuItem
@@ -1633,8 +1643,8 @@ function App() {
                 appearance="transparent"
                 className="menu-btn"
                 onClick={() => void aiChat.handleFulltextAiAction()}
-                disabled={!documentPath || !settings.modelLoaded || settings.loading}
-                title={settings.modelLoaded ? "提取所有页面文本并进行 AI 解读" : "请先加载模型"}
+                disabled={!documentPath || !layoutReady || settings.loading}
+                title={layoutReady ? "提取所有页面文本并进行 AI 解读" : "请先加载模型"}
               >
                 全文解读
               </Button>
@@ -1697,7 +1707,7 @@ function App() {
                   className="tab-close-btn"
                   onClick={(e) => {
                     e.stopPropagation();
-                    tabs.closeTab(tab.id, clearCurrentDocument, loadPageData, grobid.triggerGrobidParse, settings.modelLoaded, settings.scoreThreshold);
+                    tabs.closeTab(tab.id, clearCurrentDocument, loadPageData, grobid.triggerGrobidParse, layoutReady, settings.scoreThreshold);
                   }}
                   onPointerDown={(e) => e.stopPropagation()}
                   title="关闭标签"
@@ -1730,7 +1740,7 @@ function App() {
           <Card className="panel-card">
             <HomePage
               papers={papers.papersList}
-              onOpenPaper={(paper) => tabs.openPaperTab(paper, loadPageData, grobid.triggerGrobidParse, settings.modelLoaded, settings.scoreThreshold)}
+              onOpenPaper={(paper) => tabs.openPaperTab(paper, loadPageData, grobid.triggerGrobidParse, layoutReady, settings.scoreThreshold)}
               onImportPapers={papers.handleImportPapers}
               onDeletePaper={papers.handleDeletePaper}
               onDropImport={papers.handleDropImport}
@@ -1850,8 +1860,8 @@ function App() {
                       <Button
                         appearance={selectMode === "box" ? "subtle" : "transparent"}
                         size="small"
-                        disabled={!settings.modelLoaded}
-                        className={`toolbar-btn ${selectMode === "box" && settings.modelLoaded ? "toolbar-btn-active" : ""}`}
+                        disabled={!layoutReady}
+                        className={`toolbar-btn ${selectMode === "box" && layoutReady ? "toolbar-btn-active" : ""}`}
                         icon={<Square size={15} />}
                         onClick={() => {
                           setSelectMode("box");
@@ -1859,7 +1869,25 @@ function App() {
                           window.getSelection()?.removeAllRanges();
                           clearPdfSelection();
                         }}
-                        title={settings.modelLoaded ? "框选模式" : "需安装布局模型"}
+                        title={layoutReady ? "框选模式" : "需安装布局模型"}
+                      />
+                    </div>
+                    <div className="pdf-toolbar-separator" />
+                    <div className="pdf-toolbar-group">
+                      <Button
+                        appearance="subtle"
+                        size="small"
+                        className="toolbar-btn"
+                        icon={<RefreshCw size={15} />}
+                        onClick={async () => {
+                          try {
+                            await invoke("clear_layout_cache");
+                            await runModel(pdfPageIndex);
+                          } catch (e) {
+                            settings.setErrorMessage(`清除版面缓存失败: ${String(e)}`);
+                          }
+                        }}
+                        title="调试：清除版面缓存并强制重算当前页"
                       />
                     </div>
                     <div className="pdf-toolbar-separator" />
@@ -2683,6 +2711,11 @@ function App() {
         onClose={() => setSettingsOpen(false)}
         modelPath={settings.modelPath}
         modelLoaded={settings.modelLoaded}
+        layoutBackend={settings.layoutBackend}
+        onLayoutBackendChange={settings.applyLayoutBackend}
+        ggmlModelPath={settings.ggmlModelPath}
+        ggmlLoaded={settings.ggmlLoaded}
+        ggmlUsingCuda={settings.ggmlUsingCuda}
         scoreThreshold={settings.scoreThreshold}
         zoomMode={settings.zoomMode}
         pdfTextExtractionEnabled={settings.pdfTextExtractionEnabled}
@@ -2732,7 +2765,7 @@ function App() {
         onClose={search.closeSearchDialog}
         currentPaper={currentPaper}
         onOpenResult={(pageIndex) => {
-          if (documentPath) loadPageData(documentPath, pageIndex);
+          if (documentPath) void loadPageData(documentPath, pageIndex);
           search.closeSearchDialog();
         }}
         llmSettings={settings.llmSettings}

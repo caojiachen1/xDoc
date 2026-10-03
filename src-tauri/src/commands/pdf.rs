@@ -17,7 +17,8 @@ use super::{
     make_cache_key, make_prefetch_task_key, render_pdf_page, CachedInference,
     ExtractContentResponse, LayoutBox, ModelState, TextSegment,
 };
-use super::model::infer_layout_boxes;
+use super::model::{infer_layout_boxes_ctx, infer_layout_boxes_ggml};
+use crate::settings_db::SettingsDb;
 
 // ── PDF types ──────────────────────────────────────────────────────────────
 
@@ -507,7 +508,9 @@ pub(crate) fn spawn_prefetch_for_pdf(
     page_count: u32,
     requested_page: u32,
     threshold: f32,
+    use_ggml: bool,
     session: Arc<tokio::sync::Mutex<Option<ort::session::Session>>>,
+    ggml: Arc<tokio::sync::Mutex<Option<crate::ppdl_ffi::PpdlBackend>>>,
     inference_cache: Arc<Mutex<HashMap<String, CachedInference>>>,
     response_cache: Arc<Mutex<HashMap<String, ExtractContentResponse>>>,
     prefetch_tasks: Arc<Mutex<HashSet<String>>>,
@@ -553,12 +556,18 @@ pub(crate) fn spawn_prefetch_for_pdf(
 
             let preview_data_url = image_to_data_url(&image).ok();
 
-            let infer_res = {
+            let infer_res = if use_ggml {
+                let mut guard = handle.block_on(ggml.lock());
+                let Some(backend) = guard.as_mut() else {
+                    return;
+                };
+                infer_layout_boxes_ggml(backend, &image, threshold, Some((&file_path, p)))
+            } else {
                 let mut guard = handle.block_on(session.lock());
                 let Some(session_ref) = guard.as_mut() else {
                     return;
                 };
-                infer_layout_boxes(session_ref, &image, threshold)
+                infer_layout_boxes_ctx(session_ref, &image, threshold, Some((&file_path, p)))
             };
 
             let Ok(boxes) = infer_res else {
@@ -611,7 +620,9 @@ pub(crate) async fn get_pdf_paragraphs(
     page_index: u32,
     score_threshold: Option<f32>,
     state: State<'_, ModelState>,
+    db: State<'_, SettingsDb>,
 ) -> Result<ExtractContentResponse, String> {
+    let use_ggml = db.get("ui.layoutBackend").ok().flatten().as_deref() != Some("onnx");
     let path = Path::new(&file_path);
     if !path.exists() {
         return Err("File not found".to_string());
@@ -632,7 +643,9 @@ pub(crate) async fn get_pdf_paragraphs(
                 response.page_count,
                 page_index,
                 threshold,
+                use_ggml,
                 state.session.clone(),
+                state.ggml.clone(),
                 state.inference_cache.clone(),
                 state.response_cache.clone(),
                 state.prefetch_tasks.clone(),
@@ -656,7 +669,7 @@ pub(crate) async fn get_pdf_paragraphs(
     } else {
         let mut session_guard = state.session.lock().await;
         if let Some(ref mut session) = *session_guard {
-            match infer_layout_boxes(session, &image, threshold) {
+            match infer_layout_boxes_ctx(session, &image, threshold, Some((file_path.as_str(), actual_page_index))) {
                 Ok(boxes) => {
                     drop(session_guard);
                     let entry = CachedInference {
@@ -696,7 +709,9 @@ pub(crate) async fn get_pdf_paragraphs(
             page_count,
             actual_page_index,
             threshold,
+            use_ggml,
             state.session.clone(),
+            state.ggml.clone(),
             state.inference_cache.clone(),
             state.response_cache.clone(),
             state.prefetch_tasks.clone(),
@@ -771,8 +786,10 @@ pub(crate) async fn prefetch_document(
     current_page: u32,
     score_threshold: Option<f32>,
     state: State<'_, ModelState>,
+    db: State<'_, SettingsDb>,
 ) -> Result<(), String> {
     let threshold = score_threshold.unwrap_or(0.5).clamp(0.0, 1.0);
+    let use_ggml = db.get("ui.layoutBackend").ok().flatten().as_deref() != Some("onnx");
 
     let (_, _, _, page_count) = load_document_as_image(&file_path, Some(0))?;
 
@@ -785,7 +802,9 @@ pub(crate) async fn prefetch_document(
         page_count,
         current_page,
         threshold,
+        use_ggml,
         state.session.clone(),
+        state.ggml.clone(),
         state.inference_cache.clone(),
         state.response_cache.clone(),
         state.prefetch_tasks.clone(),
@@ -1088,7 +1107,7 @@ pub(crate) async fn extract_first_page_metadata(
                     let handle = tokio::runtime::Handle::current();
                     let mut session_guard = handle.block_on(session_arc.lock());
                     if let Some(ref mut session) = *session_guard {
-                        match infer_layout_boxes(session, &image, threshold) {
+                        match infer_layout_boxes_ctx(session, &image, threshold, Some((fp.as_str(), 0))) {
                             Ok(boxes) => {
                                 drop(session_guard);
                                 log(&format!("ONNX inference done: {} boxes", boxes.len()));

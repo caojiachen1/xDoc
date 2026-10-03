@@ -13,6 +13,7 @@ mod docx_export;
 mod latex_omml;
 
 mod commands;
+pub mod ppdl_ffi;
 
 use commands::{
     grobid::GrobidEngineState,
@@ -119,6 +120,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(ModelState {
             session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            ggml: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             inference_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             response_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             prefetch_tasks: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -146,8 +148,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             // Model & layout detection
             model::load_model,
+            model::load_ggml_model,
             model::run_doclayout,
             model::download_onnx_model,
+            model::download_ggml_model,
+            model::clear_layout_cache,
             // PDF processing
             pdf::get_pdf_paragraphs,
             pdf::get_pdf_text,

@@ -72,12 +72,19 @@ export const VENDOR_PRESETS: Record<string, { label: string; baseUrl: string; mo
   custom: { label: "自定义", baseUrl: "", models: [] },
 };
 
+export type LayoutBackend = "ggml" | "onnx";
+
 interface Props {
   open: boolean;
   onClose: () => void;
   /* general */
   modelPath: string;
   modelLoaded: boolean;
+  layoutBackend: LayoutBackend;
+  onLayoutBackendChange: (v: LayoutBackend) => void;
+  ggmlModelPath: string;
+  ggmlLoaded: boolean;
+  ggmlUsingCuda: boolean;
   scoreThreshold: number;
   zoomMode: ZoomMode;
   onSelectModel: () => Promise<void>;
@@ -128,7 +135,10 @@ const NAV_ITEMS: { key: SettingsSection; label: string; icon: React.ReactNode }[
 function SettingsDialog(props: Props) {
   const {
     open, onClose,
-    modelPath, modelLoaded, scoreThreshold, zoomMode,
+    modelPath, modelLoaded,
+    layoutBackend, onLayoutBackendChange,
+    ggmlModelPath, ggmlLoaded, ggmlUsingCuda,
+    scoreThreshold, zoomMode,
     onSelectModel, onScoreThresholdChange, onZoomModeChange,
     pdfTextExtractionEnabled, onPdfTextExtractionEnabledChange,
     textFontFamily, onTextFontFamilyChange,
@@ -355,15 +365,47 @@ function SettingsDialog(props: Props) {
                 <div className="sf-group">
                   <div className="sf-row">
                     <div className="sf-label">
-                      <Text weight="semibold">ONNX 模型</Text>
+                      <Text weight="semibold">布局分析引擎</Text>
                       <Text size={100} className="settings-hint">
-                        {modelLoaded ? "✅ 已加载" : modelPath ? "⚠ 加载失败" : "未选择"}
+                        {layoutBackend === "ggml"
+                          ? ggmlLoaded
+                            ? ggmlUsingCuda ? "✅ GGML 已加载（CUDA）" : "⚠ GGML 已加载（CPU 回退，较慢）"
+                            : "未加载"
+                          : modelLoaded
+                            ? "✅ ONNX 已加载"
+                            : modelPath ? "⚠ 加载失败" : "未选择"}
                       </Text>
                     </div>
                     <div className="sf-control compact">
-                      <Input value={modelPath || ""} readOnly placeholder="未选择模型" className="settings-input-flex" />
-                      <Button appearance="primary" size="small" onClick={() => void onSelectModel()}>选择</Button>
+                      <Dropdown
+                        value={layoutBackend === "ggml" ? "GGML · GPU 加速" : "ONNX · CPU 兼容"}
+                        selectedOptions={[layoutBackend]}
+                        onOptionSelect={(_, d) => {
+                          const v = d.optionValue as LayoutBackend | undefined;
+                          if (v) onLayoutBackendChange(v);
+                        }}
+                        className="settings-dropdown"
+                        size="small"
+                      >
+                        <Option key="ggml" value="ggml">GGML · GPU 加速</Option>
+                        <Option key="onnx" value="onnx">ONNX · CPU 兼容</Option>
+                      </Dropdown>
                     </div>
+                  </div>
+                  <div className="sf-row">
+                    <div className="sf-label">
+                      <Text size={100} className="settings-hint">
+                        {layoutBackend === "ggml"
+                          ? ggmlModelPath || "model/PP-DocLayoutV3-f32.gguf"
+                          : modelPath || "未选择模型"}
+                      </Text>
+                    </div>
+                    {layoutBackend === "onnx" && (
+                      <div className="sf-control compact">
+                        <Input value={modelPath || ""} readOnly placeholder="未选择模型" className="settings-input-flex" />
+                        <Button appearance="primary" size="small" onClick={() => void onSelectModel()}>选择</Button>
+                      </div>
+                    )}
                   </div>
                 </div>
 
