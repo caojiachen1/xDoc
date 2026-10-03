@@ -1,10 +1,16 @@
 //! Grobid academic paper parsing engine — types, state, commands, and helpers.
+//!
+//! Parsing strategy: a single `fulltext_to_structured` call already yields
+//! structure + metadata + references, so fresh parses go through it once.
+//! The dedicated header/references services are only used as fallbacks or
+//! when a partial cache leaves exactly one piece missing.
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
@@ -125,6 +131,11 @@ pub struct GrobidDocumentOutput {
     pub tables: Vec<GrobidTableOutput>,
     pub equations: Vec<GrobidEquationOutput>,
     pub references: Vec<GrobidRefOutput>,
+    /// True once reference extraction has actually run. An empty reference
+    /// list can be a real result (paper without a bibliography) and must not
+    /// trigger a re-parse on every open.
+    #[serde(default)]
+    pub references_parsed: bool,
 }
 
 // ── Grobid engine state ────────────────────────────────────────────────────
@@ -133,7 +144,7 @@ pub struct GrobidEngineState {
     pub status: Arc<Mutex<String>>,
     pub error_msg: Arc<Mutex<Option<String>>>,
     pub cached_result: Arc<Mutex<Option<(String, GrobidDocumentOutput)>>>,
-    pub init_done: Arc<std::sync::Condvar>,
+    pub init_done: Arc<Condvar>,
 }
 
 // ── Internal types ─────────────────────────────────────────────────────────
@@ -164,11 +175,43 @@ pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Lock a mutex, recovering the data if a previous holder panicked.
+/// The GROBID caches are advisory; a poisoned lock must not take down commands.
+fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 // ── Grobid JSON file cache helpers ─────────────────────────────────────────
 
 fn grobid_cache_path(pdf_path: &Path) -> PathBuf {
     let stem = pdf_path.file_stem().unwrap_or_default().to_string_lossy();
     pdf_path.with_file_name(format!("{}.grobid.json", stem))
+}
+
+/// v2 cache wrapper: records the source PDF's (size, mtime) so a replaced or
+/// updated PDF invalidates stale parse results.
+#[derive(Serialize, Deserialize)]
+struct GrobidCacheFile {
+    cache_version: u16,
+    source_size: Option<u64>,
+    source_modified_secs: Option<u64>,
+    doc: GrobidDocumentOutput,
+}
+
+fn source_fingerprint(pdf_path: &Path) -> (Option<u64>, Option<u64>) {
+    match std::fs::metadata(pdf_path) {
+        Ok(m) => (
+            Some(m.len()),
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
+        ),
+        Err(_) => (None, None),
+    }
 }
 
 fn load_grobid_json_cache(pdf_path: &Path) -> Option<GrobidDocumentOutput> {
@@ -177,24 +220,44 @@ fn load_grobid_json_cache(pdf_path: &Path) -> Option<GrobidDocumentOutput> {
         eprintln!("[grobid] JSON cache miss: {} (not found)", cache_path.display());
         return None;
     }
-    match std::fs::read_to_string(&cache_path) {
-        Ok(content) => match serde_json::from_str::<GrobidDocumentOutput>(&content) {
-            Ok(doc) => {
-                eprintln!(
-                    "[grobid] JSON cache HIT: {} ({} sections, {} refs)",
-                    cache_path.display(),
-                    doc.sections.len(),
-                    doc.references.len()
-                );
-                Some(doc)
-            }
-            Err(e) => {
-                eprintln!("[grobid] JSON cache parse error: {e}");
-                None
-            }
-        },
+    let content = match std::fs::read_to_string(&cache_path) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("[grobid] JSON cache read error: {e}");
+            return None;
+        }
+    };
+
+    // v2: validate the source PDF fingerprint so an updated file re-parses.
+    if let Ok(wrapper) = serde_json::from_str::<GrobidCacheFile>(&content) {
+        let (size, mtime) = source_fingerprint(pdf_path);
+        let size_changed = wrapper.source_size.is_some_and(|s| Some(s) != size);
+        let mtime_changed = wrapper
+            .source_modified_secs
+            .is_some_and(|s| Some(s) != mtime);
+        if size_changed || mtime_changed {
+            eprintln!(
+                "[grobid] JSON cache STALE (source file changed), re-parsing: {}",
+                cache_path.display()
+            );
+            return None;
+        }
+        return Some(wrapper.doc);
+    }
+
+    // v1 legacy format: the raw document, accepted without fingerprint checks.
+    match serde_json::from_str::<GrobidDocumentOutput>(&content) {
+        Ok(doc) => {
+            eprintln!(
+                "[grobid] JSON cache HIT (v1): {} ({} sections, {} refs)",
+                cache_path.display(),
+                doc.sections.len(),
+                doc.references.len()
+            );
+            Some(doc)
+        }
+        Err(e) => {
+            eprintln!("[grobid] JSON cache parse error: {e}");
             None
         }
     }
@@ -202,7 +265,14 @@ fn load_grobid_json_cache(pdf_path: &Path) -> Option<GrobidDocumentOutput> {
 
 fn save_grobid_json_cache(pdf_path: &Path, result: &GrobidDocumentOutput) {
     let cache_path = grobid_cache_path(pdf_path);
-    match serde_json::to_string_pretty(result) {
+    let (size, mtime) = source_fingerprint(pdf_path);
+    let wrapper = GrobidCacheFile {
+        cache_version: 2,
+        source_size: size,
+        source_modified_secs: mtime,
+        doc: result.clone(),
+    };
+    match serde_json::to_string_pretty(&wrapper) {
         Ok(json) => {
             if let Err(e) = std::fs::write(&cache_path, json) {
                 eprintln!(
@@ -219,110 +289,241 @@ fn save_grobid_json_cache(pdf_path: &Path, result: &GrobidDocumentOutput) {
     }
 }
 
+// ── grobid-rs → output mapping ─────────────────────────────────────────────
+
+fn map_metadata(meta: &grobid_rs::DocumentMetadata) -> GrobidMetadataOutput {
+    GrobidMetadataOutput {
+        title: meta.title.clone(),
+        authors: meta
+            .authors
+            .iter()
+            .map(|a| GrobidAuthorOutput {
+                first_name: a.first_name.clone(),
+                middle_name: a.middle_name.clone(),
+                last_name: a.last_name.clone(),
+                full_name: a.full_name.clone(),
+                email: a.email.clone(),
+                affiliation: a.affiliation.clone(),
+                identifier: a.identifier.clone(),
+            })
+            .collect(),
+        abstract_text: meta.abstract_text.clone(),
+        date: meta.date.as_ref().map(|d| GrobidDateOutput {
+            year: d.year.clone(),
+            month: d.month.clone(),
+            day: d.day.clone(),
+            raw: d.raw.clone(),
+        }),
+        doi: meta.doi.clone(),
+        venue: meta.venue.as_ref().map(|v| GrobidVenueOutput {
+            name: v.name.clone(),
+            volume: v.volume.clone(),
+            issue: v.issue.clone(),
+            pages: v.pages.clone(),
+            publisher: v.publisher.clone(),
+        }),
+        keywords: meta.keywords.clone(),
+    }
+}
+
+fn map_references(refs: &[grobid_rs::Reference]) -> Vec<GrobidRefOutput> {
+    refs.iter()
+        .map(|r| GrobidRefOutput {
+            id: r.id.clone(),
+            title: r.title.clone(),
+            authors: r.authors.clone(),
+            year: r.date.as_ref().and_then(|d| d.year.clone()),
+            month: r.date.as_ref().and_then(|d| d.month.clone()),
+            day: r.date.as_ref().and_then(|d| d.day.clone()),
+            date_raw: r.date.as_ref().and_then(|d| d.raw.clone()),
+            venue: r.venue.clone(),
+            volume: r.volume.clone(),
+            issue: r.issue.clone(),
+            pages: r.pages.clone(),
+            publisher: r.publisher.clone(),
+            doi: r.doi.clone(),
+            raw: r.raw.clone(),
+            crossref_journal: None,
+            crossref_abstract: None,
+            crossref_doi: None,
+            crossref_url: None,
+            crossref_authors: None,
+            crossref_date: None,
+            ranking: None,
+        })
+        .collect()
+}
+
+fn metadata_is_empty(meta: &GrobidMetadataOutput) -> bool {
+    meta.title.is_none()
+        && meta.authors.is_empty()
+        && meta.abstract_text.is_none()
+        && meta.doi.is_none()
+}
+
+/// One-pass parse: a single fulltext call yields structure + metadata +
+/// references. The dedicated header service only supplements metadata when
+/// the fulltext pipeline produced none.
+fn parse_full_document(path: &Path) -> Result<GrobidDocumentOutput, String> {
+    let t0 = std::time::Instant::now();
+    let doc = grobid_rs::fulltext_to_structured(path)
+        .map_err(|e| format!("fulltext parse failed: {e}"))?;
+
+    let has_structure = doc.full_text.is_some();
+    let has_refs = !doc.references.is_empty();
+    if !has_structure && !has_refs && metadata_is_empty(&map_metadata(&doc.metadata)) {
+        return Err("fulltext parse produced no usable content".to_string());
+    }
+
+    let mut out = GrobidDocumentOutput {
+        metadata: map_metadata(&doc.metadata),
+        sections: Vec::new(),
+        figures: Vec::new(),
+        tables: Vec::new(),
+        equations: Vec::new(),
+        references: map_references(&doc.references),
+        // The fulltext pipeline ran the reference model — an empty list is a
+        // real result, not a missing piece.
+        references_parsed: true,
+    };
+
+    if let Some(ft) = &doc.full_text {
+        out.sections = flatten_sections(&ft.sections);
+        out.figures = ft
+            .figures
+            .iter()
+            .map(|f| GrobidFigureOutput {
+                id: f.id.clone(),
+                caption: f.caption.clone(),
+                description: f.description.clone(),
+            })
+            .collect();
+        out.tables = ft
+            .tables
+            .iter()
+            .map(|t| GrobidTableOutput {
+                id: t.id.clone(),
+                caption: t.caption.clone(),
+                content: t.content.clone(),
+            })
+            .collect();
+        out.equations = ft
+            .equations
+            .iter()
+            .map(|e| GrobidEquationOutput {
+                id: e.id.clone(),
+                content: e.content.clone(),
+                description: e.description.clone(),
+            })
+            .collect();
+    }
+
+    if metadata_is_empty(&out.metadata) {
+        if let Ok(meta) = grobid_rs::process_header_structured(path) {
+            out.metadata = map_metadata(&meta);
+        }
+    }
+
+    eprintln!(
+        "[grobid] one-pass parse OK in {}ms: {} sections, {} figures, {} tables, {} equations, {} refs",
+        t0.elapsed().as_millis(),
+        out.sections.len(),
+        out.figures.len(),
+        out.tables.len(),
+        out.equations.len(),
+        out.references.len(),
+    );
+    Ok(out)
+}
+
 // ── Structure extraction ───────────────────────────────────────────────────
 
-fn extract_structure(
-    path: &Path,
-) -> (
+type StructureBundle = (
     Vec<GrobidSectionOutput>,
     Vec<GrobidFigureOutput>,
     Vec<GrobidTableOutput>,
-) {
-    // Strategy 1: fulltext_to_structured
+    Vec<GrobidEquationOutput>,
+);
+
+/// Fallback structure extraction used when the one-pass fulltext parse fails.
+/// Strategy 1 uses the structured fulltext API; strategy 2 re-parses the raw
+/// TEI XML by hand.
+fn extract_structure(path: &Path) -> StructureBundle {
     eprintln!(
-        "[grobid] Strategy 1: calling fulltext_to_structured for {}",
+        "[grobid] structure fallback 1: calling fulltext_to_structured for {}",
         path.display()
     );
     match grobid_rs::fulltext_to_structured(path) {
         Ok(doc) => {
-            let sections_count = doc
-                .full_text
-                .as_ref()
-                .map(|ft| ft.sections.len())
-                .unwrap_or(0);
-            eprintln!(
-                "[grobid] Strategy 1 OK: full_text={}, sections={}, figures={}, tables={}",
-                doc.full_text.is_some(),
-                sections_count,
-                doc.full_text.as_ref().map(|ft| ft.figures.len()).unwrap_or(0),
-                doc.full_text.as_ref().map(|ft| ft.tables.len()).unwrap_or(0),
-            );
             if let Some(ft) = &doc.full_text {
-                for (i, sec) in ft.sections.iter().enumerate() {
-                    eprintln!(
-                        "[grobid]   section[{}]: level={}, title={:?}, content_len={}, subsections={}",
-                        i,
-                        sec.level,
-                        sec.title.as_deref().unwrap_or("(none)"),
-                        sec.content.len(),
-                        sec.subsections.len()
-                    );
-                }
-                let sections = flatten_sections(&ft.sections);
-                let figures: Vec<GrobidFigureOutput> = ft
-                    .figures
-                    .iter()
-                    .map(|f| GrobidFigureOutput {
-                        id: f.id.clone(),
-                        caption: f.caption.clone(),
-                        description: f.description.clone(),
-                    })
-                    .collect();
-                let tables: Vec<GrobidTableOutput> = ft
-                    .tables
-                    .iter()
-                    .map(|t| GrobidTableOutput {
-                        id: t.id.clone(),
-                        caption: t.caption.clone(),
-                        content: t.content.clone(),
-                    })
-                    .collect();
                 eprintln!(
-                    "[grobid] extracted: {} sections (flattened), {} figures, {} tables",
-                    sections.len(),
-                    figures.len(),
-                    tables.len()
+                    "[grobid] structure fallback 1 OK: {} sections, {} figures, {} tables",
+                    ft.sections.len(),
+                    ft.figures.len(),
+                    ft.tables.len(),
                 );
-                return (sections, figures, tables);
-            } else {
-                eprintln!("[grobid] Strategy 1: full_text is None — trying fallback");
+                return structure_from_fulltext(ft);
             }
+            eprintln!("[grobid] structure fallback 1: full_text is None — trying TEI parse");
         }
         Err(e) => {
-            eprintln!("[grobid] Strategy 1 FAILED: {e}");
+            eprintln!("[grobid] structure fallback 1 FAILED: {e}");
         }
     }
 
-    // Strategy 2: fulltext_to_tei → manual TEI XML parsing
     eprintln!(
-        "[grobid] Strategy 2: calling fulltext_to_tei for {}",
+        "[grobid] structure fallback 2: calling fulltext_to_tei for {}",
         path.display()
     );
     match grobid_rs::fulltext_to_tei(path) {
         Ok(tei_xml) => {
             eprintln!(
-                "[grobid] Strategy 2: got TEI XML ({} chars), doing manual parse",
+                "[grobid] structure fallback 2: got TEI XML ({} chars), doing manual parse",
                 tei_xml.len()
             );
             let (sections, figures, tables) = parse_tei_xml_manual(&tei_xml);
             if !sections.is_empty() || !figures.is_empty() || !tables.is_empty() {
-                eprintln!(
-                    "[grobid] Manual TEI parse: {} sections, {} figures, {} tables",
-                    sections.len(),
-                    figures.len(),
-                    tables.len()
-                );
-                return (sections, figures, tables);
+                return (sections, figures, tables, Vec::new());
             }
             eprintln!("[grobid] Manual TEI parse found nothing useful");
         }
         Err(e) => {
-            eprintln!("[grobid] Strategy 2: fulltext_to_tei FAILED: {e}");
+            eprintln!("[grobid] structure fallback 2: fulltext_to_tei FAILED: {e}");
         }
     }
 
     eprintln!("[grobid] All structure extraction strategies failed → empty structure");
-    (Vec::new(), Vec::new(), Vec::new())
+    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+}
+
+fn structure_from_fulltext(ft: &grobid_rs::FullText) -> StructureBundle {
+    (
+        flatten_sections(&ft.sections),
+        ft.figures
+            .iter()
+            .map(|f| GrobidFigureOutput {
+                id: f.id.clone(),
+                caption: f.caption.clone(),
+                description: f.description.clone(),
+            })
+            .collect(),
+        ft.tables
+            .iter()
+            .map(|t| GrobidTableOutput {
+                id: t.id.clone(),
+                caption: t.caption.clone(),
+                content: t.content.clone(),
+            })
+            .collect(),
+        ft.equations
+            .iter()
+            .map(|e| GrobidEquationOutput {
+                id: e.id.clone(),
+                content: e.content.clone(),
+                description: e.description.clone(),
+            })
+            .collect(),
+    )
 }
 
 fn flatten_sections(sections: &[grobid_rs::Section]) -> Vec<GrobidSectionOutput> {
@@ -342,6 +543,59 @@ fn flatten_sections(sections: &[grobid_rs::Section]) -> Vec<GrobidSectionOutput>
 
 // ── Manual TEI XML parser ──────────────────────────────────────────────────
 
+/// Compile a fixed TEI pattern once per process. Patterns are static and
+/// known-valid; a compile failure is a programmer error surfaced loudly.
+macro_rules! static_regex {
+    ($name:ident, $pattern:expr) => {
+        fn $name() -> &'static Regex {
+            static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+            RE.get_or_init(|| Regex::new($pattern).expect("invalid static TEI regex"))
+        }
+    };
+}
+
+static_regex!(body_re, r"(?is)<body[^>]*>(.*?)</body>");
+static_regex!(div_re, r"(?is)<div\b[^>]*>(.*?)</div>");
+static_regex!(head_re, r"(?is)<head\b[^>]*>(.*?)</head>");
+static_regex!(p_re, r"(?is)<p\b[^>]*>(.*?)</p>");
+static_regex!(tag_re, r"<[^>]+>");
+static_regex!(figure_re, r#"(?is)<figure\b[^>]*type\s*=\s*"figure"[^>]*>(.*?)</figure>"#);
+static_regex!(generic_fig_re, r"(?is)<figure\b[^>]*>(.*?)</figure>");
+static_regex!(figdesc_re, r"(?is)<figDesc\b[^>]*>(.*?)</figDesc>");
+static_regex!(label_re, r"(?is)<label\b[^>]*>(.*?)</label>");
+static_regex!(id_re, r#"xml:id\s*=\s*"([^"]+)""#);
+static_regex!(table_re, r#"(?is)<figure\b[^>]*type\s*=\s*"table"[^>]*>(.*?)</figure>"#);
+static_regex!(generic_table_re, r"(?is)<table\b[^>]*>(.*?)</table>");
+
+fn strip_tags(raw: &str, tag_re: &Regex) -> String {
+    tag_re.replace_all(raw, "").trim().to_string()
+}
+
+/// Extract (caption, label, id) from a `<figure>` or table block's inner XML.
+fn extract_figure_meta(
+    content: &str,
+    figdesc_re: &Regex,
+    label_re: &Regex,
+    id_re: &Regex,
+    tag_re: &Regex,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let caption = figdesc_re
+        .captures(content)
+        .and_then(|c| c.get(1))
+        .map(|m| strip_tags(m.as_str(), tag_re))
+        .filter(|s| !s.is_empty());
+    let label = label_re
+        .captures(content)
+        .and_then(|c| c.get(1))
+        .map(|m| strip_tags(m.as_str(), tag_re))
+        .filter(|s| !s.is_empty());
+    let id = id_re
+        .captures(content)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string());
+    (caption, label, id)
+}
+
 fn parse_tei_xml_manual(
     tei_xml: &str,
 ) -> (
@@ -349,64 +603,59 @@ fn parse_tei_xml_manual(
     Vec<GrobidFigureOutput>,
     Vec<GrobidTableOutput>,
 ) {
-    use regex::Regex;
+    let body_re = body_re();
+    let div_re = div_re();
+    let head_re = head_re();
+    let p_re = p_re();
+    let tag_re = tag_re();
+    let figure_re = figure_re();
+    let generic_fig_re = generic_fig_re();
+    let figdesc_re = figdesc_re();
+    let label_re = label_re();
+    let id_re = id_re();
+    let table_re = table_re();
+    let generic_table_re = generic_table_re();
 
     let mut sections = Vec::new();
     let mut figures = Vec::new();
     let mut tables = Vec::new();
 
-    let body_re = Regex::new(r"(?is)<body[^>]*>(.*?)</body>").ok();
     let body = body_re
-        .and_then(|re| re.captures(tei_xml))
-        .map(|caps| caps.get(1).map(|m| m.as_str()).unwrap_or(""))
+        .captures(tei_xml)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
         .unwrap_or(tei_xml);
 
-    let div_re = Regex::new(r"(?is)<div\b[^>]*>(.*?)</div>").ok();
-    let head_re = Regex::new(r"(?is)<head\b[^>]*>(.*?)</head>").ok();
-    let p_re = Regex::new(r"(?is)<p\b[^>]*>(.*?)</p>").ok();
-    let tag_re = Regex::new(r"<[^>]+>").ok();
+    for cap in div_re.captures_iter(body) {
+        let div_content = cap.get(1).map(|m| m.as_str()).unwrap_or("");
 
-    if let Some(div_regex) = &div_re {
-        for cap in div_regex.captures_iter(body) {
-            let div_content = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let title = head_re
+            .captures(div_content)
+            .and_then(|c| c.get(1))
+            .map(|m| strip_tags(m.as_str(), tag_re))
+            .filter(|s| !s.is_empty());
 
-            let title = head_re.as_ref().and_then(|re| {
-                re.captures(div_content).and_then(|c| c.get(1)).map(|m| {
-                    let raw = m.as_str();
-                    tag_re
-                        .as_ref()
-                        .map(|tr| tr.replace_all(raw, "").trim().to_string())
-                        .unwrap_or(raw.to_string())
-                })
+        let mut para_texts: Vec<String> = Vec::new();
+        for p_cap in p_re.captures_iter(div_content) {
+            let raw = p_cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let clean = strip_tags(raw, tag_re);
+            if !clean.is_empty() {
+                para_texts.push(clean);
+            }
+        }
+
+        let content = para_texts.join(" ");
+        if title.is_some() || !content.is_empty() {
+            sections.push(GrobidSectionOutput {
+                title,
+                level: 1,
+                content: if content.len() > 2000 {
+                    let end = content.floor_char_boundary(2000);
+                    content[..end].to_string()
+                } else {
+                    content
+                },
             });
-
-            let mut para_texts: Vec<String> = Vec::new();
-            if let Some(p_regex) = &p_re {
-                for p_cap in p_regex.captures_iter(div_content) {
-                    let raw = p_cap.get(1).map(|m| m.as_str()).unwrap_or("");
-                    let clean = tag_re
-                        .as_ref()
-                        .map(|tr| tr.replace_all(raw, "").trim().to_string())
-                        .unwrap_or(raw.to_string());
-                    if !clean.is_empty() {
-                        para_texts.push(clean);
-                    }
-                }
-            }
-
-            let content = para_texts.join(" ");
-            if title.is_some() || !content.is_empty() {
-                sections.push(GrobidSectionOutput {
-                    title,
-                    level: 1,
-                    content: if content.len() > 2000 {
-                        let end = content.floor_char_boundary(2000);
-                        content[..end].to_string()
-                    } else {
-                        content
-                    },
-                });
-            }
         }
     }
 
@@ -416,8 +665,7 @@ fn parse_tei_xml_manual(
             if trimmed
                 .chars()
                 .next()
-                .map(|c| c.is_ascii_digit())
-                .unwrap_or(false)
+                .is_some_and(|c| c.is_ascii_digit())
             {
                 let dot_count = trimmed
                     .chars()
@@ -429,156 +677,57 @@ fn parse_tei_xml_manual(
         }
     }
 
-    // Extract figures
-    let figure_re =
-        Regex::new(r#"(?is)<figure\b[^>]*type\s*=\s*"figure"[^>]*>(.*?)</figure>"#).ok();
-    let figdesc_re = Regex::new(r"(?is)<figDesc\b[^>]*>(.*?)</figDesc>").ok();
-    let label_re = Regex::new(r"(?is)<label\b[^>]*>(.*?)</label>").ok();
-
-    if let Some(f_re) = &figure_re {
-        for cap in f_re.captures_iter(body) {
-            let fig_content = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-
-            let caption = figdesc_re.as_ref().and_then(|re| {
-                re.captures(fig_content).and_then(|c| c.get(1)).map(|m| {
-                    let raw = m.as_str();
-                    tag_re
-                        .as_ref()
-                        .map(|tr| tr.replace_all(raw, "").trim().to_string())
-                        .unwrap_or(raw.to_string())
-                })
-            });
-
-            let label = label_re.as_ref().and_then(|re| {
-                re.captures(fig_content).and_then(|c| c.get(1)).map(|m| {
-                    let raw = m.as_str();
-                    tag_re
-                        .as_ref()
-                        .map(|tr| tr.replace_all(raw, "").trim().to_string())
-                        .unwrap_or(raw.to_string())
-                })
-            });
-
-            let id = Regex::new(r#"xml:id\s*=\s*"([^"]+)""#)
-                .ok()
-                .and_then(|re| {
-                    re.captures(fig_content)
-                        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
-                });
-
-            figures.push(GrobidFigureOutput {
-                id: id.or(label),
-                caption,
-                description: None,
-            });
-        }
+    // Figures: prefer blocks explicitly typed as "figure".
+    for cap in figure_re.captures_iter(body) {
+        let fig_content = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let (caption, label, id) = extract_figure_meta(fig_content, figdesc_re, label_re, id_re, tag_re);
+        figures.push(GrobidFigureOutput {
+            id: id.or(label),
+            caption,
+            description: None,
+        });
     }
 
     if figures.is_empty() {
-        let generic_fig_re = Regex::new(r"(?is)<figure\b[^>]*>(.*?)</figure>").ok();
-        if let Some(f_re) = &generic_fig_re {
-            for cap in f_re.captures_iter(body) {
-                let fig_content = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-                if fig_content.contains("type=\"table\"") || fig_content.contains("type='table'") {
-                    continue;
-                }
-                let caption = figdesc_re.as_ref().and_then(|re| {
-                    re.captures(fig_content).and_then(|c| c.get(1)).map(|m| {
-                        let raw = m.as_str();
-                        tag_re
-                            .as_ref()
-                            .map(|tr| tr.replace_all(raw, "").trim().to_string())
-                            .unwrap_or(raw.to_string())
-                    })
+        for cap in generic_fig_re.captures_iter(body) {
+            let fig_content = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            if fig_content.contains("type=\"table\"") || fig_content.contains("type='table'") {
+                continue;
+            }
+            let (caption, label, id) =
+                extract_figure_meta(fig_content, figdesc_re, label_re, id_re, tag_re);
+            if caption.is_some() || label.is_some() {
+                figures.push(GrobidFigureOutput {
+                    id: id.or(label),
+                    caption,
+                    description: None,
                 });
-                let label = label_re.as_ref().and_then(|re| {
-                    re.captures(fig_content).and_then(|c| c.get(1)).map(|m| {
-                        let raw = m.as_str();
-                        tag_re
-                            .as_ref()
-                            .map(|tr| tr.replace_all(raw, "").trim().to_string())
-                            .unwrap_or(raw.to_string())
-                    })
-                });
-                if caption.is_some() || label.is_some() {
-                    let id = Regex::new(r#"xml:id\s*=\s*"([^"]+)""#)
-                        .ok()
-                        .and_then(|re| {
-                            re.captures(fig_content)
-                                .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
-                        });
-                    figures.push(GrobidFigureOutput {
-                        id: id.or(label),
-                        caption,
-                        description: None,
-                    });
-                }
             }
         }
     }
 
-    // Extract tables
-    let table_re =
-        Regex::new(r#"(?is)<figure\b[^>]*type\s*=\s*"table"[^>]*>(.*?)</figure>"#).ok();
-    if let Some(t_re) = &table_re {
-        for cap in t_re.captures_iter(body) {
-            let tbl_content = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-
-            let caption = figdesc_re.as_ref().and_then(|re| {
-                re.captures(tbl_content).and_then(|c| c.get(1)).map(|m| {
-                    let raw = m.as_str();
-                    tag_re
-                        .as_ref()
-                        .map(|tr| tr.replace_all(raw, "").trim().to_string())
-                        .unwrap_or(raw.to_string())
-                })
-            });
-
-            let label = label_re.as_ref().and_then(|re| {
-                re.captures(tbl_content).and_then(|c| c.get(1)).map(|m| {
-                    let raw = m.as_str();
-                    tag_re
-                        .as_ref()
-                        .map(|tr| tr.replace_all(raw, "").trim().to_string())
-                        .unwrap_or(raw.to_string())
-                })
-            });
-
-            let id = Regex::new(r#"xml:id\s*=\s*"([^"]+)""#)
-                .ok()
-                .and_then(|re| {
-                    re.captures(tbl_content)
-                        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
-                });
-
-            tables.push(GrobidTableOutput {
-                id: id.or(label),
-                caption,
-                content: None,
-            });
-        }
+    // Tables: prefer blocks explicitly typed as "table".
+    for cap in table_re.captures_iter(body) {
+        let tbl_content = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let (caption, label, id) =
+            extract_figure_meta(tbl_content, figdesc_re, label_re, id_re, tag_re);
+        tables.push(GrobidTableOutput {
+            id: id.or(label),
+            caption,
+            content: None,
+        });
     }
 
     if tables.is_empty() {
-        let generic_table_re = Regex::new(r"(?is)<table\b[^>]*>(.*?)</table>").ok();
-        if let Some(t_re) = &generic_table_re {
-            for (idx, cap) in t_re.captures_iter(body).enumerate() {
-                let tbl_content = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-                let caption = figdesc_re.as_ref().and_then(|re| {
-                    re.captures(tbl_content).and_then(|c| c.get(1)).map(|m| {
-                        let raw = m.as_str();
-                        tag_re
-                            .as_ref()
-                            .map(|tr| tr.replace_all(raw, "").trim().to_string())
-                            .unwrap_or(raw.to_string())
-                    })
-                });
-                tables.push(GrobidTableOutput {
-                    id: Some(format!("T{}", idx + 1)),
-                    caption,
-                    content: None,
-                });
-            }
+        for (idx, cap) in generic_table_re.captures_iter(body).enumerate() {
+            let tbl_content = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let (caption, _, _) =
+                extract_figure_meta(tbl_content, figdesc_re, label_re, id_re, tag_re);
+            tables.push(GrobidTableOutput {
+                id: Some(format!("T{}", idx + 1)),
+                caption,
+                content: None,
+            });
         }
     }
 
@@ -596,17 +745,17 @@ fn parse_tei_xml_manual(
 
 fn wait_for_grobid_done(
     status: Arc<Mutex<String>>,
-    init_done: Arc<std::sync::Condvar>,
+    init_done: Arc<Condvar>,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    let guard = status.lock().unwrap();
+    let guard = lock_or_recover(&status);
     let (guard, timeout_result) = init_done
         .wait_timeout_while(
             guard,
             std::time::Duration::from_secs(timeout_secs),
             |s| *s == "initializing" || *s == "uninitialized",
         )
-        .map_err(|_| "Timed out waiting for Grobid engine initialization".to_string())?;
+        .map_err(|_| "Grobid state lock poisoned while waiting for initialization".to_string())?;
     if timeout_result.timed_out() {
         return Err("Timed out waiting for Grobid engine initialization".to_string());
     }
@@ -630,27 +779,21 @@ pub(crate) async fn grobid_ensure_ready(
     state: State<'_, GrobidEngineState>,
 ) -> Result<String, String> {
     let should_init = {
-        let mut guard = state.status.lock().unwrap();
+        let mut guard = lock_or_recover(&state.status);
         match guard.as_str() {
             "ready" => return Ok("ready".to_string()),
             "error" => {
-                let err = state
-                    .error_msg
-                    .lock()
-                    .unwrap()
+                let err = lock_or_recover(&state.error_msg)
                     .clone()
                     .unwrap_or_else(|| "unknown error".to_string());
                 return Err(format!(
                     "Grobid engine previously failed to initialize: {err}"
                 ));
             }
-            "initializing" | "uninitialized" => {
-                if *guard == "initializing" {
-                    false
-                } else {
-                    *guard = "initializing".to_string();
-                    true
-                }
+            "initializing" => false,
+            "uninitialized" => {
+                *guard = "initializing".to_string();
+                true
             }
             other => {
                 return Err(format!("Grobid engine in unexpected state: {other}"));
@@ -763,17 +906,12 @@ pub(crate) async fn grobid_ensure_ready(
 
     let final_result = match result {
         Ok(Ok(())) => {
-            *status_arc.lock().unwrap() = "ready".to_string();
+            *lock_or_recover(&status_arc) = "ready".to_string();
             Ok("ready".to_string())
         }
-        Ok(Err(e)) => {
-            *status_arc.lock().unwrap() = "error".to_string();
-            *error_arc.lock().unwrap() = Some(e.clone());
-            Err(e)
-        }
-        Err(e) => {
-            *status_arc.lock().unwrap() = "error".to_string();
-            *error_arc.lock().unwrap() = Some(e.clone());
+        Ok(Err(e)) | Err(e) => {
+            *lock_or_recover(&status_arc) = "error".to_string();
+            *lock_or_recover(&error_arc) = Some(e.clone());
             Err(e)
         }
     };
@@ -792,9 +930,9 @@ pub(crate) async fn grobid_parse_document(
     let force_reparse = force.unwrap_or(false);
     let structure_only = structure_only.unwrap_or(false);
 
-    // Structure-only re-parse
+    // Structure-only re-parse: reuse cached metadata/refs, re-run fulltext.
     if structure_only {
-        let cached = state.cached_result.lock().unwrap().clone();
+        let cached = lock_or_recover(&state.cached_result).clone();
         if let Some((ref cached_path, ref cached_doc)) = cached {
             if cached_path == &file_path {
                 let path = PathBuf::from(&file_path);
@@ -813,6 +951,8 @@ pub(crate) async fn grobid_parse_document(
 
                 let cached_meta = cached_doc.metadata.clone();
                 let cached_refs = cached_doc.references.clone();
+                let cached_refs_parsed =
+                    cached_doc.references_parsed || !cached_doc.references.is_empty();
                 let cached_result_arc = state.cached_result.clone();
 
                 let parse_result =
@@ -822,24 +962,25 @@ pub(crate) async fn grobid_parse_document(
                                 "[grobid] structure_only re-parse for {}",
                                 path.display()
                             );
-                            let (sections, figures, tables) = extract_structure(&path);
+                            let (sections, figures, tables, equations) = extract_structure(&path);
 
                             Ok(GrobidDocumentOutput {
                                 metadata: cached_meta,
                                 sections,
                                 figures,
                                 tables,
-                                equations: Vec::new(),
+                                equations,
                                 references: cached_refs,
+                                references_parsed: cached_refs_parsed,
                             })
                         },
                     )
                     .await
                     .map_err(|e| format!("spawn_blocking failed: {e}"))?;
 
-                match parse_result {
+                return match parse_result {
                     Ok(result) => {
-                        *cached_result_arc.lock().unwrap() =
+                        *lock_or_recover(&cached_result_arc) =
                             Some((file_path.clone(), result.clone()));
                         // Only save cache if result has meaningful content
                         if !result.sections.is_empty() || !result.references.is_empty() {
@@ -861,7 +1002,7 @@ pub(crate) async fn grobid_parse_document(
                                 error: None,
                             },
                         );
-                        return Ok(result);
+                        Ok(result)
                     }
                     Err(e) => {
                         let _ = app_clone.emit(
@@ -874,9 +1015,9 @@ pub(crate) async fn grobid_parse_document(
                                 error: Some(e.clone()),
                             },
                         );
-                        return Err(e);
+                        Err(e)
                     }
-                }
+                };
             }
         }
         eprintln!(
@@ -902,20 +1043,20 @@ pub(crate) async fn grobid_parse_document(
 
     if !force_reparse {
         let mem_cached = {
-            let guard = state.cached_result.lock().unwrap();
-            if let Some((ref p, ref r)) = *guard {
-                if p == &file_path {
+            let guard = lock_or_recover(&state.cached_result);
+            match guard.as_ref() {
+                Some((p, r)) if p == &file_path => {
                     eprintln!("[grobid] in-memory cache HIT for {}", file_path);
                     Some(r.clone())
-                } else {
+                }
+                Some((p, _)) => {
                     eprintln!(
                         "[grobid] in-memory cache MISS (cached={}, requested={})",
                         p, file_path
                     );
                     None
                 }
-            } else {
-                None
+                None => None,
             }
         };
         let file_cached = if mem_cached.is_none() {
@@ -926,11 +1067,12 @@ pub(crate) async fn grobid_parse_document(
 
         if let Some(doc) = mem_cached.or(file_cached) {
             let has_sections = !doc.sections.is_empty();
-            let has_references = !doc.references.is_empty();
+            // An empty reference list is only "complete" if extraction ran.
+            let has_references = !doc.references.is_empty() || doc.references_parsed;
 
             if has_sections && has_references {
                 eprintln!("[grobid] using complete cache for {}", file_path);
-                *state.cached_result.lock().unwrap() = Some((file_path.clone(), doc.clone()));
+                *lock_or_recover(&state.cached_result) = Some((file_path.clone(), doc.clone()));
                 let _ = app.emit(
                     "grobid-parse-event",
                     GrobidParseEvent {
@@ -970,7 +1112,7 @@ pub(crate) async fn grobid_parse_document(
     }
 
     // Ensure engine is ready
-    let status = { state.status.lock().unwrap().clone() };
+    let status = lock_or_recover(&state.status).clone();
     if status != "ready" {
         let _ = app.emit(
             "grobid-parse-event",
@@ -999,7 +1141,7 @@ pub(crate) async fn grobid_parse_document(
     }
 
     let parse_desc = if need_structure && need_references {
-        "正在重新解析结构和参考文献…".to_string()
+        "正在解析 PDF（结构与参考文献）…".to_string()
     } else if need_structure {
         "正在重新解析文档结构…".to_string()
     } else if need_references {
@@ -1023,55 +1165,85 @@ pub(crate) async fn grobid_parse_document(
     let cached_result_arc = state.cached_result.clone();
 
     let parse_result = tauri::async_runtime::spawn_blocking(move || -> Result<GrobidDocumentOutput, String> {
-        let (sections, figures, tables) = if need_structure {
-            eprintln!("[grobid] re-parsing structure (sections missing from cache)");
-            extract_structure(&path)
-        } else {
-            eprintln!("[grobid] using cached sections, skipping structure re-parse");
-            (
-                cached_sections_opt.unwrap_or_default(),
-                cached_figures_opt.unwrap_or_default(),
-                cached_tables_opt.unwrap_or_default(),
-            )
-        };
+        // The common case (fresh parse or everything missing): one fulltext
+        // pass produces structure + metadata + references together.
+        if need_structure {
+            match parse_full_document(&path) {
+                Ok(mut doc) => {
+                    // Cached metadata (if any partial cache existed) wins — it
+                    // may carry enrichment from previous runs. Borrow only:
+                    // the multi-pass fallback below still needs these options.
+                    if let Some(meta) = cached_meta_opt.as_ref() {
+                        doc.metadata = meta.clone();
+                    }
+                    // Cached references carry crossref/ranking enrichment that
+                    // a fresh parse would discard.
+                    if !need_references {
+                        doc.references = cached_refs_opt.clone().unwrap_or_default();
+                    }
+                    return Ok(doc);
+                }
+                Err(e) => {
+                    eprintln!("[grobid] one-pass parse failed ({e}); falling back to multi-pass");
+                }
+            }
 
-        let metadata = if cached_meta_opt.is_some() {
-            eprintln!("[grobid] using cached metadata, skipping header re-parse");
-            cached_meta_opt.clone().unwrap()
+            // Multi-pass fallback: manual TEI structure + header + references.
+            let (sections, figures, tables, equations) = extract_structure(&path);
+
+            let metadata = if let Some(meta) = cached_meta_opt {
+                eprintln!("[grobid] using cached metadata, skipping header re-parse");
+                meta
+            } else {
+                match grobid_rs::process_header_structured(&path) {
+                    Ok(meta) => map_metadata(&meta),
+                    Err(e) => {
+                        eprintln!("[grobid] header parsing failed: {e}");
+                        GrobidMetadataOutput {
+                            title: None,
+                            authors: Vec::new(),
+                            abstract_text: None,
+                            date: None,
+                            doi: None,
+                            venue: None,
+                            keywords: Vec::new(),
+                        }
+                    }
+                }
+            };
+
+            let references = if need_references {
+                eprintln!("[grobid] re-parsing references (missing from cache)");
+                match grobid_rs::process_references_structured(&path) {
+                    Ok(refs) => (map_references(&refs), true),
+                    Err(e) => {
+                        eprintln!("[grobid] references parsing failed: {e}");
+                        (cached_refs_opt.unwrap_or_default(), false)
+                    }
+                }
+            } else {
+                eprintln!("[grobid] using cached references, skipping references re-parse");
+                (cached_refs_opt.unwrap_or_default(), true)
+            };
+
+            return Ok(GrobidDocumentOutput {
+                metadata,
+                sections,
+                figures,
+                tables,
+                equations,
+                references: references.0,
+                references_parsed: references.1,
+            });
+        }
+
+        // Structure is cached; only references may be missing. The dedicated
+        // references service is cheaper than a full fulltext pass.
+        let metadata = if let Some(meta) = cached_meta_opt {
+            meta
         } else {
             match grobid_rs::process_header_structured(&path) {
-                Ok(meta) => GrobidMetadataOutput {
-                    title: meta.title.clone(),
-                    authors: meta
-                        .authors
-                        .iter()
-                        .map(|a| GrobidAuthorOutput {
-                            first_name: a.first_name.clone(),
-                            middle_name: a.middle_name.clone(),
-                            last_name: a.last_name.clone(),
-                            full_name: a.full_name.clone(),
-                            email: a.email.clone(),
-                            affiliation: a.affiliation.clone(),
-                            identifier: a.identifier.clone(),
-                        })
-                        .collect(),
-                    abstract_text: meta.abstract_text.clone(),
-                    date: meta.date.as_ref().map(|d| GrobidDateOutput {
-                        year: d.year.clone(),
-                        month: d.month.clone(),
-                        day: d.day.clone(),
-                        raw: d.raw.clone(),
-                    }),
-                    doi: meta.doi.clone(),
-                    venue: meta.venue.as_ref().map(|v| GrobidVenueOutput {
-                        name: v.name.clone(),
-                        volume: v.volume.clone(),
-                        issue: v.issue.clone(),
-                        pages: v.pages.clone(),
-                        publisher: v.publisher.clone(),
-                    }),
-                    keywords: meta.keywords.clone(),
-                },
+                Ok(meta) => map_metadata(&meta),
                 Err(e) => {
                     eprintln!("[grobid] header parsing failed: {e}");
                     GrobidMetadataOutput {
@@ -1087,52 +1259,27 @@ pub(crate) async fn grobid_parse_document(
             }
         };
 
-        let references = if !need_references {
-            eprintln!("[grobid] using cached references, skipping references re-parse");
-            cached_refs_opt.unwrap_or_default()
-        } else {
+        let references = if need_references {
             eprintln!("[grobid] re-parsing references (missing from cache)");
             match grobid_rs::process_references_structured(&path) {
-                Ok(refs) => refs
-                    .iter()
-                    .map(|r| GrobidRefOutput {
-                        id: r.id.clone(),
-                        title: r.title.clone(),
-                        authors: r.authors.clone(),
-                        year: r.date.as_ref().and_then(|d| d.year.clone()),
-                        month: r.date.as_ref().and_then(|d| d.month.clone()),
-                        day: r.date.as_ref().and_then(|d| d.day.clone()),
-                        date_raw: r.date.as_ref().and_then(|d| d.raw.clone()),
-                        venue: r.venue.clone(),
-                        volume: r.volume.clone(),
-                        issue: r.issue.clone(),
-                        pages: r.pages.clone(),
-                        publisher: r.publisher.clone(),
-                        doi: r.doi.clone(),
-                        raw: r.raw.clone(),
-                        crossref_journal: None,
-                        crossref_abstract: None,
-                        crossref_doi: None,
-                        crossref_url: None,
-                        crossref_authors: None,
-                        crossref_date: None,
-                        ranking: None,
-                    })
-                    .collect(),
+                Ok(refs) => (map_references(&refs), true),
                 Err(e) => {
                     eprintln!("[grobid] references parsing failed: {e}");
-                    cached_refs_opt.unwrap_or_default()
+                    (cached_refs_opt.unwrap_or_default(), false)
                 }
             }
+        } else {
+            (cached_refs_opt.unwrap_or_default(), true)
         };
 
         Ok(GrobidDocumentOutput {
             metadata,
-            sections,
-            figures,
-            tables,
+            sections: cached_sections_opt.unwrap_or_default(),
+            figures: cached_figures_opt.unwrap_or_default(),
+            tables: cached_tables_opt.unwrap_or_default(),
             equations: Vec::new(),
-            references,
+            references: references.0,
+            references_parsed: references.1,
         })
     })
     .await
@@ -1140,10 +1287,11 @@ pub(crate) async fn grobid_parse_document(
 
     match parse_result {
         Ok(result) => {
-            *cached_result_arc.lock().unwrap() = Some((file_path.clone(), result.clone()));
+            *lock_or_recover(&cached_result_arc) = Some((file_path.clone(), result.clone()));
             // Only save cache if result has meaningful content (avoid orphan empty caches)
-            if !result.sections.is_empty() || !result.references.is_empty()
-                || result.metadata.title.as_ref().map_or(false, |t| !t.trim().is_empty())
+            if !result.sections.is_empty()
+                || !result.references.is_empty()
+                || result.metadata.title.as_ref().is_some_and(|t| !t.trim().is_empty())
             {
                 let pdf_path = PathBuf::from(&file_path);
                 save_grobid_json_cache(&pdf_path, &result);
@@ -1193,24 +1341,23 @@ pub(crate) async fn grobid_batch_parse(
 
     if let Err(e) = grobid_ensure_ready(state.clone()).await {
         eprintln!("[grobid] batch: engine init failed: {e}");
-        for file_path in &paths {
-            let _ = app.emit(
-                "grobid-parse-event",
-                GrobidParseEvent {
-                    status: "error".to_string(),
-                    message: format!("引擎初始化失败: {e}"),
-                    file_path: Some(file_path.clone()),
-                    result: None,
-                    error: Some(e.clone()),
-                },
-            );
-        }
+        let _ = app.emit(
+            "grobid-parse-event",
+            GrobidParseEvent {
+                status: "error".to_string(),
+                message: format!("引擎初始化失败: {e}"),
+                file_path: None,
+                result: None,
+                error: Some(e.clone()),
+            },
+        );
         return Err(e);
     }
 
     let mut parsed_paths = Vec::new();
 
     for file_path in &paths {
+        // grobid_parse_document emits its own per-file progress/error events.
         match grobid_parse_document(
             app.clone(),
             file_path.clone(),
@@ -1225,16 +1372,6 @@ pub(crate) async fn grobid_batch_parse(
             }
             Err(e) => {
                 eprintln!("[grobid] batch: failed to parse {}: {}", file_path, e);
-                let _ = app.emit(
-                    "grobid-parse-event",
-                    GrobidParseEvent {
-                        status: "error".to_string(),
-                        message: format!("解析失败: {}", e),
-                        file_path: Some(file_path.clone()),
-                        result: None,
-                        error: Some(e),
-                    },
-                );
             }
         }
     }
@@ -1261,6 +1398,7 @@ pub(crate) async fn grobid_save_ref_enrichment(
     ranking_zone: Option<i32>,
     ranking_is_top: Option<bool>,
     ranking_is_oa: Option<bool>,
+    state: State<'_, GrobidEngineState>,
 ) -> Result<(), String> {
     let pdf_path = PathBuf::from(&file_path);
     let cache_path = grobid_cache_path(&pdf_path);
@@ -1305,6 +1443,18 @@ pub(crate) async fn grobid_save_ref_enrichment(
     }
 
     save_grobid_json_cache(&pdf_path, &doc);
+
+    // Keep the in-memory cache in sync so the UI sees the enrichment without
+    // waiting for a reload from disk.
+    {
+        let mut guard = lock_or_recover(&state.cached_result);
+        if let Some((p, cached)) = guard.as_mut() {
+            if p == &file_path {
+                *cached = doc.clone();
+            }
+        }
+    }
+
     eprintln!(
         "[grobid] saved enrichment for ref {} in {}",
         ref_index,
@@ -1325,6 +1475,6 @@ pub(crate) fn grobid_clear_cache(
             .map_err(|e| format!("Failed to delete cache file: {e}"))?;
         eprintln!("[grobid] deleted JSON cache: {}", cache_path.display());
     }
-    *state.cached_result.lock().unwrap() = None;
+    *lock_or_recover(&state.cached_result) = None;
     Ok(())
 }

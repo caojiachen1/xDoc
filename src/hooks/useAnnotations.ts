@@ -37,6 +37,10 @@ export function useAnnotations(
   const annotationDrawingRef = useRef(false);
   const annotationCurrentShapeRef = useRef<AnnotationShape | null>(null);
   const annotationSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Path whose annotations have finished loading. The debounced save checks
+  // it so a document switch can't persist the previous document's shapes
+  // under the new path while the load is still in flight.
+  const confirmedDocPathRef = useRef("");
 
   // ── Core state operations ────────────────────────────────────────
   const pushAnnotationState = useCallback((newAnnotations: AnnotationShape[]) => {
@@ -47,28 +51,22 @@ export function useAnnotations(
   }, [annotations]);
 
   const handleAnnotationUndo = useCallback(() => {
-    setAnnotationHistory(prev => {
-      if (prev.length === 0) return prev;
-      const newHistory = [...prev];
-      const lastState = newHistory.pop()!;
-      setAnnotationRedoStack(r => [...r, annotations]);
-      setAnnotations(lastState);
-      pageAnnotationsRef.current.set(annotationPageRef.current, lastState);
-      return newHistory;
-    });
-  }, [annotations]);
+    if (annotationHistory.length === 0) return;
+    const lastState = annotationHistory[annotationHistory.length - 1];
+    setAnnotationHistory(annotationHistory.slice(0, -1));
+    setAnnotationRedoStack(prev => [...prev.slice(-100), annotations]);
+    setAnnotations(lastState);
+    pageAnnotationsRef.current.set(annotationPageRef.current, lastState);
+  }, [annotationHistory, annotations]);
 
   const handleAnnotationRedo = useCallback(() => {
-    setAnnotationRedoStack(prev => {
-      if (prev.length === 0) return prev;
-      const newStack = [...prev];
-      const nextState = newStack.pop()!;
-      setAnnotationHistory(h => [...h, annotations]);
-      setAnnotations(nextState);
-      pageAnnotationsRef.current.set(annotationPageRef.current, nextState);
-      return newStack;
-    });
-  }, [annotations]);
+    if (annotationRedoStack.length === 0) return;
+    const nextState = annotationRedoStack[annotationRedoStack.length - 1];
+    setAnnotationRedoStack(annotationRedoStack.slice(0, -1));
+    setAnnotationHistory(prev => [...prev.slice(-100), annotations]);
+    setAnnotations(nextState);
+    pageAnnotationsRef.current.set(annotationPageRef.current, nextState);
+  }, [annotationRedoStack, annotations]);
 
   const handleAnnotationModeChange = useCallback((mode: AnnotationTool) => {
     annotationDrawingRef.current = false;
@@ -81,11 +79,12 @@ export function useAnnotations(
     if (!documentPath) return;
     if (annotationSaveTimerRef.current) clearTimeout(annotationSaveTimerRef.current);
     annotationSaveTimerRef.current = setTimeout(() => {
-      if (documentPath) {
-        annotationSave(documentPath, pdfPageIndex, JSON.stringify(annotations)).catch(e =>
-          console.error("Failed to save annotations:", e)
-        );
-      }
+      // Skip while the new document's annotations are still loading —
+      // `annotations` may still hold the previous document's shapes.
+      if (confirmedDocPathRef.current !== documentPath) return;
+      annotationSave(documentPath, pdfPageIndex, JSON.stringify(annotations)).catch(e =>
+        console.error("Failed to save annotations:", e)
+      );
     }, 800);
     return () => {
       if (annotationSaveTimerRef.current) clearTimeout(annotationSaveTimerRef.current);
@@ -94,19 +93,30 @@ export function useAnnotations(
 
   // ── Load annotations when document opens ─────────────────────────
   useEffect(() => {
+    // Reset stale state immediately: neither display nor the debounced save
+    // should see the previous document's annotations under this path.
+    setAnnotations([]);
+    setAnnotationHistory([]);
+    setAnnotationRedoStack([]);
+    pageAnnotationsRef.current = new Map();
+    confirmedDocPathRef.current = "";
+
     if (!documentPath) return;
+    let stale = false;
     annotationLoad(documentPath)
       .then(records => {
+        if (stale) return;
         const map = new Map<number, AnnotationShape[]>();
         for (const rec of records) {
           try { map.set(rec.page_index, JSON.parse(rec.shapes_json)); } catch { /* skip bad records */ }
         }
         pageAnnotationsRef.current = map;
-        annotationPageRef.current = pdfPageIndex;
-        setAnnotations(map.get(pdfPageIndex) ?? []);
+        setAnnotations(map.get(annotationPageRef.current) ?? []);
+        confirmedDocPathRef.current = documentPath;
       })
       .catch(e => console.error("Failed to load annotations:", e));
-  }, [documentPath]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => { stale = true; };
+  }, [documentPath]);
 
   // ── Save annotations when switching pages ────────────────────────
   useEffect(() => {

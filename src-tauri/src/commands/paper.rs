@@ -133,13 +133,32 @@ pub(crate) fn paper_rename(old_path: String, new_title: String) -> Result<String
         .chars()
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            // Control characters are rejected by Windows file APIs.
+            c if (c as u32) < 0x20 => '_',
             _ => c,
         })
-        .collect();
-    let sanitized = sanitized.trim().to_string();
+        // Trailing dots/spaces are stripped by Windows or make the name invalid.
+        .collect::<String>()
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .to_string();
     if sanitized.is_empty() {
         return Ok(old_path);
     }
+
+    // Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+    // can't be used as file names even with an extension.
+    let reserved = ["CON", "PRN", "AUX", "NUL"];
+    let stem_upper = sanitized.to_uppercase();
+    let is_reserved = reserved.contains(&stem_upper.as_str())
+        || (stem_upper.len() >= 4
+            && (stem_upper.starts_with("COM") || stem_upper.starts_with("LPT"))
+            && stem_upper.as_bytes()[3].is_ascii_digit());
+    let sanitized = if is_reserved {
+        format!("_{}", sanitized)
+    } else {
+        sanitized
+    };
 
     let new_name = if ext.is_empty() {
         sanitized.clone()

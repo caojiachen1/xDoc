@@ -128,6 +128,9 @@ export interface GrobidDocumentOutput {
   tables: GrobidTableOutput[];
   equations: GrobidEquationOutput[];
   references: GrobidRefOutput[];
+  /** True once reference extraction has actually run — an empty reference
+   *  list can be a real result, not a missing piece. */
+  references_parsed?: boolean;
 }
 
 // ── UI Enums / Types ────────────────────────────────────────────────────────

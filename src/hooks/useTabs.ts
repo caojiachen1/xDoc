@@ -58,32 +58,29 @@ export function useTabs(
   }, [tabs, onDocumentChange]);
 
   const closeTab = useCallback((tabId: string, clearDoc: () => void, loadPageData: (path: string, page: number) => Promise<void>, triggerGrobid: (path: string) => void, _modelLoaded: boolean, _scoreThreshold: number) => {
-    const currentPage = getCurrentPageIndex();
-    setTabs(prev => {
-      const idx = prev.findIndex(t => t.id === tabId);
-      if (idx === -1) return prev;
-      const newTabs = prev.filter(t => t.id !== tabId);
-      if (tabId === activeTabId) {
-        const newActiveIdx = Math.min(idx, newTabs.length - 1);
-        const newActive = newTabs[newActiveIdx];
-        if (newActive) {
-          setActiveTabId(newActive.id);
-          if (newActive.type === "reader" && newActive.documentPath) {
-            onDocumentChange(newActive.documentPath);
-            loadPageData(newActive.documentPath, newActive.savedPageIndex ?? 0);
-            triggerGrobid(newActive.documentPath);
-          } else {
-            onDocumentChange(null);
-            clearDoc();
-          }
+    const idx = tabs.findIndex(t => t.id === tabId);
+    if (idx === -1) return;
+    const newTabs = tabs.filter(t => t.id !== tabId);
+    setTabs(newTabs);
+
+    // Only the active tab's close changes what's displayed. Side effects live
+    // outside the state updater so StrictMode double-rendering can't fire
+    // duplicate loads.
+    if (tabId === activeTabId) {
+      const newActive = newTabs[Math.min(idx, newTabs.length - 1)];
+      if (newActive) {
+        setActiveTabId(newActive.id);
+        if (newActive.type === "reader" && newActive.documentPath) {
+          onDocumentChange(newActive.documentPath);
+          loadPageData(newActive.documentPath, newActive.savedPageIndex ?? 0);
+          triggerGrobid(newActive.documentPath);
+        } else {
+          onDocumentChange(null);
+          clearDoc();
         }
       }
-      // Save current page to the tab being closed (for state consistency)
-      return newTabs.map(t =>
-        t.id === tabId ? { ...t, savedPageIndex: currentPage } : t
-      );
-    });
-  }, [activeTabId, onDocumentChange, getCurrentPageIndex]);
+    }
+  }, [tabs, activeTabId, onDocumentChange, getCurrentPageIndex]);
 
   const switchToTab = useCallback((tabId: string, clearDoc: () => void, loadPageData: (path: string, page: number) => Promise<void>, triggerGrobid: (path: string) => void) => {
     // Save current page of the outgoing tab before switching

@@ -30,3 +30,5 @@ lib/
 !README.md
 !PLUGIN_DEVELOPMENT_GUIDE.md
 !OCR_MODEL_GUIDE.md
+# ZCode tool config
+.zcodeignore

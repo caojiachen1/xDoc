@@ -128,8 +128,7 @@ function parseXmpMetadata(xmpXml: string): Partial<PaperMetadata> {
     result.journal = getTextContent(getPrismElement("publicationName")) ??
                      getTextContent(getPrismElement("pubTitle"));
     result.journalAbbrev = cleanString(getPrismElement("shortTitle")?.textContent);
-    result.url = cleanString(getPrismElement("url")?.textContent) ??
-                 cleanString(getPrismElement("aggregationType")?.textContent);
+    result.url = cleanString(getPrismElement("url")?.textContent);
 
     // PDF namespace
     if (!result.keywords) {
@@ -249,11 +248,17 @@ export async function extractMetadata(base64Data: string): Promise<PaperMetadata
         const xmp = parseXmpMetadata(xmpRaw);
         // Merge XMP data, preferring XMP over Info Dictionary for most fields
         for (const [key, value] of Object.entries(xmp)) {
-          if (value !== undefined && value !== null) {
-            const k = key as keyof PaperMetadata;
-            if (!result[k] || (Array.isArray(value) && (value as unknown[]).length > 0)) {
-              (result as Record<string, unknown>)[k] = value;
-            }
+          if (value === undefined || value === null) continue;
+          const k = key as keyof PaperMetadata;
+          const existing = result[k];
+          const existingIsEmpty =
+            Array.isArray(existing) ? existing.length === 0 : !existing;
+          const valueIsNonEmptyArray =
+            Array.isArray(value) && (value as unknown[]).length > 0;
+          // An empty array from the Info dictionary is truthy but still
+          // "nothing" — it must not block an XMP override.
+          if (existingIsEmpty || valueIsNonEmptyArray) {
+            (result as Record<string, unknown>)[k] = value;
           }
         }
       }

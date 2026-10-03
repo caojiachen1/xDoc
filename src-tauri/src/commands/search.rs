@@ -22,7 +22,7 @@ use super::{
     bind_pdfium_with_candidates, LayoutBox, ModelState,
     resolve_model_path, resolve_dll_dir,
 };
-use super::model::infer_layout_boxes;
+use super::model::infer_layout_boxes_ctx;
 use super::ocr::OcrState;
 use pdfium_render::prelude::{PdfPageObjectsCommon, PdfRenderConfig, PdfPageRenderRotation};
 
@@ -372,24 +372,27 @@ pub(crate) fn run_ocr_for_index(
             let model_cfg = ocr_models::find_gguf_model(model_id)
                 .ok_or_else(|| format!("Unknown GGUF OCR model: {}", model_id))?;
 
-            let temp_dir = std::env::temp_dir();
-            let temp_path = temp_dir.join(format!(
-                "xdoc_ocr_index_p{}_r{}.png", page_index, region_index
-            ));
+            let temp_path = super::ocr::unique_temp_path(
+                &format!("xdoc_ocr_index_p{page_index}_r{region_index}"),
+                "png",
+            );
             cropped.save(&temp_path)
                 .map_err(|e| format!("Failed to save temp image: {e}"))?;
 
-            let text = {
+            let infer_result = {
                 let mut guard = gguf_backend.lock().unwrap();
-                let backend = guard.as_mut().ok_or("GGUF backend not initialized")?;
-                backend
-                    .infer_streaming(model_root, model_cfg, &temp_path, &mut |_| {})
-                    .map_err(|e| format!("OCR inference failed: {e}"))?
-                    .text
+                match guard.as_mut() {
+                    Some(backend) => backend
+                        .infer_streaming(model_root, model_cfg, &temp_path, &mut |_| {})
+                        .map(|r| r.text)
+                        .map_err(|e| format!("OCR inference failed: {e}")),
+                    None => Err("GGUF backend not initialized".to_string()),
+                }
             };
 
+            // Clean up on success AND error paths.
             let _ = std::fs::remove_file(&temp_path);
-            Ok(text)
+            infer_result
         }
         OcrEngine::Ppocrv6 => {
             let model_info = ocr_models::find_ppocrv6_model_by_id(model_id)
@@ -511,6 +514,11 @@ pub(crate) async fn search_index_paper_ocr(
 
     let conn = rusqlite::Connection::open(&db.path)
         .map_err(|e| format!("Failed to open DB: {e}"))?;
+    // WAL allows only one writer; without a busy timeout any concurrent write
+    // (settings, annotations, OCR cache) fails this index immediately with
+    // "database is locked".
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| format!("Failed to set busy timeout: {e}"))?;
 
     // When force_refresh: clear cached OCR data for this paper
     if do_refresh {
@@ -581,7 +589,7 @@ pub(crate) async fn search_index_paper_ocr(
         let boxes: Vec<LayoutBox> = {
             let mut guard = session_arc.lock().await;
             if let Some(ref mut session) = *guard {
-                infer_layout_boxes(session, &page_image, threshold).unwrap_or_default()
+                infer_layout_boxes_ctx(session, &page_image, threshold, Some((file_path.as_str(), page_idx))).unwrap_or_default()
             } else {
                 vec![LayoutBox {
                     cls_id: 22,
@@ -660,10 +668,17 @@ pub(crate) async fn search_index_paper_ocr(
             eprintln!("[search-ocr] p{} r{}/{}: cache miss, running OCR (region: {},{},{},{})",
                 page_idx, region_idx + 1, total_paragraphs, ixmin, iymin, ixmax, iymax);
 
-            // Crop and run OCR (CPU-heavy → spawn_blocking)
-            let cx = (region.xmin.clamp(0.0, img_w) as u32, region.ymin.clamp(0.0, img_h) as u32);
-            let crop_w = ((region.xmax - region.xmin).clamp(1.0, img_w - cx.0 as f32) as u32).max(1);
-            let crop_h = ((region.ymax - region.ymin).clamp(1.0, img_h - cx.1 as f32) as u32).max(1);
+            // Crop and run OCR. Clamp coordinates strictly inside the image:
+            // `f32::clamp` panics when min > max, which happens when a layout
+            // box sits exactly on the right/bottom edge.
+            if img_w < 1.0 || img_h < 1.0 {
+                continue;
+            }
+            let cx = ((region.xmin.clamp(0.0, img_w - 1.0)) as u32, (region.ymin.clamp(0.0, img_h - 1.0)) as u32);
+            let avail_w = (img_w - cx.0 as f32).max(1.0);
+            let avail_h = (img_h - cx.1 as f32).max(1.0);
+            let crop_w = ((region.xmax - region.xmin).clamp(1.0, avail_w) as u32).max(1);
+            let crop_h = ((region.ymax - region.ymin).clamp(1.0, avail_h) as u32).max(1);
             let cropped = page_image.crop_imm(cx.0, cx.1, crop_w, crop_h);
 
             let raw_text = run_ocr_for_index(
@@ -723,10 +738,12 @@ pub(crate) async fn search_index_paper_ocr(
     let all_text: String = pages_text.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" ");
     let language = crate::settings_db::detect_text_language(&all_text);
 
-    let _ = conn.execute(
+    // Swallowing this DELETE's error and continuing to INSERT would leave
+    // duplicate FTS rows for the paper.
+    conn.execute(
         "DELETE FROM papers_fts WHERE paper_id = ?1",
         rusqlite::params![&pid],
-    );
+    ).map_err(|e| format!("Failed to clear old FTS index: {e}"))?;
 
     for (page_idx, text) in &pages_text {
         if !text.trim().is_empty() {

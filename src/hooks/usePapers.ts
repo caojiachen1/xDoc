@@ -1,7 +1,7 @@
 /**
  * usePapers — Paper library management (import, delete, metadata extraction).
  */
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { PaperInfo } from "../components/HomePage";
@@ -23,6 +23,13 @@ export function usePapers(
 ) {
   const [papersList, setPapersList] = useState<PaperInfo[]>([]);
   const [extractingPaperId, setExtractingPaperId] = useState<string | null>(null);
+
+  // Latest-value refs: memoized handlers below would otherwise capture these
+  // once and keep using a stale LLM config / rename callback.
+  const llmSettingsRef = useRef(llmSettings);
+  const onPaperRenamedRef = useRef(onPaperRenamed);
+  useEffect(() => { llmSettingsRef.current = llmSettings; });
+  useEffect(() => { onPaperRenamedRef.current = onPaperRenamed; });
 
   // ── Load papers from DB (called on init) ─────────────────────────
   const loadPapersFromDb = useCallback(async () => {
@@ -130,7 +137,7 @@ export function usePapers(
     setExtractingPaperId(paperId);
     try {
       const base64Data = await invoke<string>("read_file_base64", { filePath: paper.path });
-      const metadata = await extractMetadataEnhanced(paper.path, base64Data, llmSettings);
+      const metadata = await extractMetadataEnhanced(paper.path, base64Data, llmSettingsRef.current);
       let renamedPaper = { ...paper, metadata, metadataExtracted: true };
         if (metadata.title && paper.managedPath) {
           try {
@@ -140,7 +147,7 @@ export function usePapers(
             renamedPaper.path = newPath;
             renamedPaper.managedPath = newPath;
             renamedPaper.name = newPath.replace(/\\/g, "/").split("/").pop() || renamedPaper.name;
-            if (oldPath !== newPath) onPaperRenamed?.(paperId, oldPath, newPath);
+            if (oldPath !== newPath) onPaperRenamedRef.current?.(paperId, oldPath, newPath);
           } catch (e) { console.warn("[App] rename failed:", e); }
         }
       setPapersList(prev => prev.map(p => p.id === paperId ? renamedPaper : p));
@@ -157,22 +164,20 @@ export function usePapers(
 
   // ── Translation updates ──────────────────────────────────────────
   const handleUpdateTitleTranslation = useCallback(async (paperId: string, translation: string) => {
-    setPapersList(prev => prev.map(p => {
-      if (p.id !== paperId) return p;
-      const updated: PaperInfo = { ...p, metadata: { ...p.metadata, titleTranslation: translation } };
-      savePaper(paperInfoToRecord(updated)).catch(e => console.warn("[App] persist titleTranslation failed:", e));
-      return updated;
-    }));
-  }, []);
+    const paper = papersList.find(p => p.id === paperId);
+    if (!paper) return;
+    const updated: PaperInfo = { ...paper, metadata: { ...paper.metadata, titleTranslation: translation } };
+    setPapersList(prev => prev.map(p => p.id === paperId ? updated : p));
+    try { await savePaper(paperInfoToRecord(updated)); } catch (e) { console.warn("[App] persist titleTranslation failed:", e); }
+  }, [papersList]);
 
   const handleUpdateAbstractTranslation = useCallback(async (paperId: string, translation: string) => {
-    setPapersList(prev => prev.map(p => {
-      if (p.id !== paperId) return p;
-      const updated: PaperInfo = { ...p, metadata: { ...p.metadata, abstractTranslation: translation } };
-      savePaper(paperInfoToRecord(updated)).catch(e => console.warn("[App] persist abstractTranslation failed:", e));
-      return updated;
-    }));
-  }, []);
+    const paper = papersList.find(p => p.id === paperId);
+    if (!paper) return;
+    const updated: PaperInfo = { ...paper, metadata: { ...paper.metadata, abstractTranslation: translation } };
+    setPapersList(prev => prev.map(p => p.id === paperId ? updated : p));
+    try { await savePaper(paperInfoToRecord(updated)); } catch (e) { console.warn("[App] persist abstractTranslation failed:", e); }
+  }, [papersList]);
 
   return {
     papersList, setPapersList,

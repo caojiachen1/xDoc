@@ -224,12 +224,63 @@ function renderKatex(html: string): string {
   return result;
 }
 
+// ── Sanitization ───────────────────────────────────────────────────────────
+
+// Everything renderLatexToHtml returns lands in dangerouslySetInnerHTML, and
+// its inputs include text extracted from PDFs (GROBID/OCR), remote APIs
+// (CrossRef) and LLM output. The pipeline output is therefore sanitized
+// through a strict allowlist: anything not explicitly allowed is unwrapped
+// (its text survives, its markup does not), so hostile markup cannot reach
+// the DOM while <mark> highlighting, LaTeX-generated tags and KaTeX's
+// HTML/MathML output keep working.
+const ALLOWED_TAGS = new Set([
+  "mark", "b", "i", "u", "em", "strong", "code", "sup", "sub", "span", "div",
+  "br", "p", "table", "thead", "tbody", "tr", "td", "ul", "ol", "li",
+  // KaTeX HTML + MathML output
+  "math", "semantics", "annotation", "annotation-xml", "mrow", "mi", "mn", "mo",
+  "ms", "mtext", "mspace", "mfrac", "msqrt", "mroot", "msub", "msup", "msubsup",
+  "munder", "mover", "munderover", "mmultiscripts", "mprescripts", "none",
+  "mstyle", "merror", "mpadded", "mphantom", "mtable", "mtr", "mtd",
+  "mlabeledtr", "maction", "menclose", "msline", "mscarries", "msgroup",
+  "msrow", "msstack", "mlongdiv",
+]);
+const ALLOWED_ATTRS = new Set(["class", "style", "aria-hidden", "role", "encoding", "xmlns"]);
+
+export function sanitizeRenderedHtml(html: string): string {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const stack: Element[] = [doc.body];
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    for (const child of Array.from(el.children)) {
+      if (ALLOWED_TAGS.has(child.tagName.toLowerCase())) {
+        for (const attr of Array.from(child.attributes)) {
+          if (!ALLOWED_ATTRS.has(attr.name.toLowerCase())) {
+            child.removeAttribute(attr.name);
+          }
+        }
+        stack.push(child);
+      } else {
+        // Unwrap: keep the text content, drop the disallowed element itself.
+        // Each unwrap removes one element from the tree, so this terminates.
+        const parent = child.parentElement;
+        if (!parent) continue;
+        while (child.firstChild) parent.insertBefore(child.firstChild, child);
+        parent.removeChild(child);
+        stack.push(el);
+      }
+    }
+  }
+  return doc.body.innerHTML;
+}
+
 // ── Public API ────────────────────────────────────────────────────────────
 
 /**
  * Full LaTeX preprocessing pipeline:
  * 1. Convert LaTeX environments / commands to intermediate HTML
  * 2. Render $…$ and $$…$$ with KaTeX
+ * 3. Sanitize the result (allowlist) — inputs come from PDFs, remote APIs
+ *    and LLM output, so hostile markup must not reach the DOM.
  *
  * @param text  Raw text that may contain LaTeX markup (and possibly
  *              already-HTML tags like `<mark>` from search highlighting).
@@ -238,7 +289,7 @@ function renderKatex(html: string): string {
 export function renderLatexToHtml(text: string): string {
   if (!text) return "";
   const preprocessed = latexToHtmlPreprocess(text);
-  return renderKatex(preprocessed);
+  return sanitizeRenderedHtml(renderKatex(preprocessed));
 }
 
 /**

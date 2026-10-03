@@ -50,6 +50,16 @@ pub(crate) fn clean_special_tokens_public(text: &str) -> String {
     clean_special_tokens(text)
 }
 
+/// Build a temp-file path unique across threads and processes. Fixed names
+/// (e.g. `xdoc_ocr_gguf_{model}.png`) made concurrent OCR calls overwrite
+/// each other's input image, silently returning the wrong region's text.
+pub(crate) fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!("{}_{}_{}.{}", prefix, std::process::id(), seq, ext))
+}
+
 /// Convert HTML `<table>...</table>` blocks to Markdown pipe tables.
 /// Also handles truncated tables (missing `</table>`) from OCR output.
 fn html_tables_to_pipe(text: &str) -> String {
@@ -301,9 +311,17 @@ pub(crate) async fn run_ocr_region(
     let (image, _actual_page_index, _page_count) = render_pdf_page(path, page_index)?;
     let img_w = image.width() as f32;
     let img_h = image.height() as f32;
-    let cx = (xmin.clamp(0.0, img_w) as u32, ymin.clamp(0.0, img_h) as u32);
-    let crop_w = ((xmax - xmin).clamp(1.0, img_w - cx.0 as f32) as u32).max(1);
-    let crop_h = ((ymax - ymin).clamp(1.0, img_h - cx.1 as f32) as u32).max(1);
+    if img_w < 1.0 || img_h < 1.0 {
+        return Err("Rendered page is empty".to_string());
+    }
+    // Clamp x/y to strictly inside the image: `f32::clamp` panics when min >
+    // max, which the old `clamp(1.0, img_w - cx)` hit whenever the region sat
+    // exactly on the right/bottom edge.
+    let cx = ((xmin.clamp(0.0, img_w - 1.0)) as u32, (ymin.clamp(0.0, img_h - 1.0)) as u32);
+    let avail_w = (img_w - cx.0 as f32).max(1.0);
+    let avail_h = (img_h - cx.1 as f32).max(1.0);
+    let crop_w = ((xmax - xmin).clamp(1.0, avail_w) as u32).max(1);
+    let crop_h = ((ymax - ymin).clamp(1.0, avail_h) as u32).max(1);
 
     let cropped = image.crop_imm(cx.0, cx.1, crop_w, crop_h);
 
@@ -339,11 +357,10 @@ fn run_gguf_ocr(
     let model_cfg = ocr_models::find_gguf_model(model_id)
         .ok_or_else(|| format!("Unknown GGUF model: {}", model_id))?;
 
-    let temp_dir = env::temp_dir();
-    let temp_path = temp_dir.join(format!("xdoc_ocr_gguf_{}.png", model_id));
+    let temp_path = unique_temp_path(&format!("xdoc_ocr_gguf_{model_id}"), "png");
     cropped.save(&temp_path).map_err(|e| format!("Failed to save temp image: {e}"))?;
 
-    let text = {
+    let infer_result = {
         let start = Instant::now();
         let guard = loop {
             match state.gguf_backend.try_lock() {
@@ -359,18 +376,26 @@ fn run_gguf_ocr(
             }
         };
         let mut guard = guard;
-        let backend = guard.as_mut().ok_or("GGUF backend not initialized")?;
+        let backend = match guard.as_mut() {
+            Some(b) => b,
+            None => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err("GGUF backend not initialized".to_string());
+            }
+        };
         let app_ref = app;
-        backend
+        let result = backend
             .infer_streaming(model_root, model_cfg, &temp_path, &mut |piece: &str| {
                 let _ = app_ref.emit("ocr-stream-token", OcrStreamToken { piece: piece.to_string() });
             })
-            .map_err(|e| format!("OCR inference failed: {e}"))?
-            .text
+            .map(|r| r.text)
+            .map_err(|e| format!("OCR inference failed: {e}"));
+        result
     };
 
+    // Always clean up, including error paths that would have leaked before.
     let _ = std::fs::remove_file(&temp_path);
-    Ok(text)
+    infer_result
 }
 
 fn run_ppocrv6_ocr(
@@ -528,7 +553,6 @@ pub(crate) async fn convert_pdf_document(
         map
     };
 
-    let temp_dir = env::temp_dir();
     let want_images = matches!(format.as_str(), "docx" | "word" | "markdown" | "md");
     let mut images: Vec<Vec<u8>> = Vec::new();
     let mut page_texts: Vec<String> = Vec::new();
@@ -542,7 +566,7 @@ pub(crate) async fn convert_pdf_document(
         });
 
         let (image, _actual, _count) = render_pdf_page(path, page_index)?;
-        let temp_path = temp_dir.join(format!("xdoc_convert_p{}.png", page_index));
+        let temp_path = unique_temp_path(&format!("xdoc_convert_p{page_index}"), "png");
         image.save(&temp_path).map_err(|e| format!("保存临时图片失败: {e}"))?;
 
         let page_text = {
@@ -561,17 +585,22 @@ pub(crate) async fn convert_pdf_document(
                 }
             };
             let mut guard = guard;
-            let backend = guard.as_mut().ok_or("GGUF backend not initialized")?;
-            let app_ref = &app;
-            backend
-                .infer_streaming(&model_root, model_cfg, &temp_path, &mut |piece: &str| {
-                    let _ = app_ref.emit("ocr-convert-token", OcrStreamToken { piece: piece.to_string() });
-                })
-                .map_err(|e| format!("OCR 识别失败: {e}"))?
-                .text
+            let result = match guard.as_mut() {
+                Some(backend) => {
+                    let app_ref = &app;
+                    backend
+                        .infer_streaming(&model_root, model_cfg, &temp_path, &mut |piece: &str| {
+                            let _ = app_ref.emit("ocr-convert-token", OcrStreamToken { piece: piece.to_string() });
+                        })
+                        .map(|r| r.text)
+                        .map_err(|e| format!("OCR 识别失败: {e}"))
+                }
+                None => Err("GGUF backend not initialized".to_string()),
+            };
+            let _ = std::fs::remove_file(&temp_path);
+            result?
         };
 
-        let _ = std::fs::remove_file(&temp_path);
         let page_text = clean_special_tokens(&page_text);
         let page_text = html_tables_to_pipe(&page_text);
 
@@ -638,10 +667,13 @@ fn write_markdown_images(
     std::fs::create_dir_all(&img_dir).map_err(|e| format!("创建图片目录失败: {e}"))?;
 
     let mut result = markdown.to_string();
-    for (idx, bytes) in images.iter().enumerate() {
+    // Replace in descending index order: `xdoc-img://1` is a prefix of
+    // `xdoc-img://10`..`xdoc-img://19`, so ascending replacement corrupts
+    // those links once a document has ≥11 images.
+    for idx in (0..images.len()).rev() {
         let filename = format!("image{idx}.png");
         let file_path = img_dir.join(&filename);
-        std::fs::write(&file_path, bytes).map_err(|e| format!("写入图片失败: {e}"))?;
+        std::fs::write(&file_path, &images[idx]).map_err(|e| format!("写入图片失败: {e}"))?;
         let rel = format!("{dir_name}/{filename}");
         result = result.replace(&format!("xdoc-img://{idx}"), &rel);
     }

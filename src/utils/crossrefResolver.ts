@@ -10,11 +10,23 @@ const arxivCache = new Map<string, Partial<PaperMetadata> | null>();
 
 function withTimeout(signal?: AbortSignal): AbortSignal {
   const controller = new AbortController();
-  setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   if (signal) {
-    signal.addEventListener("abort", () => controller.abort());
+    signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      controller.abort();
+    }, { once: true });
   }
   return controller.signal;
+}
+
+/**
+ * Transient failures (timeout / network error / 5xx / rate limit) must not be
+ * negative-cached — a later call after connectivity returns should retry.
+ * Only definitive rejections (404 and other 4xx) are cached as null.
+ */
+function isTransientStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
 }
 
 function stripMarkup(text: string): string {
@@ -38,13 +50,16 @@ export async function resolveDoi(
       headers: { Accept: "application/json" },
       signal: withTimeout(),
     });
-    if (!resp.ok) { doiCache.set(cleanDoi, null); return null; }
+    if (!resp.ok) {
+      if (!isTransientStatus(resp.status)) doiCache.set(cleanDoi, null);
+      return null;
+    }
     const json = await resp.json();
     const result = parseCrossRefMessage(json.message);
     doiCache.set(cleanDoi, result);
     return result;
   } catch {
-    doiCache.set(cleanDoi, null);
+    // Timeout / network error — keep retryable.
     return null;
   }
 }
@@ -186,13 +201,16 @@ export async function resolveArxiv(
   try {
     const url = `https://export.arxiv.org/api/query?id_list=${encodeURIComponent(cleanId)}`;
     const resp = await fetch(url, { signal: withTimeout() });
-    if (!resp.ok) { arxivCache.set(cleanId, null); return null; }
+    if (!resp.ok) {
+      if (!isTransientStatus(resp.status)) arxivCache.set(cleanId, null);
+      return null;
+    }
     const xmlText = await resp.text();
     const result = parseArxivResponse(xmlText);
     arxivCache.set(cleanId, result);
     return result;
   } catch {
-    arxivCache.set(cleanId, null);
+    // Timeout / network error — keep retryable.
     return null;
   }
 }
@@ -266,7 +284,10 @@ export async function searchByTitle(
       headers: { Accept: "application/json" },
       signal: withTimeout(),
     });
-    if (!resp.ok) { titleCache.set(cacheKey, null); return null; }
+    if (!resp.ok) {
+      if (!isTransientStatus(resp.status)) titleCache.set(cacheKey, null);
+      return null;
+    }
     const json = await resp.json();
     const items = json.message?.items;
     if (!items?.length) { titleCache.set(cacheKey, null); return null; }
@@ -282,7 +303,7 @@ export async function searchByTitle(
     titleCache.set(cacheKey, result);
     return result;
   } catch {
-    titleCache.set(cacheKey, null);
+    // Timeout / network error — keep retryable.
     return null;
   }
 }

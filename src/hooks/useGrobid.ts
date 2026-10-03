@@ -237,43 +237,26 @@ export function useGrobid(
     processGrobidBatch(crossValidate);
   }, [grobidStatusMap, processGrobidBatch]);
 
-  // ── Priority parse: parse one paper first, then batch the rest ───
-  const priorityGrobidParse = useCallback((path: string, papers: PaperInfo[], crossValidate: (path: string, doc: GrobidDocumentOutput) => void) => {
-    if (!path || !path.toLowerCase().endsWith(".pdf")) return;
-
-    // Remove from queue if already queued
-    grobidBatchQueueRef.current = grobidBatchQueueRef.current.filter(p => p !== path);
-
-    // Parse this one immediately
-    setGrobidStatusMap(prev => ({ ...prev, [path]: "parsing" }));
-    invoke<GrobidDocumentOutput>("grobid_parse_document", { filePath: path })
-      .then((doc) => {
-        crossValidate(path, doc);
-        setGrobidStatusMap(prev => ({ ...prev, [path]: "done" }));
-      })
-      .catch((e) => {
-        console.error(`[Grobid priority] parse failed for ${path}:`, e);
-        setGrobidStatusMap(prev => ({ ...prev, [path]: "error" }));
-      })
-      .finally(() => {
-        // After priority parse, continue with remaining batch
-        const timer = setTimeout(() => startGrobidBatch(papers, crossValidate), 2000);
-        return () => clearTimeout(timer);
-      });
-  }, [startGrobidBatch]);
-
   // ── Grobid event listener for async parse progress ───────────────
+  // Batch parsing emits events for many files; only apply events that
+  // belong to the currently open document so batch runs can't clobber
+  // the single-document state.
+  const documentPathRef = useRef(documentPath);
+  useEffect(() => { documentPathRef.current = documentPath; }, [documentPath]);
+
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     listen<{
       status: string;
       message: string;
+      file_path: string | null;
       result: GrobidDocumentOutput | null;
       error: string | null;
     }>("grobid-parse-event", (event) => {
       if (cancelled) return;
-      const { status, result, error } = event.payload;
+      const { file_path: eventPath, status, result, error } = event.payload;
+      if (eventPath && eventPath !== documentPathRef.current) return;
       if (status === "initializing" || status === "parsing") {
         setGrobidLoading(true);
         setGrobidError("");
@@ -319,7 +302,6 @@ export function useGrobid(
     processGrobidBatch,
     crossValidateGrobidMeta,
     startGrobidBatch,
-    priorityGrobidParse,
     clearGrobidState,
   };
 }

@@ -788,17 +788,7 @@ impl SettingsDb {
             .collect();
 
         if query_tokens.len() >= 2 {
-            let mut stmt4 = conn.prepare(
-                "SELECT journal, zone, is_top, is_oa, journal_norm FROM journal_rankings
-                 WHERE LENGTH(journal_norm) > 5"
-            )?;
-            let rows = stmt4.query_map([], make_ranking)?;
-
             let mut best_match: Option<(JournalRanking, f64)> = None;
-            // We need journal_norm for comparison, so use a separate query
-            drop(rows);
-            drop(stmt4);
-
             let mut stmt5 = conn.prepare(
                 "SELECT journal, zone, is_top, is_oa, journal_norm FROM journal_rankings
                  WHERE LENGTH(journal_norm) > 5"
@@ -941,7 +931,8 @@ impl SettingsDb {
     // ────────────────────── Full-Text Search (FTS5) ──────────────────────
 
     /// Index a paper's text content with metadata (char_count, language detection).
-    /// Replaces any existing index entries for this paper_id.
+    /// Replaces any existing index entries for this paper_id. The delete +
+    /// insert run in one transaction so a crash can't leave a half-built index.
     pub fn index_paper_text(
         &self,
         paper_id: &str,
@@ -949,8 +940,9 @@ impl SettingsDb {
     ) -> Result<()> {
         let conn = self.conn.lock();
         eprintln!("[db] index_paper_text: paper_id={}, pages={}", paper_id, pages.len());
+        let tx = conn.unchecked_transaction()?;
         // Remove old entries
-        let deleted = conn.execute(
+        let deleted = tx.execute(
             "DELETE FROM papers_fts WHERE paper_id = ?1",
             params![paper_id],
         )?;
@@ -964,13 +956,14 @@ impl SettingsDb {
         for (page_idx, text) in pages {
             if !text.trim().is_empty() {
                 let char_count = text.chars().count() as i32;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO papers_fts (paper_id, page_index, text, char_count, language) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![paper_id, *page_idx as i32, text, char_count, &language],
                 )?;
                 inserted += 1;
             }
         }
+        tx.commit()?;
         eprintln!("[db] Inserted {} new index entries for paper_id={}", inserted, paper_id);
         Ok(())
     }
@@ -1024,10 +1017,8 @@ impl SettingsDb {
         let mut out = Vec::new();
         for r in rows {
             let (page_index, text) = r?;
-            let lower_text = text.to_lowercase();
-            let lower_query = trimmed.to_lowercase();
-            if let Some(byte_offset) = lower_text.find(&lower_query) {
-                let char_offset = text[..byte_offset].chars().count() as i32;
+            if let Some((byte_start, _)) = find_ci_byte_range(&text, &trimmed) {
+                let char_offset = text[..byte_start].chars().count() as i32;
                 let snippet = Self::build_snippet(&text, &trimmed, 120);
                 out.push((page_index, char_offset, snippet));
             }
@@ -1068,14 +1059,12 @@ impl SettingsDb {
         }
     }
 
-    /// Extract a context window around the first match and add `<mark>` highlighting.
+    /// Extract a context window around the first match and add `<mark>`
+    /// highlighting. Text segments are HTML-escaped (the frontend injects the
+    /// snippet via dangerouslySetInnerHTML), so PDF text containing `<`/`&`
+    /// or hostile markup cannot break rendering or execute scripts.
     fn build_snippet(text: &str, query: &str, context_chars: usize) -> String {
-        let lower_text = text.to_lowercase();
-        let lower_query = query.to_lowercase();
-        let pos = lower_text.find(&lower_query);
-
-        let snippet = if let Some(start) = pos {
-            let match_end = start + query.len();
+        let snippet = if let Some((start, match_end)) = find_ci_byte_range(text, query) {
             let ctx_start = if start > context_chars { start - context_chars } else { 0 };
             let ctx_end = std::cmp::min(match_end + context_chars, text.len());
             // Adjust to char boundaries
@@ -1087,19 +1076,17 @@ impl SettingsDb {
             format!(
                 "{}{}<mark>{}</mark>{}{}",
                 prefix,
-                &text[ctx_start..start],
-                &text[start..match_end],
-                &text[match_end..ctx_end],
+                escape_html(&text[ctx_start..start]),
+                escape_html(&text[start..match_end]),
+                escape_html(&text[match_end..ctx_end]),
                 suffix,
             )
         } else {
             // No match in original text (shouldn't happen), return beginning
             let end = std::cmp::min(240, text.len());
             let end = text.ceil_char_boundary(end);
-            format!("{}...", &text[..end])
+            format!("{}...", escape_html(&text[..end]))
         };
-
-        // Escape HTML entities (except our <mark> tags)
         snippet
     }
 
@@ -1263,4 +1250,57 @@ pub fn detect_text_language(text: &str) -> String {
     } else {
         "mixed".to_string()
     }
+}
+
+/// Case-insensitive substring search returning byte offsets that are valid on
+/// the ORIGINAL `text`. Offsets taken from a `to_lowercase()` copy can be
+/// wrong (or not char boundaries) when lowercasing changes byte length
+/// (e.g. 'İ' → "i̇"), which would panic on slicing.
+pub fn find_ci_byte_range(text: &str, query: &str) -> Option<(usize, usize)> {
+    let query_lc: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+    if query_lc.is_empty() {
+        return None;
+    }
+    for (start, _) in text.char_indices() {
+        let mut qi = 0usize;
+        let mut end = start;
+        for (i, tch) in text[start..].char_indices() {
+            let mut matched = true;
+            for lch in tch.to_lowercase() {
+                if qi < query_lc.len() && lch == query_lc[qi] {
+                    qi += 1;
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+            if !matched {
+                break;
+            }
+            end = start + i + tch.len_utf8();
+            if qi >= query_lc.len() {
+                break;
+            }
+        }
+        if qi >= query_lc.len() {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+/// Escape text for safe inclusion in HTML snippets.
+pub fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
