@@ -104,6 +104,16 @@ pub(crate) fn paper_get_managed_dir() -> Result<String, String> {
     Ok(get_papers_dir().to_string_lossy().to_string())
 }
 
+/// Fast first-page title via the Rust header CRF (no OCR/GROBID wait).
+#[tauri::command]
+pub(crate) async fn paper_extract_title_fast(file_path: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::title_crf::extract_title(Path::new(&file_path))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
 #[tauri::command]
 pub(crate) fn paper_file_size(file_path: String) -> Result<i64, String> {
     let p = Path::new(&file_path);
@@ -190,6 +200,17 @@ pub(crate) fn paper_rename(old_path: String, new_title: String) -> Result<String
 
     std::fs::rename(old, &final_path)
         .map_err(|e| format!("Failed to rename: {e}"))?;
+
+    // Keep the Grobid sidecar cache attached to the renamed PDF.
+    let sidecar_for = |p: &Path| -> Option<std::path::PathBuf> {
+        let stem = p.file_stem()?.to_string_lossy().to_string();
+        Some(p.with_file_name(format!("{stem}.grobid.json")))
+    };
+    if let (Some(old_sidecar), Some(new_sidecar)) = (sidecar_for(old), sidecar_for(&final_path)) {
+        if old_sidecar != new_sidecar && old_sidecar.is_file() {
+            let _ = std::fs::rename(&old_sidecar, &new_sidecar);
+        }
+    }
 
     Ok(final_path.to_string_lossy().to_string())
 }

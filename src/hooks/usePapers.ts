@@ -135,26 +135,59 @@ export function usePapers(
     // Skip if already extracted (unless forced)
     if (paper.metadataExtracted && !force) return;
     setExtractingPaperId(paperId);
+    let currentPath = paper.path;
+    let currentName = paper.name;
+    let fastTitle: string | null = null;
+    // Start the (slow) base64 read in parallel with the fast title pass; the
+    // bytes stay valid across the rename because it is the same file.
+    const base64Promise = invoke<string>("read_file_base64", { filePath: currentPath })
+      .catch((e) => { console.warn("[App] read_file_base64 failed:", e); return ""; });
+
+    // Phase 1: rename immediately from the fast Rust CRF title, so the file is
+    // renamed in ~100ms instead of waiting for layout/OCR/CrossRef.
     try {
-      const base64Data = await invoke<string>("read_file_base64", { filePath: paper.path });
-      const metadata = await extractMetadataEnhanced(paper.path, base64Data, llmSettingsRef.current);
-      let renamedPaper = { ...paper, metadata, metadataExtracted: true };
-        if (metadata.title && paper.managedPath) {
-          try {
-            const oldPath = paper.path;
-            // Rename: use OCR title for Chinese papers too (XMP is often garbled)
-            const newPath = await renamePaper(paper.managedPath, metadata.title);
-            renamedPaper.path = newPath;
-            renamedPaper.managedPath = newPath;
-            renamedPaper.name = newPath.replace(/\\/g, "/").split("/").pop() || renamedPaper.name;
-            if (oldPath !== newPath) onPaperRenamedRef.current?.(paperId, oldPath, newPath);
-          } catch (e) { console.warn("[App] rename failed:", e); }
+      fastTitle = await invoke<string | null>("paper_extract_title_fast", { filePath: currentPath });
+      if (fastTitle && fastTitle.trim()) {
+        const newPath = await renamePaper(currentPath, fastTitle.trim());
+        if (newPath !== currentPath) {
+          onPaperRenamedRef.current?.(paperId, currentPath, newPath);
+          currentPath = newPath;
+          currentName = newPath.replace(/\\/g, "/").split("/").pop() || currentName;
+          const early: PaperInfo = { ...paper, path: currentPath, managedPath: currentPath, name: currentName };
+          setPapersList(prev => prev.map(p => p.id === paperId ? early : p));
+          try { await savePaper(paperInfoToRecord(early)); } catch (e) { console.warn("[App] save early rename failed:", e); }
         }
+      }
+    } catch (e) {
+      console.warn("[App] fast title extraction failed:", e);
+    }
+
+    try {
+      const base64Data = await base64Promise;
+      if (!base64Data) throw new Error("failed to read PDF bytes");
+      const metadata = await extractMetadataEnhanced(currentPath, base64Data, llmSettingsRef.current);
+      let renamedPaper: PaperInfo = {
+        ...paper, path: currentPath, managedPath: currentPath, name: currentName,
+        metadata, metadataExtracted: true,
+      };
+      // Phase 2: only rename again when the full pipeline improved the title.
+      const normalize = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+      const sameAsFast = !!fastTitle && normalize(metadata.title || "") === normalize(fastTitle);
+      if (metadata.title && renamedPaper.managedPath && !sameAsFast) {
+        try {
+          const oldPath = currentPath;
+          const newPath = await renamePaper(currentPath, metadata.title);
+          renamedPaper.path = newPath;
+          renamedPaper.managedPath = newPath;
+          renamedPaper.name = newPath.replace(/\\/g, "/").split("/").pop() || renamedPaper.name;
+          if (oldPath !== newPath) onPaperRenamedRef.current?.(paperId, oldPath, newPath);
+        } catch (e) { console.warn("[App] rename failed:", e); }
+      }
       setPapersList(prev => prev.map(p => p.id === paperId ? renamedPaper : p));
       try { await savePaper(paperInfoToRecord(renamedPaper)); } catch (e) { console.warn("[App] save metadata failed:", e); }
     } catch (e) {
       console.error("Metadata extraction failed:", e);
-      const updatedPaper: PaperInfo = { ...paper, metadataExtracted: true };
+      const updatedPaper: PaperInfo = { ...paper, path: currentPath, managedPath: currentPath, name: currentName, metadataExtracted: true };
       setPapersList(prev => prev.map(p => p.id === paperId ? updatedPaper : p));
       try { await savePaper(paperInfoToRecord(updatedPaper)); } catch (e2) { console.warn("[App] save metadata flag failed:", e2); }
     } finally {

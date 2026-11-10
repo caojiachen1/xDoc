@@ -401,6 +401,7 @@ function App() {
     const tab = tabs.tabs.find(t => t.type === "reader" && t.documentPath === paper.path);
     if (tab) tabs.closeTab(tab.id, clearCurrentDocument, loadPageData, grobid.triggerGrobidParse, layoutReady, settings.scoreThreshold);
   }, (_paperId, oldPath, newPath) => {
+    grobid.remapPath(oldPath, newPath);
     const tab = tabs.tabs.find(t => t.type === "reader" && t.documentPath === oldPath);
     if (tab) {
       tabs.setTabs(prev => prev.map(t => t.id === tab.id ? { ...t, documentPath: newPath } : t));

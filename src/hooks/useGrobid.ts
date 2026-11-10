@@ -29,6 +29,7 @@ export function useGrobid(
   const [grobidStatusMap, setGrobidStatusMap] = useState<Record<string, GrobidStatus>>({});
   const grobidBatchRunningRef = useRef(false);
   const grobidBatchQueueRef = useRef<string[]>([]);
+  const renamedPathsRef = useRef<Record<string, string>>({});
 
   // ── Trigger Grobid parse for a single PDF ────────────────────────
   const triggerGrobidParse = useCallback((path: string, force: boolean = false) => {
@@ -123,8 +124,16 @@ export function useGrobid(
 
   // ── Cross-validate Grobid metadata with extracted metadata ───────
   const crossValidateGrobidMeta = useCallback((path: string, doc: GrobidDocumentOutput, currentPapers: PaperInfo[]): PaperInfo[] => {
+    // Follow rename chains recorded by remapPath (in-flight parses report the
+    // path they started with).
+    let resolvedPath = path;
+    for (let i = 0; i < 8; i++) {
+      const next = renamedPathsRef.current[resolvedPath];
+      if (!next || next === resolvedPath) break;
+      resolvedPath = next;
+    }
     // Find paper by path OR managedPath (handles renamed papers)
-    const paper = currentPapers.find(p => p.path === path || p.managedPath === path);
+    const paper = currentPapers.find(p => p.path === resolvedPath || p.managedPath === resolvedPath);
     if (!paper) return currentPapers;
 
     const existing = paper.metadata;
@@ -286,6 +295,20 @@ export function useGrobid(
     grobidParsedPathRef.current = "";
   }, []);
 
+  // ── Remap paths after a rename (queued batch entries / status keys) ─
+  const remapPath = useCallback((oldPath: string, newPath: string) => {
+    if (!oldPath || !newPath || oldPath === newPath) return;
+    renamedPathsRef.current[oldPath] = newPath;
+    grobidBatchQueueRef.current = grobidBatchQueueRef.current.map(p => (p === oldPath ? newPath : p));
+    setGrobidStatusMap(prev => {
+      if (!(oldPath in prev)) return prev;
+      const next = { ...prev };
+      next[newPath] = next[oldPath];
+      delete next[oldPath];
+      return next;
+    });
+  }, []);
+
   return {
     grobidLoading, setGrobidLoading,
     grobidDocument, setGrobidDocument,
@@ -302,6 +325,7 @@ export function useGrobid(
     processGrobidBatch,
     crossValidateGrobidMeta,
     startGrobidBatch,
+    remapPath,
     clearGrobidState,
   };
 }

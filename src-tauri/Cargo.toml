@@ -34,6 +34,7 @@ lopdf = "0.34"
 base64 = "0.22.1"
 regex = "1"
 libloading = "0.8"
+sha2 = "0.10"
 anyhow = "1"
 models-cat = { version = "0.1", features = ["tokio"] }
 async-trait = "0.1"

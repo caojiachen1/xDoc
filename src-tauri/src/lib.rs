@@ -193,6 +193,7 @@ pub fn run() {
             commands::paper::paper_get_managed_dir,
             commands::paper::paper_file_size,
             commands::paper::paper_rename,
+            commands::paper::paper_extract_title_fast,
             // Grobid
             commands::grobid::grobid_ensure_ready,
             commands::grobid::grobid_parse_document,

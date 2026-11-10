@@ -18,6 +18,7 @@ pub(crate) mod paper;
 pub(crate) mod pdf;
 pub(crate) mod search;
 pub(crate) mod settings;
+pub(crate) mod title_crf;
 
 // ── Shared types ───────────────────────────────────────────────────────────
 

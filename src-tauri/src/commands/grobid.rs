@@ -12,6 +12,7 @@ use std::{
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, State};
 
 // ── Grobid output types ────────────────────────────────────────────────────
@@ -211,6 +212,69 @@ fn source_fingerprint(pdf_path: &Path) -> (Option<u64>, Option<u64>) {
                 .map(|d| d.as_secs()),
         ),
         Err(_) => (None, None),
+    }
+}
+
+/// GROBID parses a content-addressed snapshot, so renaming the library copy
+/// (done right after import) cannot break an in-flight parse. The snapshot is
+/// reused for identical content and pruned after a week.
+fn parse_snapshot_path(file_path: &str) -> Result<PathBuf, String> {
+    let bytes = std::fs::read(file_path).map_err(|e| format!("read pdf for snapshot: {e}"))?;
+    let hash: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dir = crate::settings_db::get_papers_dir().join(".grobid-parse");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create snapshot dir: {e}"))?;
+    let snapshot = dir.join(format!("{hash}.pdf"));
+
+    let up_to_date = std::fs::metadata(&snapshot)
+        .map(|m| m.len() as usize == bytes.len())
+        .unwrap_or(false);
+    if !up_to_date {
+        let tmp = dir.join(format!("{hash}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("write snapshot: {e}"))?;
+        if std::fs::rename(&tmp, &snapshot).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if !snapshot.is_file() {
+                return Err("deploy snapshot failed".to_string());
+            }
+        }
+    }
+
+    prune_snapshots(&dir);
+    Ok(snapshot)
+}
+
+fn prune_snapshots(dir: &Path) {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(7 * 24 * 3600));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else { continue };
+        if cutoff.map(|c| modified < c).unwrap_or(false) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Snapshot path for parsing; falls back to the original when the copy fails.
+fn parse_input_path(file_path: &str) -> PathBuf {
+    if !Path::new(file_path).exists() {
+        return PathBuf::from(file_path);
+    }
+    match parse_snapshot_path(file_path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[grobid] snapshot failed ({e}); parsing original file");
+            PathBuf::from(file_path)
+        }
     }
 }
 
@@ -935,7 +999,7 @@ pub(crate) async fn grobid_parse_document(
         let cached = lock_or_recover(&state.cached_result).clone();
         if let Some((ref cached_path, ref cached_doc)) = cached {
             if cached_path == &file_path {
-                let path = PathBuf::from(&file_path);
+                let path = parse_input_path(&file_path);
                 let app_clone = app.clone();
 
                 let _ = app.emit(
@@ -1160,7 +1224,7 @@ pub(crate) async fn grobid_parse_document(
         },
     );
 
-    let path = PathBuf::from(&file_path);
+    let path = parse_input_path(&file_path);
     let app_clone = app.clone();
     let cached_result_arc = state.cached_result.clone();
 
