@@ -72,7 +72,7 @@ export const VENDOR_PRESETS: Record<string, { label: string; baseUrl: string; mo
   custom: { label: "自定义", baseUrl: "", models: [] },
 };
 
-export type LayoutBackend = "ggml" | "onnx";
+export type LayoutBackend = "ggml" | "onnx" | "v4";
 
 interface Props {
   open: boolean;
@@ -85,9 +85,12 @@ interface Props {
   ggmlModelPath: string;
   ggmlLoaded: boolean;
   ggmlUsingCuda: boolean;
+  v4ModelPath: string;
+  v4Loaded: boolean;
   scoreThreshold: number;
   zoomMode: ZoomMode;
   onSelectModel: () => Promise<void>;
+  onSelectV4Model: () => Promise<void>;
   onScoreThresholdChange: (v: number) => void;
   onZoomModeChange: (v: ZoomMode) => void;
   pdfTextExtractionEnabled: boolean;
@@ -138,8 +141,9 @@ function SettingsDialog(props: Props) {
     modelPath, modelLoaded,
     layoutBackend, onLayoutBackendChange,
     ggmlModelPath, ggmlLoaded, ggmlUsingCuda,
+    v4ModelPath, v4Loaded,
     scoreThreshold, zoomMode,
-    onSelectModel, onScoreThresholdChange, onZoomModeChange,
+    onSelectModel, onSelectV4Model, onScoreThresholdChange, onZoomModeChange,
     pdfTextExtractionEnabled, onPdfTextExtractionEnabledChange,
     textFontFamily, onTextFontFamilyChange,
     textFontSize, onTextFontSizeChange,
@@ -371,14 +375,26 @@ function SettingsDialog(props: Props) {
                           ? ggmlLoaded
                             ? ggmlUsingCuda ? "✅ GGML 已加载（CUDA）" : "⚠ GGML 已加载（CPU 回退，较慢）"
                             : "未加载"
-                          : modelLoaded
-                            ? "✅ ONNX 已加载"
-                            : modelPath ? "⚠ 加载失败" : "未选择"}
+                          : layoutBackend === "v4"
+                            ? v4Loaded
+                              ? v4ModelPath.toLowerCase().endsWith(".gguf")
+                                ? "✅ V4 GGML 已加载"
+                                : "✅ V4 ONNX 已加载（CPU）"
+                              : v4ModelPath ? "⚠ 加载失败" : "未选择"
+                            : modelLoaded
+                              ? "✅ V3 ONNX 已加载"
+                              : modelPath ? "⚠ 加载失败" : "未选择"}
                       </Text>
                     </div>
                     <div className="sf-control compact">
                       <Dropdown
-                        value={layoutBackend === "ggml" ? "GGML · GPU 加速" : "ONNX · CPU 兼容"}
+                        value={
+                          layoutBackend === "ggml"
+                            ? "V3 · GGML（GPU 加速）"
+                            : layoutBackend === "v4"
+                              ? "V4 · GGML / ONNX（四边形 + D²RO）"
+                              : "V3 · ONNX（CPU 兼容）"
+                        }
                         selectedOptions={[layoutBackend]}
                         onOptionSelect={(_, d) => {
                           const v = d.optionValue as LayoutBackend | undefined;
@@ -387,8 +403,9 @@ function SettingsDialog(props: Props) {
                         className="settings-dropdown"
                         size="small"
                       >
-                        <Option key="ggml" value="ggml">GGML · GPU 加速</Option>
-                        <Option key="onnx" value="onnx">ONNX · CPU 兼容</Option>
+                        <Option key="ggml" value="ggml">V3 · GGML（GPU 加速）</Option>
+                        <Option key="onnx" value="onnx">V3 · ONNX（CPU 兼容）</Option>
+                        <Option key="v4" value="v4">V4 · GGML / ONNX（四边形 + D²RO）</Option>
                       </Dropdown>
                     </div>
                   </div>
@@ -397,13 +414,21 @@ function SettingsDialog(props: Props) {
                       <Text size={100} className="settings-hint">
                         {layoutBackend === "ggml"
                           ? ggmlModelPath || "model/PP-DocLayoutV3-f32.gguf"
-                          : modelPath || "未选择模型"}
+                          : layoutBackend === "v4"
+                            ? v4ModelPath || "model/PP-DocLayoutV4-f32.gguf"
+                            : modelPath || "未选择模型"}
                       </Text>
                     </div>
                     {layoutBackend === "onnx" && (
                       <div className="sf-control compact">
                         <Input value={modelPath || ""} readOnly placeholder="未选择模型" className="settings-input-flex" />
                         <Button appearance="primary" size="small" onClick={() => void onSelectModel()}>选择</Button>
+                      </div>
+                    )}
+                    {layoutBackend === "v4" && (
+                      <div className="sf-control compact">
+                        <Input value={v4ModelPath || ""} readOnly placeholder="未选择模型" className="settings-input-flex" />
+                        <Button appearance="primary" size="small" onClick={() => void onSelectV4Model()}>选择</Button>
                       </div>
                     )}
                   </div>

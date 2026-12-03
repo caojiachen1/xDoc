@@ -10,7 +10,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { VENDOR_PRESETS, FONT_PRESETS, type LlmSettings } from "../components/SettingsDialog";
 import type { ZoomMode } from "../types";
 
-export type LayoutBackend = "ggml" | "onnx";
+export type LayoutBackend = "ggml" | "onnx" | "v4";
 
 export function useSettings(environmentReady: boolean) {
   // ── Model ────────────────────────────────────────────────────────
@@ -20,6 +20,8 @@ export function useSettings(environmentReady: boolean) {
   const [ggmlModelPath, setGgmlModelPath] = useState("model/PP-DocLayoutV3-f32.gguf");
   const [ggmlLoaded, setGgmlLoaded] = useState(false);
   const [ggmlUsingCuda, setGgmlUsingCuda] = useState(true);
+  const [v4ModelPath, setV4ModelPath] = useState("model/PP-DocLayoutV4-f32.gguf");
+  const [v4Loaded, setV4Loaded] = useState(false);
   const [scoreThreshold, setScoreThreshold] = useState(0.5);
   const [pdfTextExtractionEnabled, setPdfTextExtractionEnabled] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -72,6 +74,29 @@ export function useSettings(environmentReady: boolean) {
     }
   }, []);
 
+  const selectV4Model = useCallback(async () => {
+    setErrorMessage("");
+    const selected = await open({
+      multiple: false,
+      filters: [
+        { name: "PP-DocLayoutV4", extensions: ["gguf", "onnx"] },
+      ],
+    });
+    if (selected && typeof selected === "string") {
+      setV4ModelPath(selected);
+      try {
+        setLoading(true);
+        await invoke("load_v4_model", { modelPath: selected });
+        setV4Loaded(true);
+      } catch (e) {
+        setV4Loaded(false);
+        setErrorMessage(`V4 模型加载失败: ${String(e)}`);
+      } finally {
+        setLoading(false);
+      }
+    }
+  }, []);
+
   const applyLayoutBackend = useCallback(async (next: LayoutBackend) => {
     if (next === layoutBackend) return;
     setLayoutBackend(next);
@@ -82,6 +107,11 @@ export function useSettings(environmentReady: boolean) {
         const msg = await invoke<string>("load_ggml_model", { modelPath: ggmlModelPath });
         setGgmlLoaded(true);
         setGgmlUsingCuda(msg.includes("CUDA"));
+      } else if (next === "v4") {
+        const path = v4ModelPath || "model/PP-DocLayoutV4-f32.gguf";
+        setV4ModelPath(path);
+        await invoke("load_v4_model", { modelPath: path });
+        setV4Loaded(true);
       } else {
         const path = modelPath || "model/PP-DocLayoutV3.onnx";
         setModelPath(path);
@@ -90,12 +120,13 @@ export function useSettings(environmentReady: boolean) {
       }
     } catch (e) {
       if (next === "ggml") setGgmlLoaded(false);
+      else if (next === "v4") setV4Loaded(false);
       else setModelLoaded(false);
       setErrorMessage(`切换布局后端失败: ${String(e)}`);
     } finally {
       setLoading(false);
     }
-  }, [layoutBackend, ggmlModelPath, modelPath]);
+  }, [layoutBackend, ggmlModelPath, modelPath, v4ModelPath]);
 
   const downloadGgmlModel = useCallback(async (): Promise<boolean> => {
     setErrorMessage("");
@@ -106,6 +137,21 @@ export function useSettings(environmentReady: boolean) {
       return true;
     } catch (e) {
       setErrorMessage(`GGML 模型下载失败: ${String(e)}`);
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const downloadV4Model = useCallback(async (): Promise<boolean> => {
+    setErrorMessage("");
+    try {
+      setLoading(true);
+      await invoke<string>("download_v4_model", { targetDir: "model" });
+      setV4ModelPath("model/PP-DocLayoutV4-f32.gguf");
+      return true;
+    } catch (e) {
+      setErrorMessage(`V4 模型下载失败: ${String(e)}`);
       return false;
     } finally {
       setLoading(false);
@@ -161,11 +207,20 @@ export function useSettings(environmentReady: boolean) {
       const savedModelPath = readStr("ui.modelPath", "") || "model/PP-DocLayoutV3.onnx";
       setModelPath(savedModelPath);
 
-      // Layout backend: ggml (default) or onnx; load the matching model.
-      const savedBackend = readStr("ui.layoutBackend", "ggml") === "onnx" ? "onnx" : "ggml";
+      // Layout backend: ggml (default), onnx (V3) or v4; load the matching model.
+      const backendRaw = readStr("ui.layoutBackend", "ggml");
+      const savedBackend: LayoutBackend =
+        backendRaw === "onnx" || backendRaw === "v4" ? backendRaw : "ggml";
       setLayoutBackend(savedBackend);
       const savedGgmlPath = readStr("ui.ggmlModelPath", "") || "model/PP-DocLayoutV3-f32.gguf";
       setGgmlModelPath(savedGgmlPath);
+      const savedV4Path = readStr("ui.v4ModelPath", "") || "model/PP-DocLayoutV4-f32.gguf";
+      // Migrate the old ONNX default to the ggml default; custom .onnx paths
+      // are preserved so ORT can still be selected deliberately.
+      const v4Path = savedV4Path.endsWith("PP-DocLayoutV4.onnx")
+        ? "model/PP-DocLayoutV4-f32.gguf"
+        : savedV4Path;
+      setV4ModelPath(v4Path);
       setLoading(true);
       if (savedBackend === "ggml") {
         invoke<string>("load_ggml_model", { modelPath: savedGgmlPath })
@@ -176,6 +231,14 @@ export function useSettings(environmentReady: boolean) {
           .catch((e) => {
             setGgmlLoaded(false);
             setErrorMessage(`自动加载 GGML 模型失败: ${String(e)}`);
+          })
+          .finally(() => { setLoading(false); });
+      } else if (savedBackend === "v4") {
+        invoke("load_v4_model", { modelPath: v4Path })
+          .then(() => { setV4Loaded(true); })
+          .catch((e) => {
+            setV4Loaded(false);
+            setErrorMessage(`自动加载 V4 模型失败: ${String(e)}`);
           })
           .finally(() => { setLoading(false); });
       } else {
@@ -274,6 +337,12 @@ export function useSettings(environmentReady: boolean) {
 
   useEffect(() => {
     if (!environmentReady) return;
+    void invoke("db_set_setting", { key: "ui.v4ModelPath", value: v4ModelPath })
+      .catch((e) => console.warn("[settings] persist ui.v4ModelPath failed:", e));
+  }, [v4ModelPath, environmentReady]);
+
+  useEffect(() => {
+    if (!environmentReady) return;
     void invoke("db_set_setting", { key: "ocr.enabled", value: String(ocrEnabled) })
       .catch((e) => console.warn("[settings] persist ocr.enabled failed:", e));
   }, [ocrEnabled, environmentReady]);
@@ -340,6 +409,8 @@ export function useSettings(environmentReady: boolean) {
     ggmlModelPath, setGgmlModelPath,
     ggmlLoaded, setGgmlLoaded,
     ggmlUsingCuda,
+    v4ModelPath, setV4ModelPath,
+    v4Loaded, setV4Loaded,
     scoreThreshold, setScoreThreshold,
     pdfTextExtractionEnabled, setPdfTextExtractionEnabled,
     loading, setLoading,
@@ -361,7 +432,9 @@ export function useSettings(environmentReady: boolean) {
     llmSettings, setLlmSettings,
     // Operations
     selectModel,
+    selectV4Model,
     applyScoreThreshold,
     downloadGgmlModel,
+    downloadV4Model,
   };
 }

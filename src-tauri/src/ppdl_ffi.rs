@@ -1,4 +1,4 @@
-//! Dynamic loader for `ppdoclayout_c.dll` — the PP-DocLayoutV3 ggml backend
+//! Dynamic loader for `ppdoclayout_c.dll` — the PP-DocLayoutV3/V4 ggml backend
 //! (github.com/caojiachen1/ppdoclayout-ggml). The DLL and its `ggml*.dll`
 //! dependencies live in a dedicated `ppdl/` directory so they never collide
 //! with the llama.cpp `ggml*.dll` versions used by the OCR engine.
@@ -14,23 +14,43 @@ pub const PPDL_BACKEND_CUDA: i32 = 1;
 pub const PPDL_IMG_SIZE: usize = 800;
 pub const PPDL_NUM_DETS: usize = 300;
 pub const PPDL_DET_FIELDS: usize = 7;
+pub const PPDL_V4_DET_FIELDS: usize = 11;
 
 #[repr(C)]
 pub struct PpdlResult {
-    pub dets: *const f32,   // [PPDL_NUM_DETS * 7] cls,score,x1,y1,x2,y2,order
+    pub dets: *const f32,
     pub num_dets: i32,
     pub masks: *const i32,  // unused by xDoc
     pub infer_ms: f64,
+    pub graph_ms: f64,
+    pub version: i32,
+    pub det_fields: i32,
+    pub warp: *const f32,   // V4: [angle, confidence, shear, kx, ky]
+}
+
+#[derive(Clone, Debug)]
+pub struct PpdlV4Box {
+    pub cls_id: u32,
+    pub score: f32,
+    pub quad: [[f32; 2]; 4],
+    pub read_order: u32,
+}
+
+pub struct PpdlV4Output {
+    pub boxes: Vec<PpdlV4Box>,
+    pub warp: [f32; 5],
+    pub infer_ms: f64,
+    pub graph_ms: f64,
 }
 
 type InitExFn = unsafe extern "C" fn(*const i8, i32, i32) -> *mut c_void;
-type InferFn = unsafe extern "C" fn(*mut c_void, *const f32, i32, i32, *mut PpdlResult) -> i32;
+type InferExFn = unsafe extern "C" fn(*mut c_void, *const f32, i32, i32, f32, *mut PpdlResult) -> i32;
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 
 pub struct PpdlLib {
     _lib: Library,
     init_ex: InitExFn,
-    infer: InferFn,
+    infer_ex: InferExFn,
     free: FreeFn,
 }
 
@@ -95,13 +115,13 @@ impl PpdlBackend {
 
         // SAFETY: symbols exist in the DLL we just loaded; fn pointers are
         // copied out of the borrow so they outlive it.
-        let (init_ex, infer, free) = unsafe {
+        let (init_ex, infer_ex, free) = unsafe {
             let f: Symbol<InitExFn> = lib.get(b"ppdl_init_ex\0").map_err(|e| e.to_string())?;
-            let g: Symbol<InferFn> = lib.get(b"ppdl_infer\0").map_err(|e| e.to_string())?;
+            let g: Symbol<InferExFn> = lib.get(b"ppdl_infer_ex\0").map_err(|e| e.to_string())?;
             let h: Symbol<FreeFn> = lib.get(b"ppdl_free\0").map_err(|e| e.to_string())?;
             (*f, *g, *h)
         };
-        let lib = PpdlLib { _lib: lib, init_ex, infer, free };
+        let lib = PpdlLib { _lib: lib, init_ex, infer_ex, free };
 
         let cpath = CString::new(model_path.to_string_lossy().as_bytes())
             .map_err(|_| "model path contains NUL".to_string())?;
@@ -121,15 +141,21 @@ impl PpdlBackend {
         Ok(Self { lib, ctx: PpdlContext(ctx), using_cuda, dll_path })
     }
 
-    /// Run inference on a /255 CHW 3x800x800 float32 tensor. Returns the raw
+    /// Run V3 inference on a /255 CHW 3x800x800 float32 tensor. Returns the raw
     /// 300x7 detection rows (cls, score, x1, y1, x2, y2, order) in original
-    /// image pixel coordinates, plus the native graph compute time in ms.
+    /// image pixel coordinates, plus native graph + postprocess time in ms.
     pub fn infer(&mut self, image_chw: &[f32], ori_h: i32, ori_w: i32) -> Result<(Vec<[f32; 7]>, f64), String> {
-        let mut res = PpdlResult { dets: std::ptr::null(), num_dets: 0, masks: std::ptr::null(), infer_ms: 0.0 };
+        let mut res = PpdlResult {
+            dets: std::ptr::null(), num_dets: 0, masks: std::ptr::null(),
+            infer_ms: 0.0, graph_ms: 0.0, version: 0, det_fields: 0, warp: std::ptr::null(),
+        };
         // SAFETY: ctx from init_ex, buffers sized per the C API contract.
-        let rc = unsafe { (self.lib.infer)(self.ctx.0, image_chw.as_ptr(), ori_h, ori_w, &mut res) };
+        let rc = unsafe { (self.lib.infer_ex)(self.ctx.0, image_chw.as_ptr(), ori_h, ori_w, 0.0, &mut res) };
         if rc != 0 {
-            return Err(format!("ppdl_infer 失败 (code {rc})"));
+            return Err(format!("ppdl_infer_ex 失败 (code {rc})"));
+        }
+        if res.version != 3 || res.det_fields != PPDL_DET_FIELDS as i32 {
+            return Err(format!("V3 model expected, got v{} / {} fields", res.version, res.det_fields));
         }
         let n = (res.num_dets as usize).min(PPDL_NUM_DETS);
         let mut out = Vec::with_capacity(n);
@@ -139,6 +165,46 @@ impl PpdlBackend {
             out.push([row[0], row[1], row[2], row[3], row[4], row[5], row[6]]);
         }
         Ok((out, res.infer_ms))
+    }
+
+    /// Run V4 ggml inference. Returns quads in original image pixel coordinates,
+    /// already sorted by reading order and filtered at `threshold`.
+    pub fn infer_v4(&mut self, image_chw: &[f32], ori_h: i32, ori_w: i32,
+                    threshold: f32) -> Result<PpdlV4Output, String> {
+        let mut res = PpdlResult {
+            dets: std::ptr::null(), num_dets: 0, masks: std::ptr::null(),
+            infer_ms: 0.0, graph_ms: 0.0, version: 0, det_fields: 0, warp: std::ptr::null(),
+        };
+        let rc = unsafe {
+            (self.lib.infer_ex)(self.ctx.0, image_chw.as_ptr(), ori_h, ori_w, threshold, &mut res)
+        };
+        if rc != 0 {
+            return Err(format!("ppdl_infer_ex 失败 (code {rc})"));
+        }
+        if res.version != 4 || res.det_fields != PPDL_V4_DET_FIELDS as i32 {
+            return Err(format!("V4 model expected, got v{} / {} fields", res.version, res.det_fields));
+        }
+        let n = (res.num_dets as usize).min(PPDL_NUM_DETS);
+        let mut boxes = Vec::with_capacity(n);
+        for i in 0..n {
+            let row = unsafe {
+                std::slice::from_raw_parts(res.dets.add(i * PPDL_V4_DET_FIELDS), PPDL_V4_DET_FIELDS)
+            };
+            boxes.push(PpdlV4Box {
+                cls_id: row[0] as u32,
+                score: row[1],
+                quad: [
+                    [row[2], row[3]], [row[4], row[5]],
+                    [row[6], row[7]], [row[8], row[9]],
+                ],
+                read_order: row[10] as u32,
+            });
+        }
+        let mut warp = [0.0f32; 5];
+        if !res.warp.is_null() {
+            warp.copy_from_slice(unsafe { std::slice::from_raw_parts(res.warp, 5) });
+        }
+        Ok(PpdlV4Output { boxes, warp, infer_ms: res.infer_ms, graph_ms: res.graph_ms })
     }
 }
 

@@ -599,6 +599,7 @@ pub(crate) async fn search_index_paper_ocr(
                     xmax: img_w,
                     ymax: img_h,
                     read_order: 0,
+                    quad: None,
                 }]
             }
         };
@@ -620,6 +621,7 @@ pub(crate) async fn search_index_paper_ocr(
                 xmax: img_w,
                 ymax: img_h,
                 read_order: 0,
+                quad: None,
             });
         }
 

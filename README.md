@@ -4,7 +4,7 @@ Document layout analysis and OCR tool built with Tauri, React, and TypeScript.
 
 ## Features
 
-- PDF and image document layout analysis (PP-DocLayoutV3 ONNX)
+- PDF and image document layout analysis (PP-DocLayoutV3 GGML/ONNX, PP-DocLayoutV4 GGML/ONNX with quads and D²RO reading order)
 - OCR text recognition (GLM-OCR GGUF)
 - AI-powered text analysis via LLM APIs
 

@@ -49,6 +49,35 @@ pub struct LayoutBox {
     pub xmax: f32,
     pub ymax: f32,
     pub read_order: u32,
+    /// Quadrilateral corners for PP-DocLayoutV4 (original-image pixels).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quad: Option<[[f32; 2]; 4]>,
+}
+
+/// Layout model backend selected by `ui.layoutBackend`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LayoutEngine {
+    Ggml,
+    Onnx,
+    V4,
+}
+
+impl LayoutEngine {
+    pub(crate) fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some("onnx") => Self::Onnx,
+            Some("v4") => Self::V4,
+            _ => Self::Ggml,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ggml => "ggml",
+            Self::Onnx => "onnx",
+            Self::V4 => "v4",
+        }
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -96,9 +125,17 @@ pub(crate) struct CachedInference {
 pub struct ModelState {
     pub session: Arc<tokio::sync::Mutex<Option<Session>>>,
     pub ggml: Arc<tokio::sync::Mutex<Option<crate::ppdl_ffi::PpdlBackend>>>,
+    pub v4: Arc<tokio::sync::Mutex<Option<V4Engine>>>,
     pub inference_cache: Arc<Mutex<HashMap<String, CachedInference>>>,
     pub response_cache: Arc<Mutex<HashMap<String, ExtractContentResponse>>>,
     pub prefetch_tasks: Arc<Mutex<HashSet<String>>>,
+}
+
+/// V4 can run on either ONNX Runtime or the new ggml backend; the model file
+/// extension decides which one `load_v4_model` instantiates.
+pub(crate) enum V4Engine {
+    Onnx(crate::v4::V4Model),
+    Ggml(crate::ppdl_ffi::PpdlBackend),
 }
 
 // ── Model download progress types ─────────────────────────────────────────
@@ -182,17 +219,32 @@ pub(crate) fn threshold_cache_key(threshold: f32) -> i32 {
     (threshold * 1000.0).round() as i32
 }
 
-pub(crate) fn make_cache_key(file_path: &str, page_index: u32, threshold: f32) -> String {
+pub(crate) fn make_cache_key(
+    file_path: &str,
+    page_index: u32,
+    threshold: f32,
+    engine: LayoutEngine,
+) -> String {
     format!(
-        "{}::{}::{}",
+        "{}::{}::{}::{}",
         file_path,
         page_index,
-        threshold_cache_key(threshold)
+        threshold_cache_key(threshold),
+        engine.as_str()
     )
 }
 
-pub(crate) fn make_prefetch_task_key(file_path: &str, threshold: f32) -> String {
-    format!("{}::{}", file_path, threshold_cache_key(threshold))
+pub(crate) fn make_prefetch_task_key(
+    file_path: &str,
+    threshold: f32,
+    engine: LayoutEngine,
+) -> String {
+    format!(
+        "{}::{}::{}",
+        file_path,
+        threshold_cache_key(threshold),
+        engine.as_str()
+    )
 }
 
 pub(crate) fn collect_pdfium_candidates() -> Vec<PathBuf> {

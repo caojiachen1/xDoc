@@ -14,6 +14,8 @@ export interface LayoutBox {
   xmax: number;
   ymax: number;
   read_order: number;
+  /** PP-DocLayoutV4 quadrilateral corners, original-image pixels. */
+  quad?: [number, number][];
 }
 
 export interface TextSegment {

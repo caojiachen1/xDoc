@@ -25,8 +25,15 @@ import { VENDOR_PRESETS, type LlmSettings } from "./SettingsDialog";
 
 const DEFAULT_LAYOUT_MODEL_PATH = "model/PP-DocLayoutV3.onnx";
 const DEFAULT_GGML_MODEL_PATH = "model/PP-DocLayoutV3-f32.gguf";
+const DEFAULT_V4_MODEL_PATH = "model/PP-DocLayoutV4-f32.gguf";
 
-type LayoutBackend = "ggml" | "onnx";
+type LayoutBackend = "ggml" | "onnx" | "v4";
+
+function modelPathForBackend(backend: LayoutBackend): string {
+  if (backend === "ggml") return DEFAULT_GGML_MODEL_PATH;
+  if (backend === "v4") return DEFAULT_V4_MODEL_PATH;
+  return DEFAULT_LAYOUT_MODEL_PATH;
+}
 
 interface DownloadProgress {
   model_type: string;
@@ -71,7 +78,7 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
     downloading: false, progress: 0, message: "", status: "idle",
   });
 
-  const layoutModelPath = layoutBackend === "ggml" ? DEFAULT_GGML_MODEL_PATH : DEFAULT_LAYOUT_MODEL_PATH;
+  const layoutModelPath = modelPathForBackend(layoutBackend);
 
   // Grobid assets
   const [grobidAssetsOk, setGrobidAssetsOk] = useState<boolean | null>(null);
@@ -158,7 +165,7 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
             setLayoutDownload(state);
             if (p.status === "completed") {
               const backend = (localStorage.getItem("xdoc.settings.layoutBackend") as LayoutBackend) || "ggml";
-              checkLayoutModel(backend === "ggml" ? DEFAULT_GGML_MODEL_PATH : DEFAULT_LAYOUT_MODEL_PATH);
+              checkLayoutModel(modelPathForBackend(backend));
             }
           } else if (p.model_type === "ocr") {
             setOcrDownload(state);
@@ -180,7 +187,12 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
   const checkLayoutModel = async (path: string) => {
     if (!path) { setLayoutModelOk(false); return; }
     try {
-      setLayoutModelOk(await invoke<boolean>("check_model_exists", { modelPath: path }));
+      let ok = await invoke<boolean>("check_model_exists", { modelPath: path });
+      // V4 may still be a local ONNX export; the hosted default is GGUF.
+      if (!ok && path === DEFAULT_V4_MODEL_PATH) {
+        ok = await invoke<boolean>("check_model_exists", { modelPath: "model/PP-DocLayoutV4.onnx" });
+      }
+      setLayoutModelOk(ok);
     } catch { setLayoutModelOk(false); }
   };
 
@@ -203,7 +215,7 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
 
   const runChecks = async () => {
     setChecking(true);
-    await checkLayoutModel(layoutBackend === "ggml" ? DEFAULT_GGML_MODEL_PATH : DEFAULT_LAYOUT_MODEL_PATH);
+    await checkLayoutModel(modelPathForBackend(layoutBackend));
     await checkGrobidAssets();
     setChecking(false);
   };
@@ -216,7 +228,7 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
     void invoke("db_set_setting", { key: "ui.layoutBackend", value: backend }).catch(() => {});
     setLayoutModelOk(null);
     setChecking(true);
-    checkLayoutModel(backend === "ggml" ? DEFAULT_GGML_MODEL_PATH : DEFAULT_LAYOUT_MODEL_PATH)
+    checkLayoutModel(modelPathForBackend(backend))
       .finally(() => setChecking(false));
   };
 
@@ -226,6 +238,9 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
       if (layoutBackend === "ggml") {
         await invoke<string>("download_ggml_model", { targetDir: "model" });
         localStorage.setItem("xdoc.settings.ggmlModelPath", DEFAULT_GGML_MODEL_PATH);
+      } else if (layoutBackend === "v4") {
+        await invoke<string>("download_v4_model", { targetDir: "model" });
+        localStorage.setItem("xdoc.settings.v4ModelPath", DEFAULT_V4_MODEL_PATH);
       } else {
         await invoke<string>("download_onnx_model", { targetDir: "model" });
         localStorage.setItem("xdoc.settings.modelPath", DEFAULT_LAYOUT_MODEL_PATH);
@@ -348,7 +363,13 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
                 <div>
                   <Text size={100} weight="semibold">推理后端</Text>
                   <Dropdown
-                    value={layoutBackend === "ggml" ? "GGML · GPU 加速（推荐）" : "ONNX · CPU 兼容"}
+                    value={
+                      layoutBackend === "ggml"
+                        ? "V3 · GGML GPU 加速（推荐）"
+                        : layoutBackend === "v4"
+                          ? "V4 · GGML / ONNX（四边形 + D²RO）"
+                          : "V3 · ONNX CPU 兼容"
+                    }
                     selectedOptions={[layoutBackend]}
                     onOptionSelect={(_, d) => {
                       const v = d.optionValue as LayoutBackend;
@@ -357,12 +378,18 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
                     style={{ width: "100%", marginTop: 4 }}
                     size="small"
                   >
-                    <Option key="ggml" value="ggml">GGML · GPU 加速（推荐）</Option>
-                    <Option key="onnx" value="onnx">ONNX · CPU 兼容</Option>
+                    <Option key="ggml" value="ggml">V3 · GGML GPU 加速（推荐）</Option>
+                    <Option key="onnx" value="onnx">V3 · ONNX CPU 兼容</Option>
+                    <Option key="v4" value="v4">V4 · GGML / ONNX（四边形 + D²RO）</Option>
                   </Dropdown>
                   {layoutBackend === "ggml" && (
                     <Text size={100} style={{ color: "gray" }}>
                       需要 NVIDIA GPU（CUDA 13）；GPU 不可用时自动回退 CPU，速度较慢
+                    </Text>
+                  )}
+                  {layoutBackend === "v4" && (
+                    <Text size={100} style={{ color: "gray" }}>
+                      PP-DocLayoutV4：四边形检测 + D²RO 阅读顺序，GGML CUDA / ONNX CPU
                     </Text>
                   )}
                 </div>

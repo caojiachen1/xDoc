@@ -5,12 +5,13 @@ use models_cat::asynchronous::ModelsCat;
 use models_cat::Repo;
 use ndarray::{Array2, Array4};
 use ort::{session::Session, value::Tensor};
+use std::sync::Arc;
 use tauri::{Emitter, State};
 
 use super::{
     copy_from_cache, image_to_data_url, load_document_as_image, make_cache_key, resolve_model_path,
-    CachedInference, DetectionResponse, LayoutBox, ModelState, ModelDownloadProgress,
-    TauriProgress,
+    CachedInference, DetectionResponse, LayoutBox, LayoutEngine, ModelState, ModelDownloadProgress,
+    TauriProgress, V4Engine,
 };
 use crate::ppdl_ffi::{PpdlBackend, PPDL_IMG_SIZE};
 use crate::settings_db::SettingsDb;
@@ -18,6 +19,10 @@ use crate::settings_db::SettingsDb;
 pub(crate) const GGUF_MODEL_REPO: &str = "cjc1887415157/ppdoclayoutv3-ggml";
 pub(crate) const GGUF_MODEL_FILE: &str = "model-f32.gguf";
 pub(crate) const GGUF_MODEL_TARGET_NAME: &str = "PP-DocLayoutV3-f32.gguf";
+
+pub(crate) const V4_MODEL_REPO: &str = "cjc1887415157/ppdoclayoutv4-ggml";
+pub(crate) const V4_MODEL_FILE: &str = "model-f32.gguf";
+pub(crate) const V4_MODEL_TARGET_NAME: &str = "PP-DocLayoutV4-f32.gguf";
 
 // ── Commands ───────────────────────────────────────────────────────────────
 
@@ -99,6 +104,47 @@ pub(crate) async fn load_ggml_model(
 }
 
 #[tauri::command]
+pub(crate) async fn load_v4_model(
+    model_path: String,
+    state: State<'_, ModelState>,
+) -> Result<String, String> {
+    let resolved = resolve_model_path(&model_path);
+    if !resolved.exists() {
+        return Err(format!("Model file not found: {}", resolved.display()));
+    }
+
+    let path = resolved.to_string_lossy().to_string();
+    let is_gguf = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false);
+
+    let engine = tauri::async_runtime::spawn_blocking(move || -> Result<V4Engine, String> {
+        if is_gguf {
+            Ok(V4Engine::Ggml(PpdlBackend::load_and_init(std::path::Path::new(&path))?))
+        } else {
+            Ok(V4Engine::Onnx(crate::v4::V4Model::load(&path)?))
+        }
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))??;
+
+    let msg = match &engine {
+        V4Engine::Ggml(b) if b.using_cuda => "PP-DocLayoutV4 GGML 已加载（CUDA）",
+        V4Engine::Ggml(_) => "PP-DocLayoutV4 GGML 已加载（CPU）",
+        V4Engine::Onnx(_) => "PP-DocLayoutV4 ONNX 已加载（CPU）",
+    };
+    *state.v4.lock().await = Some(engine);
+    state.inference_cache.lock().unwrap().clear();
+    state.prefetch_tasks.lock().unwrap().clear();
+    state.response_cache.lock().unwrap().clear();
+
+    eprintln!("[model] PP-DocLayoutV4 ready: {} ({msg})", resolved.display());
+    Ok(msg.to_string())
+}
+
+#[tauri::command]
 pub(crate) async fn run_doclayout(
     file_path: String,
     score_threshold: Option<f32>,
@@ -107,20 +153,22 @@ pub(crate) async fn run_doclayout(
     db: State<'_, SettingsDb>,
 ) -> Result<DetectionResponse, String> {
     let threshold = score_threshold.unwrap_or(0.5).clamp(0.0, 1.0);
-    // ui.layoutBackend: "ggml" (default) or "onnx"; persisted by the frontend.
-    let use_ggml = db.get("ui.layoutBackend").ok().flatten().as_deref() != Some("onnx");
+    // ui.layoutBackend: "ggml" (default), "onnx" or "v4"; persisted by the frontend.
+    let engine = LayoutEngine::from_setting(
+        db.get("ui.layoutBackend").ok().flatten().as_deref(),
+    );
 
     // Check cache first
     {
         let page_idx = page_index.unwrap_or(0);
-        let cache_key = make_cache_key(&file_path, page_idx, threshold);
+        let cache_key = make_cache_key(&file_path, page_idx, threshold, engine);
         let cache = state.inference_cache.lock().unwrap();
         if let Some(entry) = cache.get(&cache_key) {
             if let Some(ref pdu) = entry.preview_data_url {
                 eprintln!(
                     "[layout] cache HIT {} p{} thr={:.2} backend={} boxes={} (skipping inference)",
                     file_path, page_idx, threshold,
-                    if use_ggml { "ggml" } else { "onnx" }, entry.boxes.len()
+                    engine.as_str(), entry.boxes.len()
                 );
                 let response = DetectionResponse {
                     width: entry.width,
@@ -139,7 +187,7 @@ pub(crate) async fn run_doclayout(
     let (image, source_type, page_index, page_count) =
         load_document_as_image(&file_path, page_index)?;
     let preview_data_url = image_to_data_url(&image)?;
-    let cache_key = make_cache_key(&file_path, page_index, threshold);
+    let cache_key = make_cache_key(&file_path, page_index, threshold, engine);
 
     let cached_entry = {
         let cache = state.inference_cache.lock().unwrap();
@@ -159,17 +207,18 @@ pub(crate) async fn run_doclayout(
         } else {
             eprintln!(
                 "[layout] cache MISS {} p{} thr={:.2} -> running {} backend",
-                file_path, page_index, threshold, if use_ggml { "ggml" } else { "onnx" }
+                file_path, page_index, threshold, engine.as_str()
             );
-            let inferred_boxes = if use_ggml {
-                let mut guard = state.ggml.lock().await;
-                let backend = guard.as_mut().ok_or("GGML model not loaded")?;
-                infer_layout_boxes_ggml(backend, &image, threshold, Some((file_path.as_str(), page_index)))?
-            } else {
-                let mut guard = state.session.lock().await;
-                let session = guard.as_mut().ok_or("Model not loaded")?;
-                infer_layout_boxes_ctx(session, &image, threshold, Some((file_path.as_str(), page_index)))?
-            };
+            let inferred_boxes = infer_with_engine(
+                engine,
+                &state.session,
+                &state.ggml,
+                &state.v4,
+                &image,
+                threshold,
+                Some((file_path.as_str(), page_index)),
+            )
+            .await?;
 
             let width = image.width();
             let height = image.height();
@@ -205,9 +254,10 @@ pub(crate) async fn run_doclayout(
             page_count,
             page_index,
             threshold,
-            use_ggml,
+            engine,
             state.session.clone(),
             state.ggml.clone(),
+            state.v4.clone(),
             state.inference_cache.clone(),
             state.response_cache.clone(),
             state.prefetch_tasks.clone(),
@@ -323,7 +373,128 @@ pub(crate) async fn download_ggml_model(
     Ok(target_file.to_string_lossy().to_string())
 }
 
+#[tauri::command]
+pub(crate) async fn download_v4_model(
+    app: tauri::AppHandle,
+    target_dir: String,
+) -> Result<String, String> {
+    let target_path = resolve_model_path(&target_dir);
+    std::fs::create_dir_all(&target_path).map_err(|e| format!("无法创建目录: {e}"))?;
+
+    let repo = Repo::new_model(V4_MODEL_REPO);
+    let mc = ModelsCat::new(repo);
+    let progress = TauriProgress {
+        app: app.clone(),
+        model_type: "layout".to_string(),
+    };
+
+    mc.download_with_progress(V4_MODEL_FILE, progress)
+        .await
+        .map_err(|e| format!("下载失败: {e}"))?;
+
+    let cache_dir = mc.repo().cache_dir();
+    copy_from_cache(&cache_dir, V4_MODEL_FILE, &target_path)?;
+
+    let target_file = target_path.join(V4_MODEL_TARGET_NAME);
+    let staged = target_path.join(V4_MODEL_FILE);
+    if staged != target_file {
+        if target_file.exists() {
+            std::fs::remove_file(&target_file).map_err(|e| format!("无法覆盖旧模型: {e}"))?;
+        }
+        std::fs::rename(&staged, &target_file).map_err(|e| format!("重命名失败: {e}"))?;
+    }
+
+    let _ = app.emit(
+        "model-download-progress",
+        ModelDownloadProgress {
+            model_type: "layout".to_string(),
+            filename: String::new(),
+            current: 0,
+            total: 0,
+            progress: 100.0,
+            status: "completed".to_string(),
+            message: "布局分析模型（V4）下载完成".to_string(),
+        },
+    );
+
+    Ok(target_file.to_string_lossy().to_string())
+}
+
 // ── Internal helpers ───────────────────────────────────────────────────────
+
+/// Dispatch one page to the selected layout backend.
+pub(crate) async fn infer_with_engine(
+    engine: LayoutEngine,
+    session: &Arc<tokio::sync::Mutex<Option<Session>>>,
+    ggml: &Arc<tokio::sync::Mutex<Option<PpdlBackend>>>,
+    v4: &Arc<tokio::sync::Mutex<Option<V4Engine>>>,
+    image: &DynamicImage,
+    threshold: f32,
+    log_ctx: Option<(&str, u32)>,
+) -> Result<Vec<LayoutBox>, String> {
+    match engine {
+        LayoutEngine::Ggml => {
+            let mut guard = ggml.lock().await;
+            let backend = guard.as_mut().ok_or("GGML model not loaded")?;
+            infer_layout_boxes_ggml(backend, image, threshold, log_ctx)
+        }
+        LayoutEngine::Onnx => {
+            let mut guard = session.lock().await;
+            let session = guard.as_mut().ok_or("ONNX model not loaded")?;
+            infer_layout_boxes_ctx(session, image, threshold, log_ctx)
+        }
+        LayoutEngine::V4 => {
+            let mut guard = v4.lock().await;
+            let model = guard.as_mut().ok_or("PP-DocLayoutV4 model not loaded")?;
+            match model {
+                V4Engine::Onnx(model) => {
+                    let boxes = model.infer(image, threshold, log_ctx)?;
+                    Ok(boxes
+                        .into_iter()
+                        .map(|b| LayoutBox {
+                            cls_id: b.cls_id,
+                            score: b.score,
+                            xmin: b.xmin,
+                            ymin: b.ymin,
+                            xmax: b.xmax,
+                            ymax: b.ymax,
+                            read_order: b.read_order,
+                            quad: Some(b.quad),
+                        })
+                        .collect())
+                }
+                V4Engine::Ggml(backend) => {
+                    let t_pre = std::time::Instant::now();
+                    let input = crate::v4::preprocess(image);
+                    let preprocess_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+                    let out = backend.infer_v4(
+                        &input, image.height() as i32, image.width() as i32, threshold,
+                    )?;
+                    let boxes: Vec<LayoutBox> = out.boxes.into_iter().map(|b| LayoutBox {
+                        cls_id: b.cls_id,
+                        score: b.score,
+                        xmin: b.quad.iter().map(|p| p[0]).fold(f32::MAX, f32::min),
+                        ymin: b.quad.iter().map(|p| p[1]).fold(f32::MAX, f32::min),
+                        xmax: b.quad.iter().map(|p| p[0]).fold(f32::MIN, f32::max),
+                        ymax: b.quad.iter().map(|p| p[1]).fold(f32::MIN, f32::max),
+                        read_order: b.read_order,
+                        quad: Some(b.quad),
+                    }).collect();
+                    eprintln!(
+                        "[ggml-v4] {} backend={} img={}x{} thr={:.2} | preprocess {:.1} ms | graph {:.1} ms | total {:.1} ms | dets {}",
+                        log_ctx.map(|(f, p)| format!("{} p{}",
+                            std::path::Path::new(f).file_name().and_then(|s| s.to_str()).unwrap_or(f), p))
+                            .unwrap_or_else(|| "-".to_string()),
+                        if backend.using_cuda { "CUDA" } else { "CPU" },
+                        image.width(), image.height(), threshold,
+                        preprocess_ms, out.graph_ms, out.infer_ms, boxes.len()
+                    );
+                    Ok(boxes)
+                }
+            }
+        }
+    }
+}
 
 /// Compatibility wrapper without log context (used by callers not yet
 /// migrated to per-page logging).
@@ -386,6 +557,7 @@ pub(crate) fn infer_layout_boxes_ctx(
                     xmax: output_tensor[i * 7 + 4],
                     ymax: output_tensor[i * 7 + 5],
                     read_order: output_tensor[i * 7 + 6] as u32,
+                    quad: None,
                 });
             }
         }
@@ -475,6 +647,7 @@ pub(crate) fn infer_layout_boxes_ggml(
                 xmax: row[4],
                 ymax: row[5],
                 read_order: row[6] as u32,
+                quad: None,
             });
         }
     }

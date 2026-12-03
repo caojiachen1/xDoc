@@ -14,6 +14,12 @@ dist-ssr
 
 model/
 
+# Local build output
+dist-install/
+
+# Internal oracle harness
+src-tauri/examples/v4_oracle.rs
+
 # Editor directories and files
 .vscode/
 .idea

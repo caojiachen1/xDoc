@@ -394,7 +394,12 @@ function App() {
   const settings = useSettings(environmentReady);
   // Whether the active layout backend has a loaded model (gates box-select
   // mode and image analysis; run_doclayout dispatches on the same backend).
-  const layoutReady = settings.layoutBackend === "ggml" ? settings.ggmlLoaded : settings.modelLoaded;
+  const layoutReady =
+    settings.layoutBackend === "ggml"
+      ? settings.ggmlLoaded
+      : settings.layoutBackend === "v4"
+        ? settings.v4Loaded
+        : settings.modelLoaded;
   const tabs = useTabs((path) => setDocumentPath(path || ""), () => pdfPageIndex);
   const zoom = useZoom(imageSize, settings.zoomMode, settings.setZoomMode, tabs.activeTabId, previewSrc);
   const papers = usePapers((paper) => {
@@ -2273,12 +2278,43 @@ function App() {
 
                         {boxes.map((box, idx) => {
                           const color = COLORS[box.cls_id % COLORS.length];
+                          const clickable = isVisualBox(box.cls_id);
+                          const isFigSelected = selectedFigure === box;
+                          if (box.quad && box.quad.length === 4) {
+                            const points = box.quad
+                              .map(([x, y]) => `${x * zoom.scale.x},${y * zoom.scale.y}`)
+                              .join(" ");
+                            return (
+                              <svg
+                                key={`${box.cls_id}-${box.read_order}-${idx}`}
+                                style={{
+                                  position: "absolute",
+                                  left: 0,
+                                  top: 0,
+                                  width: "100%",
+                                  height: "100%",
+                                  overflow: "visible",
+                                  pointerEvents: "none",
+                                }}
+                              >
+                                <polygon
+                                  points={points}
+                                  fill={isFigSelected ? "rgba(128, 128, 128, 0.12)" : "transparent"}
+                                  stroke={isFigSelected ? color : `${color}59`}
+                                  strokeWidth={1}
+                                  style={{
+                                    pointerEvents: dragMode === "move" ? "none" : (clickable ? "auto" : "none"),
+                                    cursor: dragMode === "move" ? undefined : (clickable ? "pointer" : undefined),
+                                  }}
+                                  onClick={clickable ? () => selectFigure(box) : undefined}
+                                />
+                              </svg>
+                            );
+                          }
                           const left = Math.max(0, box.xmin * zoom.scale.x);
                           const top = Math.max(0, box.ymin * zoom.scale.y);
                           const width = Math.max(1, (box.xmax - box.xmin) * zoom.scale.x);
                           const height = Math.max(1, (box.ymax - box.ymin) * zoom.scale.y);
-                          const clickable = isVisualBox(box.cls_id);
-                          const isFigSelected = selectedFigure === box;
 
                           return (
                             <div
@@ -2717,10 +2753,13 @@ function App() {
         ggmlModelPath={settings.ggmlModelPath}
         ggmlLoaded={settings.ggmlLoaded}
         ggmlUsingCuda={settings.ggmlUsingCuda}
+        v4ModelPath={settings.v4ModelPath}
+        v4Loaded={settings.v4Loaded}
         scoreThreshold={settings.scoreThreshold}
         zoomMode={settings.zoomMode}
         pdfTextExtractionEnabled={settings.pdfTextExtractionEnabled}
         onSelectModel={settings.selectModel}
+        onSelectV4Model={settings.selectV4Model}
         onScoreThresholdChange={settings.applyScoreThreshold}
         onZoomModeChange={settings.setZoomMode}
         onPdfTextExtractionEnabledChange={settings.setPdfTextExtractionEnabled}

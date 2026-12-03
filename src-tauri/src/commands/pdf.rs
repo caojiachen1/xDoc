@@ -15,9 +15,9 @@ use tauri::State;
 use super::{
     bind_pdfium_with_candidates, image_to_data_url, load_document_as_image,
     make_cache_key, make_prefetch_task_key, render_pdf_page, CachedInference,
-    ExtractContentResponse, LayoutBox, ModelState, TextSegment,
+    ExtractContentResponse, LayoutBox, LayoutEngine, ModelState, TextSegment,
 };
-use super::model::{infer_layout_boxes_ctx, infer_layout_boxes_ggml};
+use super::model::{infer_layout_boxes_ctx, infer_with_engine};
 use crate::settings_db::SettingsDb;
 
 // ── PDF types ──────────────────────────────────────────────────────────────
@@ -508,14 +508,15 @@ pub(crate) fn spawn_prefetch_for_pdf(
     page_count: u32,
     requested_page: u32,
     threshold: f32,
-    use_ggml: bool,
+    engine: LayoutEngine,
     session: Arc<tokio::sync::Mutex<Option<ort::session::Session>>>,
     ggml: Arc<tokio::sync::Mutex<Option<crate::ppdl_ffi::PpdlBackend>>>,
+    v4: Arc<tokio::sync::Mutex<Option<super::V4Engine>>>,
     inference_cache: Arc<Mutex<HashMap<String, CachedInference>>>,
     response_cache: Arc<Mutex<HashMap<String, ExtractContentResponse>>>,
     prefetch_tasks: Arc<Mutex<HashSet<String>>>,
 ) {
-    let task_key = make_prefetch_task_key(&file_path, threshold);
+    let task_key = make_prefetch_task_key(&file_path, threshold, engine);
     {
         let mut tasks = prefetch_tasks.lock().unwrap();
         if tasks.contains(&task_key) {
@@ -538,7 +539,7 @@ pub(crate) fn spawn_prefetch_for_pdf(
         });
 
         for p in page_order {
-            let cache_key = make_cache_key(&file_path, p, threshold);
+            let cache_key = make_cache_key(&file_path, p, threshold, engine);
             let has_cache = {
                 let cache = inference_cache.lock().unwrap();
                 let full_cache = response_cache.lock().unwrap();
@@ -556,19 +557,15 @@ pub(crate) fn spawn_prefetch_for_pdf(
 
             let preview_data_url = image_to_data_url(&image).ok();
 
-            let infer_res = if use_ggml {
-                let mut guard = handle.block_on(ggml.lock());
-                let Some(backend) = guard.as_mut() else {
-                    return;
-                };
-                infer_layout_boxes_ggml(backend, &image, threshold, Some((&file_path, p)))
-            } else {
-                let mut guard = handle.block_on(session.lock());
-                let Some(session_ref) = guard.as_mut() else {
-                    return;
-                };
-                infer_layout_boxes_ctx(session_ref, &image, threshold, Some((&file_path, p)))
-            };
+            let infer_res = handle.block_on(infer_with_engine(
+                engine,
+                &session,
+                &ggml,
+                &v4,
+                &image,
+                threshold,
+                Some((&file_path, p)),
+            ));
 
             let Ok(boxes) = infer_res else {
                 continue;
@@ -622,14 +619,16 @@ pub(crate) async fn get_pdf_paragraphs(
     state: State<'_, ModelState>,
     db: State<'_, SettingsDb>,
 ) -> Result<ExtractContentResponse, String> {
-    let use_ggml = db.get("ui.layoutBackend").ok().flatten().as_deref() != Some("onnx");
+    let engine = LayoutEngine::from_setting(
+        db.get("ui.layoutBackend").ok().flatten().as_deref(),
+    );
     let path = Path::new(&file_path);
     if !path.exists() {
         return Err("File not found".to_string());
     }
 
     let threshold = score_threshold.unwrap_or(0.5).clamp(0.0, 1.0);
-    let cache_key = make_cache_key(&file_path, page_index, threshold);
+    let cache_key = make_cache_key(&file_path, page_index, threshold, engine);
 
     let cached_response = {
         let cache = state.response_cache.lock().unwrap();
@@ -643,9 +642,10 @@ pub(crate) async fn get_pdf_paragraphs(
                 response.page_count,
                 page_index,
                 threshold,
-                use_ggml,
+                engine,
                 state.session.clone(),
                 state.ggml.clone(),
+                state.v4.clone(),
                 state.inference_cache.clone(),
                 state.response_cache.clone(),
                 state.prefetch_tasks.clone(),
@@ -658,7 +658,7 @@ pub(crate) async fn get_pdf_paragraphs(
     let preview_data_url = image_to_data_url(&image)?;
     let raw_segments = extract_raw_text_segments(path, actual_page_index)?;
 
-    let cache_key = make_cache_key(&file_path, actual_page_index, threshold);
+    let cache_key = make_cache_key(&file_path, actual_page_index, threshold, engine);
     let cached_boxes = {
         let cache = state.inference_cache.lock().unwrap();
         cache.get(&cache_key).map(|e| e.boxes.clone())
@@ -667,33 +667,34 @@ pub(crate) async fn get_pdf_paragraphs(
     let layout_boxes = if let Some(boxes) = cached_boxes {
         Some(boxes)
     } else {
-        let mut session_guard = state.session.lock().await;
-        if let Some(ref mut session) = *session_guard {
-            match infer_layout_boxes_ctx(session, &image, threshold, Some((file_path.as_str(), actual_page_index))) {
-                Ok(boxes) => {
-                    drop(session_guard);
-                    let entry = CachedInference {
-                        boxes: boxes.clone(),
-                        width: image.width(),
-                        height: image.height(),
-                        source_type: "pdf".to_string(),
-                        page_count,
-                        preview_data_url: Some(preview_data_url.clone()),
-                    };
-                    state
-                        .inference_cache
-                        .lock()
-                        .unwrap()
-                        .insert(cache_key.clone(), entry);
-                    Some(boxes)
-                }
-                Err(_) => {
-                    drop(session_guard);
-                    None
-                }
+        match infer_with_engine(
+            engine,
+            &state.session,
+            &state.ggml,
+            &state.v4,
+            &image,
+            threshold,
+            Some((file_path.as_str(), actual_page_index)),
+        )
+        .await
+        {
+            Ok(boxes) => {
+                let entry = CachedInference {
+                    boxes: boxes.clone(),
+                    width: image.width(),
+                    height: image.height(),
+                    source_type: "pdf".to_string(),
+                    page_count,
+                    preview_data_url: Some(preview_data_url.clone()),
+                };
+                state
+                    .inference_cache
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key.clone(), entry);
+                Some(boxes)
             }
-        } else {
-            None
+            Err(_) => None,
         }
     };
 
@@ -709,9 +710,10 @@ pub(crate) async fn get_pdf_paragraphs(
             page_count,
             actual_page_index,
             threshold,
-            use_ggml,
+            engine,
             state.session.clone(),
             state.ggml.clone(),
+            state.v4.clone(),
             state.inference_cache.clone(),
             state.response_cache.clone(),
             state.prefetch_tasks.clone(),
@@ -789,7 +791,9 @@ pub(crate) async fn prefetch_document(
     db: State<'_, SettingsDb>,
 ) -> Result<(), String> {
     let threshold = score_threshold.unwrap_or(0.5).clamp(0.0, 1.0);
-    let use_ggml = db.get("ui.layoutBackend").ok().flatten().as_deref() != Some("onnx");
+    let engine = LayoutEngine::from_setting(
+        db.get("ui.layoutBackend").ok().flatten().as_deref(),
+    );
 
     let (_, _, _, page_count) = load_document_as_image(&file_path, Some(0))?;
 
@@ -802,9 +806,10 @@ pub(crate) async fn prefetch_document(
         page_count,
         current_page,
         threshold,
-        use_ggml,
+        engine,
         state.session.clone(),
         state.ggml.clone(),
+        state.v4.clone(),
         state.inference_cache.clone(),
         state.response_cache.clone(),
         state.prefetch_tasks.clone(),
@@ -1093,7 +1098,7 @@ pub(crate) async fn extract_first_page_metadata(
                     image.width(),
                     image.height()
                 ));
-                let cache_key = make_cache_key(&fp, 0, threshold);
+                let cache_key = make_cache_key(&fp, 0, threshold, LayoutEngine::Onnx);
                 let cached_boxes = {
                     let cache = inference_cache_arc.lock().unwrap();
                     cache.get(&cache_key).map(|e| e.boxes.clone())
