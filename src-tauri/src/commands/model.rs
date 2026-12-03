@@ -16,12 +16,12 @@ use super::{
 use crate::ppdl_ffi::{PpdlBackend, PPDL_IMG_SIZE};
 use crate::settings_db::SettingsDb;
 
-pub(crate) const GGUF_MODEL_REPO: &str = "cjc1887415157/ppdoclayoutv3-ggml";
-pub(crate) const GGUF_MODEL_FILE: &str = "model-f32.gguf";
+pub(crate) const GGUF_MODEL_REPO: &str = "cjc1887415157/ppdoclayout-ggml";
+pub(crate) const GGUF_MODEL_FILE: &str = "PP-DocLayoutV3-f32.gguf";
 pub(crate) const GGUF_MODEL_TARGET_NAME: &str = "PP-DocLayoutV3-f32.gguf";
 
-pub(crate) const V4_MODEL_REPO: &str = "cjc1887415157/ppdoclayoutv4-ggml";
-pub(crate) const V4_MODEL_FILE: &str = "model-f32.gguf";
+pub(crate) const V4_MODEL_REPO: &str = "cjc1887415157/ppdoclayout-ggml";
+pub(crate) const V4_MODEL_FILE: &str = "PP-DocLayoutV4-f32.gguf";
 pub(crate) const V4_MODEL_TARGET_NAME: &str = "PP-DocLayoutV4-f32.gguf";
 
 // ── Commands ───────────────────────────────────────────────────────────────
