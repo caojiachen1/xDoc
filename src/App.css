@@ -186,6 +186,7 @@
 .text-pane {
   flex: none;
   min-height: 100px;
+  width: 100%;
   padding: 0;
   overflow: hidden;
   font-size: 12px;
@@ -243,17 +244,21 @@
 
 .pane-body {
   flex: 1;
+  width: 100%;
   overflow: auto;
   padding: 12px 14px;
   min-height: 0;
+  box-sizing: border-box;
 }
 
 .pane-section-card {
+  width: 100%;
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 8px;
   padding: 12px 14px;
   margin-bottom: 8px;
+  box-sizing: border-box;
 }
 
 .pane-section-label {
@@ -268,7 +273,9 @@
 }
 
 .pane-text-content {
+  width: 100%;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   line-height: 1.7;
 }
 
@@ -352,6 +359,7 @@
 
 .ai-pane {
   flex: 1;
+  width: 100%;
   padding: 0;
   overflow: hidden;
   font-family: var(--fontFamilyBase);
@@ -359,6 +367,7 @@
   color: #ffffff;
   display: flex;
   flex-direction: column;
+  box-sizing: border-box;
 }
 
 .ai-pane-scroll {

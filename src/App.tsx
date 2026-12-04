@@ -2523,7 +2523,7 @@ function App() {
                     textModeSelectedText.trim() ? (
                       <div className="pane-section-card">
                         <div className="pane-section-label">选中文字</div>
-                        <div className="pane-text-content" style={{ fontSize: settings.textFontSize, whiteSpace: "pre-wrap" }}>
+                        <div className="pane-text-content" style={{ fontSize: settings.textFontSize, whiteSpace: "normal", overflowWrap: "anywhere" }}>
                           {textModeSelectedText}
                         </div>
                       </div>
