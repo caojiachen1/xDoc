@@ -727,6 +727,66 @@ fn clean_author(chunk: &str) -> String {
         .to_string()
 }
 
+fn is_et_al_chunk(chunk: &str) -> bool {
+    chunk
+        .trim()
+        .trim_matches(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '.')
+        .eq_ignore_ascii_case("et al")
+}
+
+fn strip_et_al_suffix(chunk: &str) -> Option<&str> {
+    let lower = chunk.to_ascii_lowercase();
+    let marker = lower.rfind(" et al")?;
+    let before = chunk[..marker].trim();
+    if before.is_empty() {
+        None
+    } else {
+        Some(before)
+    }
+}
+
+fn strip_et_al_edges(raw: &str) -> (String, bool) {
+    let mut value = raw.trim().to_string();
+    let mut found = false;
+    loop {
+        let lower = value.to_ascii_lowercase();
+        let prefix_len = if lower.starts_with("et al.") {
+            Some(6)
+        } else if lower.starts_with("et al") {
+            Some(5)
+        } else {
+            None
+        };
+        if let Some(len) = prefix_len {
+            value = value[len..]
+                .trim_start_matches(|c: char| c == ',' || c == '.' || c == ';' || c.is_whitespace())
+                .to_string();
+            found = true;
+            continue;
+        }
+        break;
+    }
+    loop {
+        let lower = value.to_ascii_lowercase();
+        let suffix_len = if lower.ends_with("et al.") {
+            Some(6)
+        } else if lower.ends_with("et al") {
+            Some(5)
+        } else {
+            None
+        };
+        if let Some(len) = suffix_len {
+            value = value[..value.len() - len]
+                .trim_end_matches(|c: char| c == ',' || c == '.' || c == ';' || c.is_whitespace())
+                .to_string();
+            found = true;
+            continue;
+        }
+        break;
+    }
+    (value, found)
+}
+
 /// Split the leading author list from the title. The old implementation cut
 /// on ". ", which breaks multi-initial names such as "S.X. Dou" and leaves
 /// the last author glued to the title. Commas are a much safer boundary for
@@ -741,6 +801,20 @@ fn split_author_prefix(raw: &str) -> (Vec<String>, usize) {
     let mut index = 0;
     while index < chunks.len() {
         let chunk = chunks[index];
+        if is_et_al_chunk(chunk) {
+            index += 1;
+            continue;
+        }
+        // "Smith, et al." is an author followed by the abbreviation, not a
+        // title that starts with "et al.".
+        if index + 1 < chunks.len()
+            && is_single_surname(chunk)
+            && is_et_al_chunk(chunks[index + 1])
+        {
+            authors.push(clean_author(chunk));
+            index += 2;
+            continue;
+        }
         if looks_like_author_chunk(chunk) {
             let author = clean_author(chunk);
             if !author.is_empty() {
@@ -748,6 +822,13 @@ fn split_author_prefix(raw: &str) -> (Vec<String>, usize) {
             }
             index += 1;
             continue;
+        }
+        if let Some(author) = strip_et_al_suffix(chunk) {
+            if looks_like_author_chunk(author) || is_single_surname(author) {
+                authors.push(clean_author(author));
+                index += 1;
+                continue;
+            }
         }
         // "Smith, J." is two comma chunks but one author.
         if index + 1 < chunks.len()
@@ -857,6 +938,12 @@ fn parse_title(raw: &str, _authors: &[String], _year: Option<&str>) -> Option<St
     }
 
     let title = clean_title(&chunks[start..end].join(", "));
+    let (title, had_et_al) = strip_et_al_edges(&title);
+    if had_et_al
+        && (looks_like_author_chunk(&title) || is_single_surname(&title))
+    {
+        return None;
+    }
     let length = title.chars().count();
     if (4..=300).contains(&length) {
         Some(title)
@@ -1128,6 +1215,28 @@ mod tests {
             Some("Si@Si3N4@C composite with egg-like structure as high-performance anode material for lithium ion batteries")
         );
         assert_eq!(parsed.venue.as_deref(), Some("Energy Storage Mater"));
+    }
+
+    #[test]
+    fn drops_et_al_from_reference_title() {
+        let raw = "A. Ramar, M. Sakthivel, F.-M. Wang, et al., Super microporous \
+                   sulfur-doped hard carbon synthesized from a π-stacked \
+                   polybenzo[c]thiophene boosting reversible lithium-ion insertion at \
+                   room temperature, Carbon 213 (2023).";
+        let parsed = parse_reference(raw, 0);
+        assert_eq!(
+            parsed.title.as_deref(),
+            Some("Super microporous sulfur-doped hard carbon synthesized from a π-stacked polybenzo[c]thiophene boosting reversible lithium-ion insertion at room temperature")
+        );
+        assert_eq!(parsed.authors.len(), 3);
+    }
+
+    #[test]
+    fn does_not_use_et_al_author_suffix_as_title() {
+        let raw = "P.P. Prosini et al. / Solid State Ionics 269 (2015) 93–97";
+        let parsed = parse_reference(raw, 0);
+        assert!(parsed.title.is_none());
+        assert_eq!(parsed.authors.first().map(String::as_str), Some("P.P. Prosini"));
     }
 
     #[test]
