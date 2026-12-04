@@ -20,6 +20,7 @@ import {
   Image,
   Table,
   Trash2,
+  Download,
 } from "lucide-react";
 import { resolveDoi, searchByTitle } from "../utils/crossrefResolver";
 import { lookupJournalRanking, type JournalRanking } from "../utils/paperDb";
@@ -55,6 +56,11 @@ interface GrobidVenueOutput {
   pages: string | null;
   publisher: string | null;
 }
+interface GrobidFundingOutput {
+  funder: string | null;
+  grant_number: string | null;
+  statement: string;
+}
 interface GrobidMetadataOutput {
   title: string | null;
   authors: GrobidAuthorOutput[];
@@ -64,6 +70,12 @@ interface GrobidMetadataOutput {
   venue: GrobidVenueOutput | null;
   keywords: string[];
   affiliations?: string[];
+  funding?: GrobidFundingOutput[];
+  acknowledgements?: string | null;
+  license?: string | null;
+  data_availability?: string | null;
+  author_contributions?: string | null;
+  conflicts?: string | null;
 }
 interface GrobidSectionOutput {
   title: string | null;
@@ -101,6 +113,12 @@ interface GrobidRefOutput {
   publisher: string | null;
   doi: string | null;
   raw: string | null;
+  pmid?: string | null;
+  arxiv?: string | null;
+  url?: string | null;
+  editor?: string | null;
+  institution?: string | null;
+  patent_number?: string | null;
   citation_count?: number;
   cited_by?: string[];
   // Cached enrichment fields
@@ -123,7 +141,15 @@ interface GrobidDocumentOutput {
   figures: GrobidFigureOutput[];
   tables: GrobidTableOutput[];
   equations: GrobidEquationOutput[];
+  structure_coordinates?: GrobidStructureCoordinate[];
   references: GrobidRefOutput[];
+}
+
+interface GrobidStructureCoordinate {
+  kind: string;
+  index: number;
+  page: number;
+  bbox: [number, number, number, number];
 }
 
 // ── Legacy GrobidReference (from old API, kept for CrossRef enrichment) ──────
@@ -144,6 +170,11 @@ interface GrobidReference {
 }
 
 interface EnrichedReference extends GrobidReference {
+  pmid?: string | null;
+  arxiv?: string | null;
+  editor?: string | null;
+  institution?: string | null;
+  patent_number?: string | null;
   crossrefTitle?: string;
   crossrefAbstract?: string;
   crossrefDoi?: string;
@@ -173,6 +204,119 @@ interface ReferenceSidebarProps {
   onClearMetadata?: () => void;
   onExtractMetadata?: (paperId: string, force: boolean) => void;
   metadataExtracting?: boolean;
+  onOpenPage?: (pageIndex: number) => void;
+}
+
+function downloadText(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function bibEscape(value: string): string {
+  return value.replace(/([&%#_])/g, "\\$1");
+}
+
+function toBibtex(refs: GrobidRefOutput[]): string {
+  const entries = refs.map((ref, idx) => {
+    const key = (ref.id || `ref${idx + 1}`).replace(/[^A-Za-z0-9_:-]/g, "");
+    const fields: string[] = [];
+    const add = (name: string, value: string | null | undefined, escape = true) => {
+      if (!value || !value.trim()) return;
+      fields.push(`  ${name} = {${escape ? bibEscape(value.trim()) : value.trim()}}`);
+    };
+    add("title", ref.title);
+    add("author", ref.authors.join(" and "));
+    add("year", ref.year);
+    add("journal", ref.venue);
+    add("volume", ref.volume);
+    add("number", ref.issue);
+    add("pages", ref.pages);
+    add("publisher", ref.publisher);
+    add("doi", ref.doi, false);
+    add("url", ref.url, false);
+    add("editor", ref.editor);
+    const notes = [
+      ref.pmid && `PMID: ${ref.pmid}`,
+      ref.arxiv && `arXiv: ${ref.arxiv}`,
+    ].filter(Boolean).join("; ");
+    add("note", notes);
+    const type = ref.institution ? "phdthesis" : (ref.venue ? "article" : "misc");
+    if (type === "phdthesis") {
+      add("school", ref.institution);
+    }
+    return `@${type}{${key},\n${fields.join(",\n")}\n}`;
+  });
+  return entries.join("\n\n") + "\n";
+}
+
+function xmlEscape(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function toTei(doc: GrobidDocumentOutput): string {
+  const meta = doc.metadata;
+  const title = meta.title || "Untitled";
+  const authors = meta.authors
+    .map(a => a.full_name || [a.first_name, a.last_name].filter(Boolean).join(" "))
+    .filter(Boolean)
+    .map(name => `        <author>${xmlEscape(name)}</author>`)
+    .join("\n");
+  const sections = doc.sections.map(sec => {
+    const head = sec.title ? `        <head>${xmlEscape(sec.title)}</head>\n` : "";
+    const body = sec.content ? `        <p>${xmlEscape(sec.content)}</p>\n` : "";
+    return `      <div n="level${sec.level}">\n${head}${body}      </div>`;
+  }).join("\n");
+  const figures = doc.figures.map((fig, idx) => {
+    const head = fig.caption || fig.description || `Figure ${idx + 1}`;
+    return `      <figure xml:id="${xmlEscape(fig.id || `fig_${idx + 1}`)}">\n        <head>${xmlEscape(head)}</head>\n      </figure>`;
+  }).join("\n");
+  const tables = doc.tables.map((tbl, idx) => {
+    const head = tbl.caption || `Table ${idx + 1}`;
+    return `      <table xml:id="${xmlEscape(tbl.id || `tab_${idx + 1}`)}">\n        <head>${xmlEscape(head)}</head>\n      </table>`;
+  }).join("\n");
+  const refs = doc.references.map((ref, idx) => {
+    const title = ref.title || ref.raw || `Reference ${idx + 1}`;
+    const author = ref.authors.length > 0 ? `\n          <author>${xmlEscape(ref.authors.join("; "))}</author>` : "";
+    const date = ref.year ? `\n          <date when="${xmlEscape(ref.year)}">${xmlEscape(ref.year)}</date>` : "";
+    return `      <bibl xml:id="${xmlEscape(ref.id || `ref_${idx + 1}`)}">\n        <title>${xmlEscape(title)}</title>${author}${date}\n      </bibl>`;
+  }).join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<TEI xmlns="http://www.tei-c.org/ns/1.0">
+  <teiHeader>
+    <fileDesc>
+      <titleStmt>
+        <title>${xmlEscape(title)}</title>
+${authors}
+      </titleStmt>
+      <publicationStmt><p>Generated by xDoc</p></publicationStmt>
+      <sourceDesc><p>${xmlEscape(meta.doi ? `DOI: ${meta.doi}` : "Parsed PDF")}</p></sourceDesc>
+    </fileDesc>
+  </teiHeader>
+  <text>
+    <body>
+      <div>
+${sections}
+${figures}
+${tables}
+      </div>
+    </body>
+    <back>
+      <listBibl>
+${refs}
+      </listBibl>
+    </back>
+  </text>
+</TEI>
+`;
 }
 
 export default function ReferenceSidebar({
@@ -188,6 +332,7 @@ export default function ReferenceSidebar({
   onClearMetadata,
   onExtractMetadata,
   metadataExtracting,
+  onOpenPage,
 }: ReferenceSidebarProps) {
   const [activeTab, setActiveTab] = useState<SidebarTab>("info");
   const [references, setReferences] = useState<EnrichedReference[]>([]);
@@ -235,8 +380,13 @@ export default function ReferenceSidebar({
         pages: r.pages,
         doi: r.doi,
         publisher: r.publisher,
-        url: r.crossref_url || null,
+        url: r.url || r.crossref_url || null,
         raw_text: r.raw,
+        pmid: r.pmid ?? null,
+        arxiv: r.arxiv ?? null,
+        editor: r.editor ?? null,
+        institution: r.institution ?? null,
+        patent_number: r.patent_number ?? null,
         citation_count: r.citation_count ?? 0,
         cited_by: r.cited_by ?? [],
         expanded: false,
@@ -946,6 +1096,42 @@ export default function ReferenceSidebar({
             </div>
           )}
 
+          {grobidMeta.funding && grobidMeta.funding.length > 0 && (
+            <div className="ref-info-field">
+              <Building2 size={13} className="ref-info-icon" />
+              <div className="ref-info-value">
+                <div className="ref-info-label">资助</div>
+                <div className="ref-info-text">
+                  {grobidMeta.funding.map((f, i) => (
+                    <div key={i} title={f.statement} style={{ marginBottom: 3 }}>
+                      {[f.funder, f.grant_number && `No. ${f.grant_number}`]
+                        .filter(Boolean)
+                        .join(" · ") || f.statement}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {[
+            ["致谢", grobidMeta.acknowledgements],
+            ["数据可用性", grobidMeta.data_availability],
+            ["作者贡献", grobidMeta.author_contributions],
+            ["利益冲突", grobidMeta.conflicts],
+            ["许可", grobidMeta.license],
+          ].map(([label, value]) =>
+            value ? (
+              <div className="ref-info-field" key={label as string}>
+                <FileText size={13} className="ref-info-icon" />
+                <div className="ref-info-value">
+                  <div className="ref-info-label">{label as string}</div>
+                  <div className="ref-info-text" style={{ fontSize: 12 }}>{value as string}</div>
+                </div>
+              </div>
+            ) : null
+          )}
+
           {/* Grobid author details with affiliations */}
           {grobidMeta.authors.some(a => a.affiliation || a.email || a.identifier) && (
             <div className="ref-info-field">
@@ -1062,6 +1248,20 @@ export default function ReferenceSidebar({
               : "未提取"}
           </span>
           <div className="ref-refs-actions">
+            {references.length > 0 && (
+              <button
+                className="ref-refs-btn"
+                onClick={() => downloadText(
+                  `${(paper?.name || "references").replace(/\.pdf$/i, "")}.bib`,
+                  toBibtex(grobidDocument?.references || []),
+                  "application/x-bibtex"
+                )}
+                title="导出参考文献为 BibTeX"
+              >
+                <Download size={12} />
+                BibTeX
+              </button>
+            )}
             {clearRefsBtn}
             {references.length > 0 && (() => {
               const anyEnriching = references.some(r => r.enriching) || enrichingCount > 0;
@@ -1184,6 +1384,63 @@ export default function ReferenceSidebar({
                         <span>{ref.publisher}</span>
                       </div>
                     )}
+                    {ref.editor && (
+                      <div className="ref-detail-item">
+                        <span className="ref-detail-label">编辑</span>
+                        <span>{ref.editor}</span>
+                      </div>
+                    )}
+                    {ref.institution && (
+                      <div className="ref-detail-item">
+                        <span className="ref-detail-label">机构</span>
+                        <span>{ref.institution}</span>
+                      </div>
+                    )}
+                    {ref.patent_number && (
+                      <div className="ref-detail-item">
+                        <span className="ref-detail-label">专利</span>
+                        <span>{ref.patent_number}</span>
+                      </div>
+                    )}
+                    {ref.pmid && (
+                      <div className="ref-detail-item">
+                        <span className="ref-detail-label">PMID</span>
+                        <a
+                          href={`https://pubmed.ncbi.nlm.nih.gov/${ref.pmid}/`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="ref-info-link"
+                        >
+                          {ref.pmid}
+                        </a>
+                      </div>
+                    )}
+                    {ref.arxiv && (
+                      <div className="ref-detail-item">
+                        <span className="ref-detail-label">arXiv</span>
+                        <a
+                          href={`https://arxiv.org/abs/${ref.arxiv}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="ref-info-link"
+                        >
+                          {ref.arxiv}
+                        </a>
+                      </div>
+                    )}
+                    {ref.url && (
+                      <div className="ref-detail-item">
+                        <span className="ref-detail-label">URL</span>
+                        <a
+                          href={ref.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="ref-info-link"
+                        >
+                          {ref.url.length > 48 ? ref.url.slice(0, 48) + "…" : ref.url}
+                        </a>
+                      </div>
+                    )}
                   </div>
 
                   {/* Refresh button for individual reference */}
@@ -1263,6 +1520,24 @@ export default function ReferenceSidebar({
 
     const { sections, figures, tables, equations } = grobidDocument;
     const hasStructure = sections.length > 0 || figures.length > 0 || tables.length > 0 || (equations && equations.length > 0);
+    const coordFor = (kind: string, index: number) =>
+      grobidDocument.structure_coordinates?.find(c => c.kind === kind && c.index === index);
+    const pageBadge = (kind: string, index: number) => {
+      const coord = coordFor(kind, index);
+      if (!coord || !onOpenPage) return null;
+      return (
+        <button
+          className="structure-page-btn"
+          title={`PDF 坐标 [${coord.bbox.map(n => n.toFixed(1)).join(", ")}]`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenPage(coord.page);
+          }}
+        >
+          p.{coord.page + 1}
+        </button>
+      );
+    };
 
     if (!hasStructure) {
       return (
@@ -1293,6 +1568,18 @@ export default function ReferenceSidebar({
             {equations && equations.length > 0 && ` · ${equations.length} 公式`}
           </span>
           <div className="ref-refs-actions">
+            <button
+              className="ref-refs-btn"
+              onClick={() => downloadText(
+                `${(paper?.name || "document").replace(/\.pdf$/i, "")}.tei.xml`,
+                toTei(grobidDocument),
+                "application/xml"
+              )}
+              title="导出为 TEI XML"
+            >
+              <Download size={12} />
+              TEI
+            </button>
             {reparseStructBtn}
             {clearStructBtn}
           </div>
@@ -1343,6 +1630,7 @@ export default function ReferenceSidebar({
                       <div className="structure-item-title">
                         {sec.title || "未命名章节"}
                       </div>
+                      {pageBadge("section", idx)}
                       {/* Expand chevron */}
                       {sec.content ? (
                         expandedSection === idx ? (
@@ -1380,6 +1668,7 @@ export default function ReferenceSidebar({
                   </span>
                   <span className="structure-asset-id">{fig.id || `图 ${idx + 1}`}</span>
                   <span className="structure-asset-caption">{fig.caption || fig.description || "无标题"}</span>
+                  {pageBadge("figure", idx)}
                 </div>
               ))}
             </>
@@ -1399,6 +1688,7 @@ export default function ReferenceSidebar({
                   </span>
                   <span className="structure-asset-id">{tbl.id || `表 ${idx + 1}`}</span>
                   <span className="structure-asset-caption">{tbl.caption || "无标题"}</span>
+                  {pageBadge("table", idx)}
                 </div>
               ))}
             </>
@@ -1418,6 +1708,7 @@ export default function ReferenceSidebar({
                   </span>
                   <span className="structure-asset-id">{eq.id || `式 ${idx + 1}`}</span>
                   <span className="structure-asset-caption">{eq.description || eq.content?.slice(0, 60) || "无描述"}</span>
+                  {pageBadge("equation", idx)}
                 </div>
               ))}
             </>

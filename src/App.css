@@ -3124,4 +3124,22 @@
   white-space: nowrap;
 }
 
+.structure-page-btn {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border: 1px solid rgba(33, 150, 243, 0.35);
+  border-radius: 8px;
+  background: rgba(33, 150, 243, 0.12);
+  color: #64b5f6;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  line-height: 1.5;
+}
+
+.structure-page-btn:hover {
+  background: rgba(33, 150, 243, 0.24);
+  color: #90caf9;
+}
+
 

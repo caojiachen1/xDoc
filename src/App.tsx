@@ -2755,6 +2755,7 @@ function App() {
                   }}
                   onExtractMetadata={papers.handleExtractMetadata}
                   metadataExtracting={!!currentPaper && papers.extractingPaperId === currentPaper.id}
+                  onOpenPage={(page) => { if (documentPath) void loadPageData(documentPath, page); }}
                 />
               </>
             )}

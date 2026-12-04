@@ -11,7 +11,8 @@ use regex::Regex;
 
 use super::doc::{join_lines, DocLine};
 use crate::commands::grobid::{
-    GrobidEquationOutput, GrobidFigureOutput, GrobidSectionOutput, GrobidTableOutput,
+    GrobidEquationOutput, GrobidFigureOutput, GrobidSectionOutput, GrobidStructureCoordinate,
+    GrobidTableOutput,
 };
 
 #[derive(Default)]
@@ -20,6 +21,7 @@ pub(crate) struct Structure {
     pub figures: Vec<GrobidFigureOutput>,
     pub tables: Vec<GrobidTableOutput>,
     pub equations: Vec<GrobidEquationOutput>,
+    pub coordinates: Vec<GrobidStructureCoordinate>,
 }
 
 pub(crate) fn extract_structure(
@@ -31,12 +33,16 @@ pub(crate) fn extract_structure(
     let body = &lines[..end];
 
     let mut structure = Structure::default();
-    structure.sections = extract_sections(body, body_font);
+    structure.sections = extract_sections(body, body_font, &mut structure.coordinates);
     extract_captions(body, &mut structure);
     structure
 }
 
-fn extract_sections(lines: &[DocLine], body_font: f32) -> Vec<GrobidSectionOutput> {
+fn extract_sections(
+    lines: &[DocLine],
+    body_font: f32,
+    coordinates: &mut Vec<GrobidStructureCoordinate>,
+) -> Vec<GrobidSectionOutput> {
     // Many publisher PDFs (Wiley, ACS, RSC) do not print an "Abstract"
     // heading, so the old "wait for Abstract" gate skipped the whole body and
     // returned one untitled section. Start at the first known section heading
@@ -85,6 +91,9 @@ fn extract_sections(lines: &[DocLine], body_font: f32) -> Vec<GrobidSectionOutpu
         if content.is_empty() && next_level <= level {
             continue;
         }
+        let section_index = sections.len();
+        let heading = &lines[start];
+        coordinates.push(coord("section", section_index, heading));
         sections.push(GrobidSectionOutput {
             title: Some(title.clone()),
             level,
@@ -101,6 +110,9 @@ fn extract_sections(lines: &[DocLine], body_font: f32) -> Vec<GrobidSectionOutpu
             .collect();
         let content = join_lines(&body);
         if content.len() >= 200 {
+            if let Some(first) = body.first() {
+                coordinates.push(coord("section", 0, first));
+            }
             sections.push(GrobidSectionOutput {
                 title: None,
                 level: 1,
@@ -109,6 +121,15 @@ fn extract_sections(lines: &[DocLine], body_font: f32) -> Vec<GrobidSectionOutpu
         }
     }
     sections
+}
+
+fn coord(kind: &str, index: usize, line: &DocLine) -> GrobidStructureCoordinate {
+    GrobidStructureCoordinate {
+        kind: kind.to_string(),
+        index,
+        page: line.page,
+        bbox: [line.left, line.top, line.right, line.bottom],
+    }
 }
 
 fn heading_at(line: &DocLine, body_font: f32) -> Option<(u8, String)> {
@@ -450,6 +471,8 @@ fn extract_captions(lines: &[DocLine], out: &mut Structure) {
                 continue;
             }
             caption = extend_caption(caption, lines, i);
+            let figure_index = out.figures.len();
+            out.coordinates.push(coord("figure", figure_index, line));
             out.figures.push(GrobidFigureOutput {
                 id: Some(format!("fig_{id}")),
                 caption: Some(caption).filter(|s| !s.is_empty()),
@@ -465,6 +488,8 @@ fn extract_captions(lines: &[DocLine], out: &mut Structure) {
             }
             let mut caption = c.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
             caption = extend_caption(caption, lines, i);
+            let table_index = out.tables.len();
+            out.coordinates.push(coord("table", table_index, line));
             out.tables.push(GrobidTableOutput {
                 id: Some(format!("tab_{id}")),
                 caption: Some(caption).filter(|s| !s.is_empty()),
@@ -485,6 +510,8 @@ fn extract_captions(lines: &[DocLine], out: &mut Structure) {
                     || content.contains('√')
                     || content.contains('\\'))
             {
+                let equation_index = out.equations.len();
+                out.coordinates.push(coord("equation", equation_index, line));
                 out.equations.push(GrobidEquationOutput {
                     id: Some(format!("eq_{id}")),
                     content: content.to_string(),

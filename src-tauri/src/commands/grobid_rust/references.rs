@@ -327,19 +327,37 @@ fn looks_like_heading_noise(raw: &str) -> bool {
         || lower.starts_with("view publication stats")
 }
 
-/// Count numeric citation callouts in section text and record the section
-/// titles where each reference is mentioned. This mirrors the useful part of
-/// GROBID's citation-context resolution without requiring an author-year model.
+/// Count numeric and author-year citation callouts in section text and record
+/// the section titles where each reference is mentioned. Numeric markers are
+/// resolved by bibliography order; author-year markers are resolved by surname
+/// and year.
 pub(crate) fn citation_contexts(
     sections: &[GrobidSectionOutput],
-    ref_count: usize,
+    refs: &[GrobidRefOutput],
 ) -> Vec<(u32, Vec<String>)> {
     static CIT: OnceLock<Regex> = OnceLock::new();
-    let re = CIT.get_or_init(|| {
-        Regex::new(r"\[([0-9][0-9\s,;–—-]*)\]").expect("citation marker")
+    static PAREN: OnceLock<Regex> = OnceLock::new();
+    static AUTHOR_YEAR: OnceLock<Regex> = OnceLock::new();
+    static NARRATIVE: OnceLock<Regex> = OnceLock::new();
+
+    let re = CIT.get_or_init(|| Regex::new(r"\[([0-9][0-9\s,;–—-]*)\]").expect("citation marker"));
+    let paren = PAREN.get_or_init(|| Regex::new(r"\(([^()]{3,180})\)").expect("citation paren"));
+    let author_year = AUTHOR_YEAR.get_or_init(|| {
+        Regex::new(
+            r"(?i)^([A-Z][A-Za-z'\-]+)(?:\s+et\s+al\.?)?(?:\s*(?:&|and)\s*[A-Z][A-Za-z'\-]+)?\s*,?\s*((?:19|20)\d{2}[a-z]?)$",
+        )
+        .expect("author year")
     });
-    let mut counts = vec![0u32; ref_count];
-    let mut titles: Vec<Vec<String>> = vec![Vec::new(); ref_count];
+    let narrative = NARRATIVE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b([A-Z][A-Za-z'\-]+)(?:\s+et\s+al\.?)?\s*\(((?:19|20)\d{2}[a-z]?)\)",
+        )
+        .expect("narrative citation")
+    });
+
+    let mut counts = vec![0u32; refs.len()];
+    let mut titles: Vec<Vec<String>> = vec![Vec::new(); refs.len()];
+    let keys: Vec<(String, String)> = refs.iter().map(ref_key).collect();
 
     for section in sections {
         let section_title = section
@@ -347,6 +365,7 @@ pub(crate) fn citation_contexts(
             .clone()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "正文".to_string());
+
         for capture in re.captures_iter(&section.content) {
             let inner = capture.get(1).map(|m| m.as_str()).unwrap_or("");
             for part in inner.split([',', ';']) {
@@ -366,20 +385,83 @@ pub(crate) fn citation_contexts(
                     }
                 };
                 for number in start..=end {
-                    if number == 0 || number > ref_count {
+                    if number == 0 || number > refs.len() {
                         continue;
                     }
-                    let index = number - 1;
-                    counts[index] = counts[index].saturating_add(1);
-                    if !titles[index].iter().any(|t| t == &section_title) {
-                        titles[index].push(section_title.clone());
-                    }
+                    add_hit(&mut counts, &mut titles, number - 1, &section_title);
                 }
             }
+        }
+
+        for capture in paren.captures_iter(&section.content) {
+            let inner = capture.get(1).map(|m| m.as_str()).unwrap_or("");
+            for part in inner.split(';') {
+                if let Some(c) = author_year.captures(part.trim()) {
+                    let surname = c.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let year = c.get(2).map(|m| m.as_str()).unwrap_or("");
+                    match_author_year(&keys, surname, year)
+                        .into_iter()
+                        .for_each(|index| add_hit(&mut counts, &mut titles, index, &section_title));
+                }
+            }
+        }
+
+        for capture in narrative.captures_iter(&section.content) {
+            let surname = capture.get(1).map(|m| m.as_str()).unwrap_or("");
+            let year = capture.get(2).map(|m| m.as_str()).unwrap_or("");
+            match_author_year(&keys, surname, year)
+                .into_iter()
+                .for_each(|index| add_hit(&mut counts, &mut titles, index, &section_title));
         }
     }
 
     counts.into_iter().zip(titles).collect()
+}
+
+fn add_hit(counts: &mut [u32], titles: &mut [Vec<String>], index: usize, title: &str) {
+    counts[index] = counts[index].saturating_add(1);
+    if !titles[index].iter().any(|t| t == title) {
+        titles[index].push(title.to_string());
+    }
+}
+
+fn ref_key(reference: &GrobidRefOutput) -> (String, String) {
+    let surname = reference
+        .authors
+        .first()
+        .map(|a| surname_key(a))
+        .unwrap_or_default();
+    let year = reference
+        .year
+        .as_deref()
+        .unwrap_or("")
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .to_string();
+    (surname, year)
+}
+
+fn surname_key(author: &str) -> String {
+    let part = author.split(',').next().unwrap_or(author).trim();
+    let token = if part.split_whitespace().count() <= 1 {
+        part
+    } else {
+        part.split_whitespace().last().unwrap_or(part)
+    };
+    token
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn match_author_year(keys: &[(String, String)], surname: &str, year: &str) -> Option<usize> {
+    let surname = surname_key(surname);
+    let year = year.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    if surname.is_empty() || year.is_empty() {
+        return None;
+    }
+    keys.iter()
+        .position(|(key_surname, key_year)| key_surname == &surname && key_year == year)
 }
 
 fn parse_reference(raw: &str, index: usize) -> GrobidRefOutput {
@@ -390,6 +472,12 @@ fn parse_reference(raw: &str, index: usize) -> GrobidRefOutput {
     let venue = parse_venue(raw, title.as_deref());
     let (volume, issue, pages) = parse_volume_issue_pages(raw);
     let publisher = parse_publisher(raw);
+    let pmid = find_pmid(raw);
+    let arxiv = find_arxiv(raw);
+    let url = find_url(raw).filter(|value| !(doi.is_some() && value.contains("doi.org")));
+    let editor = find_editor(raw);
+    let institution = find_institution(raw);
+    let patent_number = find_patent(raw);
 
     GrobidRefOutput {
         id: Some(format!("ref_{}", index + 1)),
@@ -406,6 +494,12 @@ fn parse_reference(raw: &str, index: usize) -> GrobidRefOutput {
         publisher,
         doi,
         raw: Some(raw.to_string()),
+        pmid,
+        arxiv,
+        url,
+        editor,
+        institution,
+        patent_number,
         citation_count: 0,
         cited_by: Vec::new(),
         crossref_journal: None,
@@ -430,6 +524,78 @@ fn find_doi(text: &str) -> Option<String> {
                 .to_string()
         })
         .find(|s| s.len() > 8)
+}
+
+fn find_pmid(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)\bPMID:?\s*(\d{1,9})\b").expect("pmid"));
+    re.captures(text)
+        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+}
+
+fn find_arxiv(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:arxiv[:\s]*|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5}(?:v\d+)?)")
+            .expect("arxiv")
+    });
+    re.captures(text)
+        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+}
+
+fn find_url(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"https?://[^\s<>"']+"#).expect("url"));
+    re.find(text).and_then(|m| {
+        let value = m
+            .as_str()
+            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']' | '}'));
+        let lower = value.to_ascii_lowercase();
+        let plausible = value.len() >= 12
+            && !lower.contains("//doi.")
+            && !lower.ends_with('-');
+        plausible.then(|| value.to_string())
+    })
+}
+
+fn find_editor(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:edited by|editors?:?)\s+([A-Z][^;]{2,120}?)(?:\.\s|$)")
+            .expect("editor")
+    });
+    re.captures(text)
+        .and_then(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
+}
+
+fn find_institution(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:ph\.?d\.?\s+thesis|doctoral thesis|master'?s thesis|dissertation)[,;:\s]+([^.;]{3,160})")
+            .expect("institution")
+    });
+    re.captures(text)
+        .and_then(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
+}
+
+fn find_patent(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:(US|EP|WO|CN|JP|KR|DE|FR|GB)\s+)?patent[^.;]{0,30}?\b((?:[A-Z]{2}\s?)?[\d,]{6,18}(?:[/-]\d{1,7})?(?:\s?[A-Z]\d?)?)",
+        )
+        .expect("patent number")
+    });
+    re.captures(text).and_then(|c| {
+        let country = c.get(1).map(|m| m.as_str()).unwrap_or("");
+        let number = c.get(2)?.as_str().replace(',', "");
+        let number = number.split_whitespace().collect::<Vec<_>>().join(" ");
+        Some(if country.is_empty() {
+            number
+        } else {
+            format!("{country} {number}")
+        })
+    })
 }
 
 fn find_year(text: &str) -> Option<String> {
@@ -671,8 +837,11 @@ fn parse_publisher(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::citation_contexts;
-    use crate::commands::grobid::GrobidSectionOutput;
+    use super::{
+        citation_contexts, find_arxiv, find_editor, find_institution, find_patent, find_pmid,
+        find_url, parse_reference,
+    };
+    use crate::commands::grobid::{GrobidRefOutput, GrobidSectionOutput};
 
     fn section(title: &str, content: &str) -> GrobidSectionOutput {
         GrobidSectionOutput {
@@ -682,18 +851,106 @@ mod tests {
         }
     }
 
+    fn reference(id: usize, author: &str, year: &str) -> GrobidRefOutput {
+        GrobidRefOutput {
+            id: Some(format!("ref_{id}")),
+            title: None,
+            authors: vec![author.to_string()],
+            year: Some(year.to_string()),
+            month: None,
+            day: None,
+            date_raw: None,
+            venue: None,
+            volume: None,
+            issue: None,
+            pages: None,
+            publisher: None,
+            doi: None,
+            raw: None,
+            pmid: None,
+            arxiv: None,
+            url: None,
+            editor: None,
+            institution: None,
+            patent_number: None,
+            citation_count: 0,
+            cited_by: Vec::new(),
+            crossref_journal: None,
+            crossref_abstract: None,
+            crossref_doi: None,
+            crossref_url: None,
+            crossref_authors: None,
+            crossref_date: None,
+            ranking: None,
+        }
+    }
+
     #[test]
     fn maps_numeric_citation_ranges_to_references() {
         let sections = vec![
             section("Introduction", "See [1,2-4] and [2]."),
             section("Results", "Again [1]."),
         ];
-        let counts = citation_contexts(&sections, 5);
+        let refs = (1..=5)
+            .map(|i| reference(i, "Smith", "2020"))
+            .collect::<Vec<_>>();
+        let counts = citation_contexts(&sections, &refs);
         assert_eq!(counts[0].0, 2);
         assert_eq!(counts[1].0, 2);
         assert_eq!(counts[2].0, 1);
         assert_eq!(counts[3].0, 1);
         assert_eq!(counts[4].0, 0);
         assert_eq!(counts[0].1, vec!["Introduction", "Results"]);
+    }
+
+    #[test]
+    fn maps_author_year_citations_to_references() {
+        let sections = vec![section(
+            "Introduction",
+            "Earlier work (Jones et al., 2019; Smith & Lee, 2020) and Smith (2020).",
+        )];
+        let refs = vec![
+            reference(1, "Jones, A.", "2019"),
+            reference(2, "J. Smith", "2020"),
+        ];
+        let counts = citation_contexts(&sections, &refs);
+        assert_eq!(counts[0].0, 1);
+        assert_eq!(counts[1].0, 2);
+    }
+
+    #[test]
+    fn extracts_reference_identifiers() {
+        let raw = "J. Doe, Nat. Mater. 12, 34 (2020). PMID: 12345678. \
+                   arXiv: 2101.12345v2. https://example.org/paper.pdf. \
+                   Edited by A. Smith. PhD thesis, Massachusetts Institute of Technology. \
+                   US Patent 9,123,456 B2.";
+        assert_eq!(find_pmid(raw).as_deref(), Some("12345678"));
+        assert_eq!(find_arxiv(raw).as_deref(), Some("2101.12345v2"));
+        assert_eq!(find_url(raw).as_deref(), Some("https://example.org/paper.pdf"));
+        assert_eq!(find_editor(raw).as_deref(), Some("A. Smith"));
+        assert_eq!(
+            find_institution(raw).as_deref(),
+            Some("Massachusetts Institute of Technology")
+        );
+        assert_eq!(find_patent(raw).as_deref(), Some("US 9123456 B2"));
+
+        let parsed = parse_reference(raw, 0);
+        assert_eq!(parsed.pmid.as_deref(), Some("12345678"));
+        assert_eq!(parsed.arxiv.as_deref(), Some("2101.12345v2"));
+        assert_eq!(parsed.url.as_deref(), Some("https://example.org/paper.pdf"));
+        assert_eq!(parsed.editor.as_deref(), Some("A. Smith"));
+        assert_eq!(
+            parsed.institution.as_deref(),
+            Some("Massachusetts Institute of Technology")
+        );
+        assert_eq!(parsed.patent_number.as_deref(), Some("US 9123456 B2"));
+    }
+
+    #[test]
+    fn finds_arxiv_url_form() {
+        assert_eq!(
+            find_arxiv("Available at https://arxiv.org/abs/2401.01234.").as_deref(),
+            Some("2401.01234")
+        );
     }
 }

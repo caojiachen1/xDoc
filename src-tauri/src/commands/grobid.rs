@@ -61,6 +61,25 @@ pub struct GrobidMetadataOutput {
     pub keywords: Vec<String>,
     #[serde(default)]
     pub affiliations: Vec<String>,
+    #[serde(default)]
+    pub funding: Vec<GrobidFundingOutput>,
+    #[serde(default)]
+    pub acknowledgements: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub data_availability: Option<String>,
+    #[serde(default)]
+    pub author_contributions: Option<String>,
+    #[serde(default)]
+    pub conflicts: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct GrobidFundingOutput {
+    pub funder: Option<String>,
+    pub grant_number: Option<String>,
+    pub statement: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -91,6 +110,15 @@ pub struct GrobidEquationOutput {
     pub description: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct GrobidStructureCoordinate {
+    pub kind: String,
+    pub index: usize,
+    pub page: u16,
+    /// PDF points: [left, top, right, bottom].
+    pub bbox: [f32; 4],
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct GrobidRefRankingCache {
     pub journal: String,
@@ -115,6 +143,18 @@ pub struct GrobidRefOutput {
     pub publisher: Option<String>,
     pub doi: Option<String>,
     pub raw: Option<String>,
+    #[serde(default)]
+    pub pmid: Option<String>,
+    #[serde(default)]
+    pub arxiv: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub editor: Option<String>,
+    #[serde(default)]
+    pub institution: Option<String>,
+    #[serde(default)]
+    pub patent_number: Option<String>,
     #[serde(default)]
     pub citation_count: u32,
     #[serde(default)]
@@ -142,6 +182,8 @@ pub struct GrobidDocumentOutput {
     pub figures: Vec<GrobidFigureOutput>,
     pub tables: Vec<GrobidTableOutput>,
     pub equations: Vec<GrobidEquationOutput>,
+    #[serde(default)]
+    pub structure_coordinates: Vec<GrobidStructureCoordinate>,
     pub references: Vec<GrobidRefOutput>,
     /// True once reference extraction has actually run. An empty reference
     /// list can be a real result (paper without a bibliography) and must not
@@ -674,6 +716,12 @@ fn map_metadata(meta: &grobid_rs::DocumentMetadata) -> GrobidMetadataOutput {
         }),
         keywords: meta.keywords.clone(),
         affiliations: Vec::new(),
+        funding: Vec::new(),
+        acknowledgements: None,
+        license: None,
+        data_availability: None,
+        author_contributions: None,
+        conflicts: None,
     }
 }
 
@@ -825,6 +873,12 @@ fn oracle_parse_tei(
         venue,
         keywords,
         affiliations: Vec::new(),
+        funding: Vec::new(),
+        acknowledgements: None,
+        license: None,
+        data_availability: None,
+        author_contributions: None,
+        conflicts: None,
     };
 
     let body_start = tei.find("<body").unwrap_or(0);
@@ -1022,6 +1076,12 @@ fn oracle_parse_references(tei: &str) -> Vec<GrobidRefOutput> {
             publisher,
             doi,
             raw: Some(oracle_strip_tags(block)),
+            pmid: None,
+            arxiv: None,
+            url: None,
+            editor: None,
+            institution: None,
+            patent_number: None,
             citation_count: 0,
             cited_by: Vec::new(),
             crossref_journal: None,
@@ -1052,6 +1112,12 @@ fn map_references(refs: &[grobid_rs::Reference]) -> Vec<GrobidRefOutput> {    re
             publisher: r.publisher.clone(),
             doi: r.doi.clone(),
             raw: r.raw.clone(),
+            pmid: None,
+            arxiv: None,
+            url: None,
+            editor: None,
+            institution: None,
+            patent_number: None,
             citation_count: 0,
             cited_by: Vec::new(),
             crossref_journal: None,
@@ -1091,6 +1157,7 @@ fn parse_full_document(client: &EngineClient, path: &Path) -> Result<GrobidDocum
         figures: Vec::new(),
         tables: Vec::new(),
         equations: Vec::new(),
+        structure_coordinates: Vec::new(),
         references: map_references(&doc.references),
         // The fulltext pipeline ran the reference model — an empty list is a
         // real result, not a missing piece.
@@ -1637,6 +1704,12 @@ pub fn grobid_oracle_documents_json(paths: &[String]) -> Result<String, String> 
                             venue: None,
                             keywords: Vec::new(),
                             affiliations: Vec::new(),
+                            funding: Vec::new(),
+                            acknowledgements: None,
+                            license: None,
+                            data_availability: None,
+                            author_contributions: None,
+                            conflicts: None,
                         });
                     let references = grobid_rs::process_references(&pdf)
                         .ok()
@@ -1663,6 +1736,7 @@ pub fn grobid_oracle_documents_json(paths: &[String]) -> Result<String, String> 
             figures,
             tables,
             equations,
+            structure_coordinates: Vec::new(),
             references,
             references_parsed: true,
         };
@@ -1742,7 +1816,7 @@ pub(crate) async fn grobid_parse_document(
                                 "[grobid-rust] structure_only re-parse for {}",
                                 path.display()
                             );
-                            let (sections, figures, tables, equations) =
+                            let (sections, figures, tables, equations, structure_coordinates) =
                                 grobid_rust::parse_structure(&path)?;
 
                             Ok(GrobidDocumentOutput {
@@ -1751,6 +1825,7 @@ pub(crate) async fn grobid_parse_document(
                                 figures,
                                 tables,
                                 equations,
+                                structure_coordinates,
                                 references: cached_refs,
                                 references_parsed: cached_refs_parsed,
                             })

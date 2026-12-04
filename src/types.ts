@@ -74,6 +74,12 @@ export interface GrobidVenueOutput {
   publisher: string | null;
 }
 
+export interface GrobidFundingOutput {
+  funder: string | null;
+  grant_number: string | null;
+  statement: string;
+}
+
 export interface GrobidMetadataOutput {
   title: string | null;
   authors: GrobidAuthorOutput[];
@@ -83,6 +89,12 @@ export interface GrobidMetadataOutput {
   venue: GrobidVenueOutput | null;
   keywords: string[];
   affiliations?: string[];
+  funding?: GrobidFundingOutput[];
+  acknowledgements?: string | null;
+  license?: string | null;
+  data_availability?: string | null;
+  author_contributions?: string | null;
+  conflicts?: string | null;
 }
 
 export interface GrobidSectionOutput {
@@ -109,6 +121,13 @@ export interface GrobidEquationOutput {
   description: string | null;
 }
 
+export interface GrobidStructureCoordinate {
+  kind: "section" | "figure" | "table" | "equation" | string;
+  index: number;
+  page: number;
+  bbox: [number, number, number, number];
+}
+
 export interface GrobidRefOutput {
   id: string | null;
   title: string | null;
@@ -124,6 +143,12 @@ export interface GrobidRefOutput {
   publisher: string | null;
   doi: string | null;
   raw: string | null;
+  pmid?: string | null;
+  arxiv?: string | null;
+  url?: string | null;
+  editor?: string | null;
+  institution?: string | null;
+  patent_number?: string | null;
   citation_count?: number;
   cited_by?: string[];
 }
@@ -134,6 +159,7 @@ export interface GrobidDocumentOutput {
   figures: GrobidFigureOutput[];
   tables: GrobidTableOutput[];
   equations: GrobidEquationOutput[];
+  structure_coordinates?: GrobidStructureCoordinate[];
   references: GrobidRefOutput[];
   /** True once reference extraction has actually run — an empty reference
    *  list can be a real result, not a missing piece. */

@@ -8,6 +8,7 @@
 //! The JVM remains available only through the explicit oracle path; production
 //! parsing never spawns a worker.
 
+mod back_matter;
 mod doc;
 mod references;
 mod structure;
@@ -35,7 +36,8 @@ pub(crate) fn parse_document(path: &Path) -> Result<GrobidDocumentOutput, String
 
     let (mut refs, references_parsed) = references::extract_references(&lines);
     let structure = structure::extract_structure(&lines, ref_start, body_font);
-    let citation_contexts = references::citation_contexts(&structure.sections, refs.len());
+    let back_matter = back_matter::extract_back_matter(&lines, ref_start.unwrap_or(lines.len()), body_font);
+    let citation_contexts = references::citation_contexts(&structure.sections, &refs);
     for (reference, (count, cited_by)) in refs.iter_mut().zip(citation_contexts) {
         reference.citation_count = count;
         reference.cited_by = cited_by;
@@ -73,6 +75,12 @@ pub(crate) fn parse_document(path: &Path) -> Result<GrobidDocumentOutput, String
         }),
         keywords: header.keywords,
         affiliations: header.affiliations,
+        funding: back_matter.funding,
+        acknowledgements: back_matter.acknowledgements,
+        license: back_matter.license,
+        data_availability: back_matter.data_availability,
+        author_contributions: back_matter.author_contributions,
+        conflicts: back_matter.conflicts,
     };
 
     let has_content = metadata.title.as_ref().is_some_and(|t| !t.trim().is_empty())
@@ -103,6 +111,7 @@ pub(crate) fn parse_document(path: &Path) -> Result<GrobidDocumentOutput, String
         figures: structure.figures,
         tables: structure.tables,
         equations: structure.equations,
+        structure_coordinates: structure.coordinates,
         references: refs,
         references_parsed,
     })
@@ -125,6 +134,7 @@ pub(crate) fn parse_structure(
         Vec<crate::commands::grobid::GrobidFigureOutput>,
         Vec<crate::commands::grobid::GrobidTableOutput>,
         Vec<crate::commands::grobid::GrobidEquationOutput>,
+        Vec<crate::commands::grobid::GrobidStructureCoordinate>,
     ),
     String,
 > {
@@ -137,5 +147,6 @@ pub(crate) fn parse_structure(
         structure.figures,
         structure.tables,
         structure.equations,
+        structure.coordinates,
     ))
 }
