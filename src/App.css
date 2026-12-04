@@ -2825,6 +2825,10 @@
   color: rgba(255, 255, 255, 0.4);
 }
 
+.ref-item-citations {
+  color: rgba(129, 199, 132, 0.8);
+}
+
 .ref-item-journal {
   color: rgba(255, 183, 77, 0.75);
   font-style: italic;

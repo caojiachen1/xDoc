@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use super::doc::DocLine;
-use crate::commands::grobid::GrobidRefOutput;
+use crate::commands::grobid::{GrobidRefOutput, GrobidSectionOutput};
 
 pub(crate) fn reference_start(lines: &[DocLine]) -> Option<usize> {
     if let Some(i) = lines.iter().position(|line| is_reference_heading(&line.text)) {
@@ -327,6 +327,61 @@ fn looks_like_heading_noise(raw: &str) -> bool {
         || lower.starts_with("view publication stats")
 }
 
+/// Count numeric citation callouts in section text and record the section
+/// titles where each reference is mentioned. This mirrors the useful part of
+/// GROBID's citation-context resolution without requiring an author-year model.
+pub(crate) fn citation_contexts(
+    sections: &[GrobidSectionOutput],
+    ref_count: usize,
+) -> Vec<(u32, Vec<String>)> {
+    static CIT: OnceLock<Regex> = OnceLock::new();
+    let re = CIT.get_or_init(|| {
+        Regex::new(r"\[([0-9][0-9\s,;–—-]*)\]").expect("citation marker")
+    });
+    let mut counts = vec![0u32; ref_count];
+    let mut titles: Vec<Vec<String>> = vec![Vec::new(); ref_count];
+
+    for section in sections {
+        let section_title = section
+            .title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "正文".to_string());
+        for capture in re.captures_iter(&section.content) {
+            let inner = capture.get(1).map(|m| m.as_str()).unwrap_or("");
+            for part in inner.split([',', ';']) {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let (start, end) = if let Some((a, b)) = part.split_once(['-', '–', '—']) {
+                    match (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                        (Ok(a), Ok(b)) if a <= b && b - a <= 30 => (a, b),
+                        _ => continue,
+                    }
+                } else {
+                    match part.parse::<usize>() {
+                        Ok(n) => (n, n),
+                        Err(_) => continue,
+                    }
+                };
+                for number in start..=end {
+                    if number == 0 || number > ref_count {
+                        continue;
+                    }
+                    let index = number - 1;
+                    counts[index] = counts[index].saturating_add(1);
+                    if !titles[index].iter().any(|t| t == &section_title) {
+                        titles[index].push(section_title.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    counts.into_iter().zip(titles).collect()
+}
+
 fn parse_reference(raw: &str, index: usize) -> GrobidRefOutput {
     let doi = find_doi(raw);
     let year = find_year(raw);
@@ -351,6 +406,8 @@ fn parse_reference(raw: &str, index: usize) -> GrobidRefOutput {
         publisher,
         doi,
         raw: Some(raw.to_string()),
+        citation_count: 0,
+        cited_by: Vec::new(),
         crossref_journal: None,
         crossref_abstract: None,
         crossref_doi: None,
@@ -610,4 +667,33 @@ fn parse_publisher(raw: &str) -> Option<String> {
             .expect("publisher")
     });
     re.find(raw).map(|m| m.as_str().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::citation_contexts;
+    use crate::commands::grobid::GrobidSectionOutput;
+
+    fn section(title: &str, content: &str) -> GrobidSectionOutput {
+        GrobidSectionOutput {
+            title: Some(title.to_string()),
+            level: 1,
+            content: content.to_string(),
+        }
+    }
+
+    #[test]
+    fn maps_numeric_citation_ranges_to_references() {
+        let sections = vec![
+            section("Introduction", "See [1,2-4] and [2]."),
+            section("Results", "Again [1]."),
+        ];
+        let counts = citation_contexts(&sections, 5);
+        assert_eq!(counts[0].0, 2);
+        assert_eq!(counts[1].0, 2);
+        assert_eq!(counts[2].0, 1);
+        assert_eq!(counts[3].0, 1);
+        assert_eq!(counts[4].0, 0);
+        assert_eq!(counts[0].1, vec!["Introduction", "Results"]);
+    }
 }

@@ -33,8 +33,13 @@ pub(crate) fn parse_document(path: &Path) -> Result<GrobidDocumentOutput, String
     let body_font = doc::median_font_size(&lines);
     let ref_start = references::reference_start(&lines);
 
-    let (refs, references_parsed) = references::extract_references(&lines);
+    let (mut refs, references_parsed) = references::extract_references(&lines);
     let structure = structure::extract_structure(&lines, ref_start, body_font);
+    let citation_contexts = references::citation_contexts(&structure.sections, refs.len());
+    for (reference, (count, cited_by)) in refs.iter_mut().zip(citation_contexts) {
+        reference.citation_count = count;
+        reference.cited_by = cited_by;
+    }
 
     let metadata = GrobidMetadataOutput {
         title: header.title,
@@ -67,6 +72,7 @@ pub(crate) fn parse_document(path: &Path) -> Result<GrobidDocumentOutput, String
             publisher: v.publisher,
         }),
         keywords: header.keywords,
+        affiliations: header.affiliations,
     };
 
     let has_content = metadata.title.as_ref().is_some_and(|t| !t.trim().is_empty())

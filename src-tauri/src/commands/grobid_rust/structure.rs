@@ -78,7 +78,7 @@ fn extract_sections(lines: &[DocLine], body_font: f32) -> Vec<GrobidSectionOutpu
             .unwrap_or(lines.len());
         let content_lines: Vec<&DocLine> = lines[start + 1..next]
             .iter()
-            .filter(|l| !is_page_furniture(&l.text))
+            .filter(|l| !is_page_furniture(&l.text) && !is_affiliation_noise(&l.text))
             .collect();
         let content = join_lines(&content_lines);
         let next_level = headings.get(idx + 1).map(|(_, l, _)| *l).unwrap_or(level);
@@ -376,6 +376,44 @@ fn is_front_matter_noise(text: &str) -> bool {
         )
 }
 
+fn is_affiliation_noise(text: &str) -> bool {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    if lower.starts_with("e-mail")
+        || lower.starts_with("email")
+        || lower.starts_with("orcid")
+        || lower.starts_with("the orcid")
+        || lower.starts_with("www.")
+        || lower.contains("©")
+    {
+        return true;
+    }
+    if lower.starts_with("department of")
+        || lower.starts_with("institute of")
+        || lower.starts_with("school of")
+        || lower.starts_with("state key laboratory")
+        || lower.starts_with("national ") && lower.contains("university")
+    {
+        return true;
+    }
+    // Wrapped author/affiliation blocks often begin with a name prefix such as
+    // "R. F. H. Hernandha, Dr. P. C. Rath ... Department of ...".
+    let initial_prefix = t
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_uppercase())
+        .unwrap_or(false)
+        && t.contains('.');
+    initial_prefix
+        && (lower.contains("department of")
+            || lower.contains("university")
+            || lower.contains("institute of"))
+        && t.len() < 400
+}
+
 fn is_page_furniture(text: &str) -> bool {
     let t = text.trim().to_ascii_lowercase();
     t.starts_with("downloaded from")
@@ -407,6 +445,10 @@ fn extract_captions(lines: &[DocLine], out: &mut Structure) {
                 continue;
             }
             let mut caption = c.get(2).map(|m| m.as_str()).unwrap_or("").to_string();
+            if !caption_like(text, &id, &caption) {
+                seen_figures.remove(base);
+                continue;
+            }
             caption = extend_caption(caption, lines, i);
             out.figures.push(GrobidFigureOutput {
                 id: Some(format!("fig_{id}")),
@@ -453,6 +495,26 @@ fn extract_captions(lines: &[DocLine], out: &mut Structure) {
     }
 }
 
+fn caption_like(_line: &str, _id: &str, caption: &str) -> bool {
+    let rest = caption.trim_start();
+    if rest.is_empty() {
+        return true;
+    }
+    let first = rest.chars().next().unwrap_or(' ');
+    if matches!(first, ',' | ';' | '，' | '；') {
+        return false;
+    }
+    let lower = rest.to_ascii_lowercase();
+    let body_verb = [
+        "shows ", "show ", "illustrates ", "illustrate ", "llustrates ", "presents ",
+        "present ", "compares ", "compare ", "displays ", "display ", "reveals ",
+        "depicts ", "is ", "are ", "was ", "were ",
+    ]
+    .iter()
+    .any(|v| lower.starts_with(v));
+    !body_verb
+}
+
 fn extend_caption(mut caption: String, lines: &[DocLine], index: usize) -> String {
     if caption.trim().ends_with('.') {
         return caption.trim().to_string();
@@ -479,4 +541,21 @@ fn extend_caption(mut caption: String, lines: &[DocLine], index: usize) -> Strin
         }
     }
     caption.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::caption_like;
+
+    #[test]
+    fn rejects_running_text_figure_reference() {
+        assert!(!caption_like("Figure 1a shows the XRD patterns", "1a", "shows the XRD patterns"));
+        assert!(!caption_like("Figure 3a,b show the TEM images", "3a", ",b show the TEM images"));
+    }
+
+    #[test]
+    fn accepts_panel_label_caption() {
+        assert!(caption_like("Fig. 2 a SEM images of flour", "2", "a SEM images of flour"));
+        assert!(caption_like("Figure 4. Schematic illustration", "4", "Schematic illustration"));
+    }
 }

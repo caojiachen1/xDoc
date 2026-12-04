@@ -82,6 +82,7 @@ export interface GrobidMetadataOutput {
   doi: string | null;
   venue: GrobidVenueOutput | null;
   keywords: string[];
+  affiliations?: string[];
 }
 
 export interface GrobidSectionOutput {
@@ -123,6 +124,8 @@ export interface GrobidRefOutput {
   publisher: string | null;
   doi: string | null;
   raw: string | null;
+  citation_count?: number;
+  cited_by?: string[];
 }
 
 export interface GrobidDocumentOutput {

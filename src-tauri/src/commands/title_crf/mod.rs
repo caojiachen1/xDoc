@@ -106,6 +106,7 @@ pub(crate) struct HeaderResult {
     pub doi: Option<String>,
     pub venue: Option<HeaderVenue>,
     pub keywords: Vec<String>,
+    pub affiliations: Vec<String>,
 }
 
 /// Parse the front matter of the first two pages with the header CRF.
@@ -119,7 +120,20 @@ pub(crate) fn extract_header(pdf: &Path) -> Result<HeaderResult, String> {
     let mut blocks: Vec<extract::Block> = pages.into_iter().flat_map(|p| p.blocks).collect();
     blocks = trim_to_front_matter(blocks);
     if blocks.is_empty() {
-        return Ok(HeaderResult::default());
+        let raw = raw_header_fallback(&raw_first_page, &lex);
+        let meta = raw_metadata_fallback(&raw_first_page);
+        let mut authors = raw.authors;
+        link_people(&mut authors, &meta.affiliations, &meta.emails, &raw_first_page);
+        return Ok(HeaderResult {
+            title: raw.title,
+            authors,
+            abstract_text: raw.abstract_text,
+            date: meta.date,
+            doi: meta.doi,
+            venue: meta.venue,
+            keywords: meta.keywords,
+            affiliations: meta.affiliations,
+        });
     }
 
     let (cols, metas) = features::build(&blocks, lex);
@@ -291,6 +305,7 @@ pub(crate) fn extract_header(pdf: &Path) -> Result<HeaderResult, String> {
     let venue = find_venue(&blocks, &text);
 
     let raw = raw_header_fallback(&raw_first_page, &lex);
+    let raw_meta = raw_metadata_fallback(&raw_first_page);
     let title = title.or(raw.title);
     if authors.is_empty() {
         for author in raw.authors {
@@ -348,6 +363,37 @@ pub(crate) fn extract_header(pdf: &Path) -> Result<HeaderResult, String> {
         (None, fallback) => fallback,
     };
 
+    // The CRF front-matter window often stops before the DOI/keywords/footer
+    // block. Fill only missing fields from the page text layer; never override
+    // a higher-confidence CRF field with a regex guess.
+    let doi = doi.or(raw_meta.doi);
+    let date = date.or(raw_meta.date);
+    let venue = venue.or(raw_meta.venue);
+    let mut keywords = keywords;
+    if keywords.is_empty() {
+        keywords = raw_meta.keywords;
+    }
+    if authors.iter().any(|a| a.affiliation.is_none() || a.email.is_none()) {
+        let fallback_affiliations = if raw_meta.affiliations.is_empty() {
+            affiliations.clone()
+        } else {
+            raw_meta.affiliations.clone()
+        };
+        let fallback_emails = if emails.is_empty() {
+            raw_meta.emails.clone()
+        } else {
+            emails.clone()
+        };
+        link_people(&mut authors, &fallback_affiliations, &fallback_emails, &raw_first_page);
+    }
+
+    let mut affiliations = affiliations;
+    for affiliation in raw_meta.affiliations {
+        if !affiliations.iter().any(|a| a.eq_ignore_ascii_case(&affiliation)) {
+            affiliations.push(affiliation);
+        }
+    }
+
     Ok(HeaderResult {
         title,
         authors,
@@ -356,6 +402,7 @@ pub(crate) fn extract_header(pdf: &Path) -> Result<HeaderResult, String> {
         doi,
         venue,
         keywords,
+        affiliations,
     })
 }
 
@@ -594,6 +641,196 @@ struct RawHeader {
     title: Option<String>,
     authors: Vec<HeaderAuthor>,
     abstract_text: Option<String>,
+}
+
+#[derive(Default)]
+struct RawMetadata {
+    date: Option<HeaderDate>,
+    doi: Option<String>,
+    venue: Option<HeaderVenue>,
+    keywords: Vec<String>,
+    affiliations: Vec<String>,
+    emails: Vec<String>,
+}
+
+fn raw_metadata_fallback(raw: &str) -> RawMetadata {
+    let lines: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.is_empty() {
+        return RawMetadata::default();
+    }
+
+    let doi = find_doi(raw);
+    let date = raw_date(&lines);
+    let venue = find_venue_in_lines(&lines, raw);
+    let keywords = raw_keywords(&lines);
+
+    let mut emails = find_emails(raw);
+    emails.sort();
+    emails.dedup();
+
+    let affiliations = raw_affiliations(&lines);
+
+    RawMetadata { date, doi, venue, keywords, affiliations, emails }
+}
+
+fn is_affiliation_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("university")
+        || lower.contains("institute")
+        || lower.contains("laboratory")
+        || lower.contains("department")
+        || lower.contains("college")
+        || lower.contains("school of")
+        || lower.contains("academy of")
+        || lower.contains("research center")
+        || lower.contains("research centre")
+        || lower.contains("hospital")
+        || lower.contains("company")
+        || lower.contains("corporation")
+}
+
+fn raw_affiliations(lines: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        let lower = line.to_ascii_lowercase();
+        if line.len() < 8
+            || line.len() > 320
+            || line.contains('@')
+            || lower.starts_with("keywords")
+            || lower.starts_with("abstract")
+            || lower.starts_with("received")
+            || lower.starts_with("accepted")
+            || lower.starts_with("published")
+            || lower.contains("doi")
+            || !is_affiliation_line(line)
+        {
+            i += 1;
+            continue;
+        }
+
+        let mut parts = vec![line.to_string()];
+        let mut j = i + 1;
+        while j < lines.len() && parts.len() < 5 {
+            let next = lines[j].trim();
+            let next_lower = next.to_ascii_lowercase();
+            if next.is_empty()
+                || next.contains('@')
+                || next.len() > 180
+                || next_lower.starts_with("e-mail")
+                || next_lower.starts_with("email")
+                || next_lower.starts_with("keywords")
+                || next_lower.starts_with("abstract")
+                || next_lower.starts_with("introduction")
+                || next_lower.starts_with("references")
+            {
+                break;
+            }
+            if next_lower.len() > 2
+                && next_lower.as_bytes()[0].is_ascii_digit()
+                && next_lower.as_bytes()[1] == b'.'
+            {
+                break;
+            }
+            let continuation = next_lower.contains("university")
+                || next_lower.contains("institute")
+                || next_lower.contains("college")
+                || next_lower.contains("school")
+                || next_lower.contains("road")
+                || next_lower.contains("street")
+                || next_lower.contains("avenue")
+                || next_lower.contains("center")
+                || next_lower.contains("centre")
+                || next_lower.contains("laboratory")
+                || next_lower.contains("hospital")
+                || next_lower.starts_with("of ")
+                || next.chars().any(|c| c.is_ascii_digit());
+            if !continuation {
+                break;
+            }
+            parts.push(next.to_string());
+            j += 1;
+        }
+
+        let cleaned = clean_affiliation(&parts.join(" "));
+        if cleaned.len() >= 8 && !out.iter().any(|a| a.eq_ignore_ascii_case(&cleaned)) {
+            out.push(cleaned);
+        }
+        i = j.max(i + 1);
+    }
+    out.truncate(24);
+    out
+}
+
+fn raw_date(lines: &[String]) -> Option<HeaderDate> {
+    let mut fallback = None;
+    for line in lines {
+        if line.len() > 180 {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let marked = lower.contains("received")
+            || lower.contains("accepted")
+            || lower.contains("published")
+            || lower.contains("available online")
+            || lower.contains("copyright")
+            || lower.contains("conference");
+        if marked {
+            if let Some(date) = parse_date(line) {
+                return Some(date);
+            }
+        }
+        if fallback.is_none() && line.len() < 120 {
+            fallback = parse_date(line);
+        }
+    }
+    fallback
+}
+
+fn raw_keywords(lines: &[String]) -> Vec<String> {
+    for (i, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if !(lower.starts_with("keywords")
+            || lower.starts_with("key words")
+            || lower.starts_with("index terms")
+            || lower.starts_with("关键词"))
+        {
+            continue;
+        }
+        let mut chunk = line.clone();
+        let mut j = i + 1;
+        while j < lines.len() && j <= i + 5 {
+            let next = lines[j].trim();
+            if next.is_empty()
+                || next.len() > 180
+                || next.to_ascii_lowercase().starts_with("introduction")
+                || next.starts_with('1')
+            {
+                break;
+            }
+            let stripped = split_keywords(&chunk);
+            if !stripped.is_empty() && line.to_ascii_lowercase().contains(':') {
+                break;
+            }
+            chunk.push(' ');
+            chunk.push_str(next);
+            j += 1;
+        }
+        let mut out = split_keywords(&chunk);
+        out.retain(|k| k.len() <= 80);
+        out.sort();
+        out.dedup();
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    Vec::new()
 }
 
 fn raw_header_fallback(raw: &str, lex: &features::Lexicons) -> RawHeader {
@@ -918,22 +1155,24 @@ fn link_people(
     let markers: Vec<Option<String>> = authors
         .iter()
         .map(|a| {
-            a.full_name
+            let digits: String = a
+                .full_name
                 .as_deref()
                 .unwrap_or("")
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .into()
+                .collect();
+            if digits.is_empty() { None } else { Some(digits) }
         })
         .collect();
     let aff_markers: Vec<Option<String>> = affiliations
         .iter()
         .map(|a| {
-            a.chars()
+            let digits: String = a
+                .chars()
                 .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .into()
+                .collect();
+            if digits.is_empty() { None } else { Some(digits) }
         })
         .collect();
 
@@ -970,8 +1209,6 @@ fn link_people(
                 .or_else(|| {
                     if emails.len() == author_count {
                         emails.get(i).cloned()
-                    } else if emails.len() == 1 {
-                        emails.first().cloned()
                     } else {
                         None
                     }
@@ -1202,6 +1439,10 @@ fn keyword_fallback(blocks: &[extract::Block]) -> Vec<String> {
 
 fn find_venue(blocks: &[extract::Block], full_text: &str) -> Option<HeaderVenue> {
     let lines: Vec<String> = blocks.iter().flat_map(|b| b.lines.iter()).map(line_text).collect();
+    find_venue_in_lines(&lines, full_text)
+}
+
+fn find_venue_in_lines(lines: &[String], full_text: &str) -> Option<HeaderVenue> {
     let venue_line = lines
         .iter()
         .map(|s| s.trim())

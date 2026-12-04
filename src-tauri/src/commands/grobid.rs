@@ -59,6 +59,8 @@ pub struct GrobidMetadataOutput {
     pub doi: Option<String>,
     pub venue: Option<GrobidVenueOutput>,
     pub keywords: Vec<String>,
+    #[serde(default)]
+    pub affiliations: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -113,6 +115,10 @@ pub struct GrobidRefOutput {
     pub publisher: Option<String>,
     pub doi: Option<String>,
     pub raw: Option<String>,
+    #[serde(default)]
+    pub citation_count: u32,
+    #[serde(default)]
+    pub cited_by: Vec<String>,
     #[serde(default)]
     pub crossref_journal: Option<String>,
     #[serde(default)]
@@ -667,6 +673,7 @@ fn map_metadata(meta: &grobid_rs::DocumentMetadata) -> GrobidMetadataOutput {
             publisher: v.publisher.clone(),
         }),
         keywords: meta.keywords.clone(),
+        affiliations: Vec::new(),
     }
 }
 
@@ -817,6 +824,7 @@ fn oracle_parse_tei(
         doi,
         venue,
         keywords,
+        affiliations: Vec::new(),
     };
 
     let body_start = tei.find("<body").unwrap_or(0);
@@ -1014,6 +1022,8 @@ fn oracle_parse_references(tei: &str) -> Vec<GrobidRefOutput> {
             publisher,
             doi,
             raw: Some(oracle_strip_tags(block)),
+            citation_count: 0,
+            cited_by: Vec::new(),
             crossref_journal: None,
             crossref_abstract: None,
             crossref_doi: None,
@@ -1042,6 +1052,8 @@ fn map_references(refs: &[grobid_rs::Reference]) -> Vec<GrobidRefOutput> {    re
             publisher: r.publisher.clone(),
             doi: r.doi.clone(),
             raw: r.raw.clone(),
+            citation_count: 0,
+            cited_by: Vec::new(),
             crossref_journal: None,
             crossref_abstract: None,
             crossref_doi: None,
@@ -1624,6 +1636,7 @@ pub fn grobid_oracle_documents_json(paths: &[String]) -> Result<String, String> 
                             doi: None,
                             venue: None,
                             keywords: Vec::new(),
+                            affiliations: Vec::new(),
                         });
                     let references = grobid_rs::process_references(&pdf)
                         .ok()

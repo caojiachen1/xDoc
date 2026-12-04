@@ -63,6 +63,7 @@ interface GrobidMetadataOutput {
   doi: string | null;
   venue: GrobidVenueOutput | null;
   keywords: string[];
+  affiliations?: string[];
 }
 interface GrobidSectionOutput {
   title: string | null;
@@ -100,6 +101,8 @@ interface GrobidRefOutput {
   publisher: string | null;
   doi: string | null;
   raw: string | null;
+  citation_count?: number;
+  cited_by?: string[];
   // Cached enrichment fields
   crossref_journal?: string | null;
   crossref_abstract?: string | null;
@@ -136,6 +139,8 @@ interface GrobidReference {
   publisher: string | null;
   url: string | null;
   raw_text: string | null;
+  citation_count?: number;
+  cited_by?: string[];
 }
 
 interface EnrichedReference extends GrobidReference {
@@ -232,6 +237,8 @@ export default function ReferenceSidebar({
         publisher: r.publisher,
         url: r.crossref_url || null,
         raw_text: r.raw,
+        citation_count: r.citation_count ?? 0,
+        cited_by: r.cited_by ?? [],
         expanded: false,
         // Load cached enrichment
         crossrefTitle: hasCachedEnrichment ? (r.title ?? undefined) : undefined,
@@ -925,6 +932,20 @@ export default function ReferenceSidebar({
             </div>
           )}
 
+          {grobidMeta.affiliations && grobidMeta.affiliations.length > 0 && (
+            <div className="ref-info-field">
+              <Building2 size={13} className="ref-info-icon" />
+              <div className="ref-info-value">
+                <div className="ref-info-label">{"\u673A\u6784"}</div>
+                <div className="ref-info-text">
+                  {grobidMeta.affiliations.map((affiliation, i) => (
+                    <div key={i}>{affiliation}</div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Grobid author details with affiliations */}
           {grobidMeta.authors.some(a => a.affiliation || a.email || a.identifier) && (
             <div className="ref-info-field">
@@ -1106,6 +1127,11 @@ export default function ReferenceSidebar({
                   </span>
                 )}
                 {ref.year && <span className="ref-item-year">{ref.year}</span>}
+                {!!ref.citation_count && (
+                  <span className="ref-item-citations" title={ref.cited_by?.join(", ")}>
+                    引用 {ref.citation_count}
+                  </span>
+                )}
                 {displayJournal(ref) && (
                   <span className="ref-item-journal">{displayJournal(ref)}</span>
                 )}
