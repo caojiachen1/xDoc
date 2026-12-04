@@ -132,12 +132,38 @@ export function useSettings(environmentReady: boolean) {
     }
   }, [layoutBackend, ggmlModelPath, modelPath, v4ModelPath]);
 
+  const downloadOnnxModel = useCallback(async (): Promise<boolean> => {
+    setErrorMessage("");
+    try {
+      setLoading(true);
+      await invoke<string>("download_onnx_model", { targetDir: "model" });
+      const path = "model/PP-DocLayoutV3.onnx";
+      setModelPath(path);
+      if (layoutBackend === "onnx") {
+        await invoke("load_model", { modelPath: path });
+        setModelLoaded(true);
+      }
+      return true;
+    } catch (e) {
+      setErrorMessage(`ONNX 模型下载失败: ${String(e)}`);
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, [layoutBackend]);
+
   const downloadGgmlModel = useCallback(async (): Promise<boolean> => {
     setErrorMessage("");
     try {
       setLoading(true);
       await invoke<string>("download_ggml_model", { targetDir: "model" });
-      setGgmlModelPath("model/PP-DocLayoutV3-f32.gguf");
+      const path = "model/PP-DocLayoutV3-f32.gguf";
+      setGgmlModelPath(path);
+      if (layoutBackend === "ggml") {
+        const msg = await invoke<string>("load_ggml_model", { modelPath: path });
+        setGgmlLoaded(true);
+        setGgmlUsingCuda(msg.includes("CUDA"));
+      }
       return true;
     } catch (e) {
       setErrorMessage(`GGML 模型下载失败: ${String(e)}`);
@@ -145,14 +171,19 @@ export function useSettings(environmentReady: boolean) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [layoutBackend]);
 
   const downloadV4Model = useCallback(async (): Promise<boolean> => {
     setErrorMessage("");
     try {
       setLoading(true);
       await invoke<string>("download_v4_model", { targetDir: "model" });
-      setV4ModelPath("model/PP-DocLayoutV4-f32.gguf");
+      const path = "model/PP-DocLayoutV4-f32.gguf";
+      setV4ModelPath(path);
+      if (layoutBackend === "v4") {
+        await invoke("load_v4_model", { modelPath: path });
+        setV4Loaded(true);
+      }
       return true;
     } catch (e) {
       setErrorMessage(`V4 模型下载失败: ${String(e)}`);
@@ -160,7 +191,7 @@ export function useSettings(environmentReady: boolean) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [layoutBackend]);
 
   const applyScoreThreshold = useCallback(async (nextThreshold: number) => {
     setScoreThreshold(nextThreshold);
@@ -453,5 +484,6 @@ export function useSettings(environmentReady: boolean) {
     applyScoreThreshold,
     downloadGgmlModel,
     downloadV4Model,
+    downloadOnnxModel,
   };
 }

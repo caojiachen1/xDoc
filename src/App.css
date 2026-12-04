@@ -3142,4 +3142,33 @@
   color: #90caf9;
 }
 
+/* ── Reading panes: one typography, same as the top menu bar ─────────── */
+.text-pane .batch-ai-btn,
+.text-pane .font-size-btn,
+.text-pane .font-size-label,
+.ai-pane .font-size-btn,
+.ai-pane .font-size-label {
+  font-family: var(--fontFamilyBase);
+  font-size: 12px;
+}
+
+.text-pane .ocr-latex-content,
+.ai-pane .ai-markdown-content {
+  font-family: var(--fontFamilyBase);
+  font-size: 12px;
+}
+
+.text-pane .ocr-latex-content :is(h1, h2, h3, h4, h5, h6, table, code, pre, sup, sub),
+.ai-pane .ai-markdown-content :is(h1, h2, h3, h4, h5, h6, table, code, pre, sup, sub) {
+  font-family: var(--fontFamilyBase);
+  font-size: 12px;
+}
+
+.text-pane .ocr-latex-content .katex,
+.text-pane .ocr-latex-content .katex-display > .katex,
+.ai-pane .ai-markdown-content .katex,
+.ai-pane .ai-markdown-content .katex-display > .katex {
+  font-size: 1em;
+}
+
 

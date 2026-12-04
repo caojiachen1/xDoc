@@ -92,6 +92,9 @@ interface Props {
   zoomMode: ZoomMode;
   onSelectModel: () => Promise<void>;
   onSelectV4Model: () => Promise<void>;
+  onDownloadOnnxModel: () => Promise<boolean>;
+  onDownloadGgmlModel: () => Promise<boolean>;
+  onDownloadV4Model: () => Promise<boolean>;
   onScoreThresholdChange: (v: number) => void;
   onZoomModeChange: (v: ZoomMode) => void;
   pdfTextExtractionEnabled: boolean;
@@ -145,6 +148,7 @@ function SettingsDialog(props: Props) {
     v4ModelPath, v4Loaded,
     scoreThreshold, zoomMode,
     onSelectModel, onSelectV4Model, onScoreThresholdChange, onZoomModeChange,
+    onDownloadOnnxModel, onDownloadGgmlModel, onDownloadV4Model,
     pdfTextExtractionEnabled, onPdfTextExtractionEnabledChange,
     textFontFamily, onTextFontFamilyChange,
     textFontSize, onTextFontSizeChange,
@@ -158,6 +162,9 @@ function SettingsDialog(props: Props) {
 
   const [section, setSection] = useState<SettingsSection>("general");
   const [download, setDownload] = useState<OcrDownloadState>({
+    downloading: false, progress: 0, message: "", status: "idle",
+  });
+  const [layoutDownload, setLayoutDownload] = useState<OcrDownloadState>({
     downloading: false, progress: 0, message: "", status: "idle",
   });
 
@@ -210,6 +217,15 @@ function SettingsDialog(props: Props) {
         "model-download-progress",
         (event) => {
           const p = event.payload;
+          if (p.model_type === "layout") {
+            setLayoutDownload({
+              downloading: p.status === "downloading" || p.status === "file_completed",
+              progress: p.progress,
+              message: p.message,
+              status: p.status,
+            });
+            return;
+          }
           if (p.model_type !== "ocr") return;
           setDownload({
             downloading: p.status === "downloading" || p.status === "file_completed",
@@ -277,6 +293,28 @@ function SettingsDialog(props: Props) {
   }, [ocrModelId]);
 
   const currentApiKey = llmSettings.vendorApiKeys[llmSettings.vendor] || "";
+
+  const handleLayoutDownload = useCallback(async () => {
+    setLayoutDownload({
+      downloading: true,
+      progress: 0,
+      message: "准备下载...",
+      status: "downloading",
+    });
+    const ok =
+      layoutBackend === "ggml"
+        ? await onDownloadGgmlModel()
+        : layoutBackend === "v4"
+          ? await onDownloadV4Model()
+          : await onDownloadOnnxModel();
+    setLayoutDownload(prev => ({
+      ...prev,
+      downloading: false,
+      progress: ok ? 100 : prev.progress,
+      message: ok ? "布局模型下载完成" : "布局模型下载失败，请检查网络或日志",
+      status: ok ? "completed" : "error",
+    }));
+  }, [layoutBackend, onDownloadGgmlModel, onDownloadV4Model, onDownloadOnnxModel]);
 
   const handleFetchModels = useCallback(async () => {
     if (!llmSettings.baseUrl || !currentApiKey) {
@@ -420,19 +458,51 @@ function SettingsDialog(props: Props) {
                             : modelPath || "未选择模型"}
                       </Text>
                     </div>
-                    {layoutBackend === "onnx" && (
-                      <div className="sf-control compact">
+                    <div className="sf-control compact">
+                      {layoutBackend === "onnx" && (
                         <Input value={modelPath || ""} readOnly placeholder="未选择模型" className="settings-input-flex" />
-                        <Button appearance="primary" size="small" onClick={() => void onSelectModel()}>选择</Button>
-                      </div>
-                    )}
-                    {layoutBackend === "v4" && (
-                      <div className="sf-control compact">
+                      )}
+                      {layoutBackend === "v4" && (
                         <Input value={v4ModelPath || ""} readOnly placeholder="未选择模型" className="settings-input-flex" />
-                        <Button appearance="primary" size="small" onClick={() => void onSelectV4Model()}>选择</Button>
-                      </div>
-                    )}
+                      )}
+                      <Button
+                        appearance="primary"
+                        size="small"
+                        onClick={() => void handleLayoutDownload()}
+                        disabled={layoutDownload.downloading}
+                      >
+                        {layoutDownload.downloading ? "下载中..." : "下载模型"}
+                      </Button>
+                      {layoutBackend === "onnx" && (
+                        <Button appearance="subtle" size="small" onClick={() => void onSelectModel()}>选择</Button>
+                      )}
+                      {layoutBackend === "v4" && (
+                        <Button appearance="subtle" size="small" onClick={() => void onSelectV4Model()}>选择</Button>
+                      )}
+                    </div>
                   </div>
+                  {layoutDownload.status !== "idle" && (
+                    <div className="settings-progress-header">
+                      <Text weight="semibold" size={200}>
+                        {layoutDownload.status === "downloading" && "下载中..."}
+                        {layoutDownload.status === "file_completed" && "处理中..."}
+                        {layoutDownload.status === "completed" && "下载完成"}
+                        {layoutDownload.status === "error" && "下载失败"}
+                      </Text>
+                      {layoutDownload.downloading && <Spinner size="tiny" />}
+                    </div>
+                  )}
+                  {layoutDownload.status !== "idle" && (
+                    <>
+                      <ProgressBar
+                        max={100}
+                        value={layoutDownload.progress}
+                        color={layoutDownload.status === "error" ? "error" : layoutDownload.status === "completed" ? "success" : "brand"}
+                        className="settings-progress-bar"
+                      />
+                      <Text size={100} className="settings-progress-text">{layoutDownload.message}</Text>
+                    </>
+                  )}
                 </div>
 
                 <div className="sf-group">

@@ -2782,6 +2782,9 @@ function App() {
         pdfTextExtractionEnabled={settings.pdfTextExtractionEnabled}
         onSelectModel={settings.selectModel}
         onSelectV4Model={settings.selectV4Model}
+        onDownloadOnnxModel={settings.downloadOnnxModel}
+        onDownloadGgmlModel={settings.downloadGgmlModel}
+        onDownloadV4Model={settings.downloadV4Model}
         onScoreThresholdChange={settings.applyScoreThreshold}
         onZoomModeChange={settings.setZoomMode}
         onPdfTextExtractionEnabledChange={settings.setPdfTextExtractionEnabled}
