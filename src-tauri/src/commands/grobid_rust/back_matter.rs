@@ -35,12 +35,14 @@ pub(crate) fn extract_back_matter(lines: &[DocLine], end: usize, body_font: f32)
     let mut out = BackMatter::default();
     let mut current: Option<Kind> = None;
     let mut buffer = String::new();
+    let mut anchor_left: Option<f32> = None;
 
     for line in &lines[..end] {
         let text = line.text.trim();
         if let Some((kind, rest)) = heading_kind(line, body_font) {
             flush(&mut out, current, &mut buffer);
             current = Some(kind);
+            anchor_left = Some(line.left);
             if !rest.is_empty() {
                 buffer.push_str(&rest);
             }
@@ -49,12 +51,24 @@ pub(crate) fn extract_back_matter(lines: &[DocLine], end: usize, body_font: f32)
         if current.is_some() && is_section_break(text) {
             flush(&mut out, current, &mut buffer);
             current = None;
+            anchor_left = None;
+            continue;
+        }
+        if current.is_some()
+            && anchor_left
+                .map(|left| (line.left - left).abs() > 50.0)
+                .unwrap_or(false)
+        {
+            flush(&mut out, current, &mut buffer);
+            current = None;
+            anchor_left = None;
             continue;
         }
         if current.is_some() {
             if current == Some(Kind::Conflicts) && buffer.trim_end().ends_with('.') {
                 flush(&mut out, current, &mut buffer);
                 current = None;
+                anchor_left = None;
                 continue;
             }
             if !buffer.is_empty() {
@@ -83,7 +97,7 @@ pub(crate) fn extract_back_matter(lines: &[DocLine], end: usize, body_font: f32)
 }
 
 fn flush(out: &mut BackMatter, kind: Option<Kind>, buffer: &mut String) {
-    let text = clean_join(buffer);
+    let text = cut_inline_notes(&clean_join(buffer));
     buffer.clear();
     let Some(kind) = kind else { return };
     if text.is_empty() {
@@ -106,6 +120,20 @@ fn flush(out: &mut BackMatter, kind: Option<Kind>, buffer: &mut String) {
             }
         }
     }
+}
+
+fn cut_inline_notes(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["notes and references", "notes & references", "references and notes"] {
+        if let Some(index) = lower.find(marker) {
+            if index > 20 {
+                return text[..index]
+                    .trim_end_matches(|c: char| c == ' ' || c == '-' || c == ':')
+                    .to_string();
+            }
+        }
+    }
+    text.to_string()
 }
 
 fn clean_join(raw: &str) -> String {
@@ -472,5 +500,20 @@ mod tests {
             back.conflicts.as_deref(),
             Some("The authors declare no competing financial interest.")
         );
+    }
+
+    #[test]
+    fn stops_back_matter_at_column_change() {
+        let mut heading = line("Acknowledgements", true);
+        heading.left = 303.0;
+        let mut body = line("This work was supported by the National Natural Science Foundation of China.", false);
+        body.left = 303.0;
+        let mut other_column = line("Body text from the left column that must not be appended.", false);
+        other_column.left = 42.0;
+        let lines = vec![heading, body, other_column];
+        let back = extract_back_matter(&lines, lines.len(), 9.0);
+        let ack = back.acknowledgements.unwrap_or_default();
+        assert!(ack.contains("National Natural Science Foundation"));
+        assert!(!ack.contains("Body text"));
     }
 }
