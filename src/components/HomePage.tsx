@@ -10,7 +10,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { PaperMetadata } from "../utils/pdfMetadata";
 import { lookupJournalRanking, type JournalRanking } from "../utils/paperDb";
 import { renderLatexToHtml } from "../utils/latex";
-import type { LlmSettings } from "./SettingsDialog";
+import { VENDOR_PRESETS, type LlmSettings } from "./SettingsDialog";
+import { translateTitleWithRetry } from "../utils/titleTranslation";
 import CitationExportDialog from "./CitationExportDialog";
 import { usePluginContextMenuItems } from "../plugin";
 import { createPluginContext } from "../plugin/context";
@@ -46,6 +47,7 @@ interface HomePageProps {
   llmSettings?: LlmSettings;
   onUpdateTitleTranslation?: (paperId: string, translation: string) => void;
   onUpdateAbstractTranslation?: (paperId: string, translation: string) => void;
+  onUpdateLlmModel?: (model: string) => void;
   onToggleFavorite?: (paperId: string) => void;
   onSelectPaper?: (paper: PaperInfo | null) => void;
 }
@@ -85,6 +87,7 @@ export default function HomePage({
   llmSettings,
   onUpdateTitleTranslation,
   onUpdateAbstractTranslation,
+  onUpdateLlmModel,
   onToggleFavorite,
   onSelectPaper,
 }: HomePageProps) {
@@ -252,31 +255,14 @@ export default function HomePage({
 
     setTranslatingIds(prev => new Set(prev).add(paper.id));
     try {
-      const baseUrl = llmSettings.baseUrl.replace(/\/+$/, "");
-      const body: Record<string, unknown> = {
-        model: llmSettings.model,
-        messages: [
-          { role: "system", content: "你是一位专业的学术论文标题翻译专家。请将以下英文论文标题翻译成准确、流畅的中文。只输出翻译结果，不要任何额外内容。" },
-          { role: "user", content: title },
-        ],
-        temperature: 0.3,
-        max_tokens: 256,
-        stream: false,
-      };
-      if (llmSettings.vendor === "volcengine") {
-        body.thinking = { type: "disabled" };
-      }
-      const resp = await fetch(`${baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify(body),
+      const result = await translateTitleWithRetry(title, llmSettings, {
+        fetchImpl: fetch as unknown as typeof globalThis.fetch,
+        fallbackModels: VENDOR_PRESETS[llmSettings.vendor]?.models ?? [],
+        maxAttempts: 3,
+        timeoutMs: 20_000,
+        onModelChange: onUpdateLlmModel,
       });
-      if (!resp.ok) throw new Error(`LLM error ${resp.status}`);
-      const json = await resp.json();
-      const translated = (json as { choices: { message: { content: string } }[] }).choices?.[0]?.message?.content?.trim();
-      if (translated) {
-        onUpdateTitleTranslation(paper.id, translated);
-      }
+      onUpdateTitleTranslation(paper.id, result.translation);
     } catch (e) {
       console.warn(`[HomePage] translate title failed for "${title}":`, e);
     } finally {
@@ -287,7 +273,7 @@ export default function HomePage({
         return next;
       });
     }
-  }, [llmSettings, onUpdateTitleTranslation]);
+  }, [llmSettings, onUpdateTitleTranslation, onUpdateLlmModel]);
 
   // Translate a paper's abstract via LLM
   const translatePaperAbstract = useCallback(async (paper: PaperInfo) => {

@@ -288,9 +288,22 @@ export function useSettings(environmentReady: boolean) {
       const savedLlmBaseUrl = readStr("llm.baseUrl", "")
         || VENDOR_PRESETS[savedLlmVendor]?.baseUrl
         || VENDOR_PRESETS.deepseek.baseUrl;
-      const savedLlmModel = readStr("llm.model", "")
+      let savedLlmModel = readStr("llm.model", "")
         || VENDOR_PRESETS[savedLlmVendor]?.models?.[0]
         || VENDOR_PRESETS.deepseek.models[0];
+      // Ark retires old doubao-* model IDs. A stale ID left in the database
+      // makes every LLM call fail with InvalidEndpoint.ClosedEndpoint while
+      // the UI still looks configured, so migrate platform model IDs that are
+      // no longer in the shipped preset. Custom ep-* endpoints are untouched.
+      const presetModels = VENDOR_PRESETS[savedLlmVendor]?.models ?? [];
+      if (
+        savedLlmVendor === "volcengine" &&
+        savedLlmModel.startsWith("doubao-") &&
+        presetModels.length > 0 &&
+        !presetModels.includes(savedLlmModel)
+      ) {
+        savedLlmModel = presetModels[0];
+      }
       setLlmSettings({
         vendor: savedLlmVendor,
         vendorApiKeys: savedVendorApiKeys,

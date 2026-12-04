@@ -1764,6 +1764,7 @@ function App() {
               llmSettings={settings.llmSettings}
               onUpdateTitleTranslation={papers.handleUpdateTitleTranslation}
               onUpdateAbstractTranslation={papers.handleUpdateAbstractTranslation}
+              onUpdateLlmModel={(model) => settings.setLlmSettings(prev => ({ ...prev, model }))}
               onToggleFavorite={papers.handleToggleFavorite}
               onSelectPaper={handleHomeSelectPaper}
             />
