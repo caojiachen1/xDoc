@@ -464,6 +464,10 @@ fn match_author_year(keys: &[(String, String)], surname: &str, year: &str) -> Op
         .position(|(key_surname, key_year)| key_surname == &surname && key_year == year)
 }
 
+pub(crate) fn reparse_reference(raw: &str, index: usize) -> GrobidRefOutput {
+    parse_reference(raw, index)
+}
+
 fn parse_reference(raw: &str, index: usize) -> GrobidRefOutput {
     let doi = find_doi(raw);
     let year = find_year(raw);
@@ -604,101 +608,224 @@ fn find_year(text: &str) -> Option<String> {
     re.find(text).map(|m| m.as_str().to_string())
 }
 
-fn author_head(raw: &str) -> String {
-    let mut head = String::new();
-    for (i, part) in raw.split(". ").enumerate() {
-        if i == 0 {
-            head = part.trim().to_string();
-            continue;
-        }
-        let last_word = head.split_whitespace().last().unwrap_or("");
-        let is_initial = last_word.len() == 1
-            && last_word.chars().all(|c| c.is_ascii_uppercase());
-        if !is_initial {
-            break;
-        }
-        head.push_str(". ");
-        head.push_str(part.trim());
-    }
-    head
+fn trim_name_word(word: &str) -> &str {
+    word.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '"' | '\''
+            )
+    })
 }
 
-fn parse_authors(raw: &str, year: Option<&str>) -> Vec<String> {
-    // Author lists end at the first sentence boundary. A single uppercase
-    // letter before the period is an initial ("Y. Bengio"), not a boundary.
-    let mut head = author_head(raw);
-    if let Some(y) = year {
-        if let Some(pos) = head.rfind(y) {
-            head.truncate(pos);
-        }
+fn is_explicit_initial(word: &str) -> bool {
+    let candidate = word.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '"' | '\'')
+    });
+    let letters: String = candidate.chars().filter(|c| c.is_alphabetic()).collect();
+    !letters.is_empty()
+        && letters.chars().count() <= 3
+        && letters.chars().all(|c| c.is_uppercase())
+        && (candidate.contains('.') || candidate.contains('-'))
+}
+
+fn is_name_word(word: &str) -> bool {
+    let candidate = trim_name_word(word);
+    if candidate.is_empty() {
+        return false;
     }
-    head = head
-        .trim()
-        .trim_end_matches(|c: char| c == ',' || c == '.' || c == ';')
-        .to_string();
-    if head.chars().count() > 300 {
-        head = head.chars().take(300).collect();
+    if is_explicit_initial(word) {
+        return true;
     }
-    if head.is_empty() {
-        return Vec::new();
+    let lower = candidate.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "van" | "von" | "de" | "der" | "del" | "della" | "da" | "di" | "le" | "la" | "du"
+            | "st" | "jr" | "sr" | "ii" | "iii"
+    ) {
+        return true;
+    }
+    candidate.chars().next().is_some_and(|c| c.is_uppercase())
+        && candidate
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+}
+
+fn is_lower_name_word(word: &str) -> bool {
+    let candidate = trim_name_word(word);
+    !candidate.is_empty()
+        && candidate.chars().next().is_some_and(|c| c.is_lowercase())
+        && candidate
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+}
+
+fn strip_author_connector(value: &str) -> &str {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("and ") {
+        value[4..].trim()
+    } else if lower.starts_with("& ") {
+        value[2..].trim()
+    } else {
+        value
+    }
+}
+
+fn looks_like_author_chunk(chunk: &str) -> bool {
+    let chunk = strip_author_connector(chunk);
+    let words: Vec<&str> = chunk.split_whitespace().collect();
+    if words.is_empty() || words.len() > 5 {
+        return false;
+    }
+    if words
+        .iter()
+        .any(|word| word.chars().any(|c| c.is_ascii_digit()))
+    {
+        return false;
     }
 
-    let normalized = head
-        .replace(", and ", ", ")
-        .replace(" and ", ", ")
-        .replace(';', ",");
-    let chunks: Vec<&str> = normalized
+    let has_initial = words.iter().any(|word| is_explicit_initial(word));
+    let mut seen_initial = false;
+    for word in &words {
+        if is_explicit_initial(word) {
+            seen_initial = true;
+            continue;
+        }
+        if is_name_word(word) {
+            continue;
+        }
+        // PDF text occasionally lowercases a surname ("F. kong"). Once an
+        // explicit initial has appeared, allow that within the same chunk.
+        if seen_initial && is_lower_name_word(word) {
+            continue;
+        }
+        return false;
+    }
+    has_initial || words.len() == 2
+}
+
+fn is_single_surname(chunk: &str) -> bool {
+    let chunk = trim_name_word(strip_author_connector(chunk));
+    let mut words = chunk.split_whitespace();
+    let Some(word) = words.next() else {
+        return false;
+    };
+    if words.next().is_some() {
+        return false;
+    }
+    word.chars().next().is_some_and(|c| c.is_uppercase())
+        && word
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+}
+
+fn clean_author(chunk: &str) -> String {
+    strip_author_connector(chunk)
+        .trim_matches(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .to_string()
+}
+
+/// Split the leading author list from the title. The old implementation cut
+/// on ". ", which breaks multi-initial names such as "S.X. Dou" and leaves
+/// the last author glued to the title. Commas are a much safer boundary for
+/// the reference styles produced by Elsevier, ACS, Wiley, and Springer.
+fn split_author_prefix(raw: &str) -> (Vec<String>, usize) {
+    let chunks: Vec<&str> = raw
         .split(',')
-        .map(|s| s.trim())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    let mut parts: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < chunks.len() {
-        let chunk = chunks[i];
-        let next_is_initial = chunks
-            .get(i + 1)
-            .map(|n| is_initials(n))
-            .unwrap_or(false);
-        if next_is_initial {
-            parts.push(format!("{}, {}", chunk, chunks[i + 1]));
-            i += 2;
-        } else if is_initials(chunk) {
-            if let Some(last) = parts.last_mut() {
-                last.push_str(", ");
-                last.push_str(chunk);
+    let mut authors: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < chunks.len() {
+        let chunk = chunks[index];
+        if looks_like_author_chunk(chunk) {
+            let author = clean_author(chunk);
+            if !author.is_empty() {
+                authors.push(author);
             }
-            i += 1;
-        } else {
-            parts.push(chunk.to_string());
-            i += 1;
+            index += 1;
+            continue;
         }
-        if parts.len() > 24 {
-            break;
+        // "Smith, J." is two comma chunks but one author.
+        if index + 1 < chunks.len()
+            && is_single_surname(chunk)
+            && is_explicit_initial(chunks[index + 1])
+        {
+            authors.push(format!(
+                "{}, {}",
+                clean_author(chunk),
+                clean_author(chunks[index + 1])
+            ));
+            index += 2;
+            continue;
         }
+        break;
     }
+    (authors, index)
+}
 
-    parts
-        .into_iter()
-        .map(|p| {
-            p.trim()
-                .trim_matches(|c: char| c == ',' || c == '.' || c == ';' || c == '&')
-                .to_string()
-        })
-        .filter(|p| !p.is_empty() && p.len() <= 120)
+fn parse_authors(raw: &str, _year: Option<&str>) -> Vec<String> {
+    split_author_prefix(raw).0
+}
+
+fn raw_chunks(raw: &str) -> Vec<&str> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .collect()
 }
 
-fn is_initials(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= 10
-        && text
-            .split_whitespace()
-            .all(|w| w.chars().filter(|c| c.is_alphabetic()).count() <= 2)
-        && text.chars().any(|c| c.is_uppercase())
+fn is_url_chunk(chunk: &str) -> bool {
+    let lower = chunk.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("doi:")
+        || lower.starts_with("10.")
 }
 
-fn parse_title(raw: &str, authors: &[String], year: Option<&str>) -> Option<String> {
+fn is_venue_chunk(chunk: &str) -> bool {
+    static YEAR: OnceLock<Regex> = OnceLock::new();
+    static VOLUME_YEAR: OnceLock<Regex> = OnceLock::new();
+    static TITLE_VOLUME: OnceLock<Regex> = OnceLock::new();
+
+    let lower = chunk.to_ascii_lowercase();
+    if lower.starts_with("in:") || is_venue_like(chunk) {
+        return true;
+    }
+
+    let year = YEAR.get_or_init(|| Regex::new(r"\b(?:19|20)\d{2}\b").expect("venue year"));
+    if !year.is_match(chunk) {
+        return false;
+    }
+
+    let volume_year = VOLUME_YEAR
+        .get_or_init(|| Regex::new(r"\b\d{1,4}\s*\((?:19|20)\d{2}\)").expect("volume year"));
+    if volume_year.is_match(chunk) {
+        return true;
+    }
+    if lower.contains("vol.") || lower.contains("pp.") {
+        return true;
+    }
+
+    let period_tokens = chunk
+        .split_whitespace()
+        .filter(|word| word.ends_with('.'))
+        .count();
+    if period_tokens >= 2 {
+        return true;
+    }
+
+    TITLE_VOLUME
+        .get_or_init(|| {
+            Regex::new(r"^[A-Z][A-Za-z&.\- ]{2,60}\s+\d{1,4}\s*\(").expect("title volume")
+        })
+        .is_match(chunk)
+}
+
+fn parse_title(raw: &str, _authors: &[String], _year: Option<&str>) -> Option<String> {
     static QUOTED: OnceLock<Regex> = OnceLock::new();
     let quoted = QUOTED.get_or_init(|| {
         Regex::new(r#"[“"](.{6,300}?)[”"]"#).expect("quoted title")
@@ -710,37 +837,32 @@ fn parse_title(raw: &str, authors: &[String], year: Option<&str>) -> Option<Stri
         }
     }
 
-    // Most entries are "Authors. Title. Venue, year." — skip the exact author
-    // head first, so initials ("Y. Bengio") cannot be mistaken for a title.
-    let head = author_head(raw);
-    let offset = raw
-        .find(&head)
-        .map(|i| i + head.len())
-        .unwrap_or(0);
-    let rest = raw[offset..].trim_start_matches(|c: char| c == '.' || c == ' ' || c == ',');
-    for segment in rest.split(". ") {
-        let t = clean_title(segment);
-        if t.len() < 8 || t.len() > 260 {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        if lower.starts_with(", and ")
-            || lower.starts_with("and ")
-            || (lower.contains(", and ") && t.split_whitespace().count() <= 12)
-            || is_venue_like(&t)
-            || t.chars().filter(|c| c.is_alphabetic()).count() < 4
-        {
-            continue;
-        }
-        if authors.iter().any(|a| t.starts_with(a)) {
-            continue;
-        }
-        if year.is_some_and(|y| t.contains(y)) && t.split_whitespace().count() < 4 {
-            continue;
-        }
-        return Some(t);
+    let chunks = raw_chunks(raw);
+    let (_, start) = split_author_prefix(raw);
+    if start >= chunks.len() {
+        return None;
     }
-    None
+
+    let mut end = start;
+    while end < chunks.len() {
+        if is_url_chunk(chunks[end]) {
+            break;
+        }
+        // Always take at least one chunk as the title. A later chunk that
+        // looks like a journal + volume/year marks the start of the venue.
+        if end > start && is_venue_chunk(chunks[end]) {
+            break;
+        }
+        end += 1;
+    }
+
+    let title = clean_title(&chunks[start..end].join(", "));
+    let length = title.chars().count();
+    if (4..=300).contains(&length) {
+        Some(title)
+    } else {
+        None
+    }
 }
 
 fn clean_title(raw: &str) -> String {
@@ -756,11 +878,14 @@ fn clean_title(raw: &str) -> String {
 
 fn is_venue_like(text: &str) -> bool {
     let l = text.to_ascii_lowercase();
-    l.starts_with("in ")
+    l.starts_with("in:")
         || l.contains("proceedings")
         || l.contains("conference")
+        || l.contains("symposium")
+        || l.contains("workshop")
         || l.contains("journal")
         || l.contains("transactions")
+        || l.contains("publishing")
         || l.contains("press")
         || l.contains("springer")
         || l.contains("elsevier")
@@ -769,30 +894,45 @@ fn is_venue_like(text: &str) -> bool {
         || l.contains("arxiv")
 }
 
-fn parse_venue(raw: &str, title: Option<&str>) -> Option<String> {
-    let mut parts: Vec<&str> = raw.split(". ").collect();
-    if parts.len() <= 1 {
-        parts = vec![raw];
+fn clean_venue(raw: &str) -> Option<String> {
+    static VOLUME_CUT: OnceLock<Regex> = OnceLock::new();
+
+    let mut value = raw.trim();
+    if value.to_ascii_lowercase().starts_with("in:") {
+        value = value[3..].trim();
     }
-    for part in parts {
-        let p = part.trim();
-        if p.len() < 5 || p.len() > 260 {
+    let cut = VOLUME_CUT.get_or_init(|| {
+        Regex::new(r"\s+\d{1,4}\s*\(").expect("venue volume cut")
+    });
+    if let Some(found) = cut.find(value) {
+        value = value[..found.start()].trim();
+    }
+    let value = value.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':')
+    });
+    let length = value.chars().count();
+    if (3..=200).contains(&length) {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_venue(raw: &str, title: Option<&str>) -> Option<String> {
+    let chunks = raw_chunks(raw);
+    let (_, start) = split_author_prefix(raw);
+    for chunk in chunks.iter().skip(start) {
+        if is_url_chunk(chunk) {
             continue;
         }
-        if title.is_some_and(|t| p.contains(t)) {
+        if !is_venue_chunk(chunk) {
             continue;
         }
-        let l = p.to_ascii_lowercase();
-        if is_venue_like(p)
-            || l.contains("university")
-            || l.contains("department")
-            || l.contains("vol.")
-            || l.contains("pp.")
-        {
-            return Some(
-                p.trim_matches(|c: char| c == ',' || c == '.' || c == ';')
-                    .to_string(),
-            );
+        if title.is_some_and(|t| chunk.contains(t) || t.contains(*chunk)) {
+            continue;
+        }
+        if let Some(venue) = clean_venue(chunk) {
+            return Some(venue);
         }
     }
     None
@@ -944,6 +1084,50 @@ mod tests {
             Some("Massachusetts Institute of Technology")
         );
         assert_eq!(parsed.patent_number.as_deref(), Some("US 9123456 B2"));
+    }
+
+    #[test]
+    fn splits_authors_before_title_with_multi_initials() {
+        let raw = "P. Li, G. Zhao, X. Zheng, X. Xu, C. Yao, W. Sun, S.X. Dou, \
+                   Recent progress on silicon-based anode materials for practical \
+                   lithium-ion battery applications, Energy Storage Mater. 15 (2018) \
+                   422–446, https://doi.org/10.1016/j.ensm.2018.07.014.";
+        let parsed = parse_reference(raw, 0);
+        assert_eq!(parsed.authors.len(), 7);
+        assert_eq!(parsed.authors.last().map(String::as_str), Some("S.X. Dou"));
+        assert_eq!(
+            parsed.title.as_deref(),
+            Some("Recent progress on silicon-based anode materials for practical lithium-ion battery applications")
+        );
+        assert_eq!(parsed.venue.as_deref(), Some("Energy Storage Mater"));
+    }
+
+    #[test]
+    fn keeps_commas_and_lowercase_surname_in_reference() {
+        let raw = "F. kong, Y. Zhou, Q. Li, G. Diao, Si@ porous carbon fiber fabricated \
+                   via wet spinning as a high-performance anode material for lithium-ion \
+                   battery, Vacuum 227 (2024) 113412, https://doi.org/10.1016/j.vacuum.2024.113412.";
+        let parsed = parse_reference(raw, 0);
+        assert_eq!(parsed.authors.first().map(String::as_str), Some("F. kong"));
+        assert_eq!(
+            parsed.title.as_deref(),
+            Some("Si@ porous carbon fiber fabricated via wet spinning as a high-performance anode material for lithium-ion battery")
+        );
+        assert_eq!(parsed.venue.as_deref(), Some("Vacuum"));
+    }
+
+    #[test]
+    fn recovers_title_when_old_parser_returned_volume() {
+        let raw = "Z. Xiao, C. Lei, C. Yu, X. Chen, Z. Zhu, H. Jiang, F. Wei, \
+                   Si@Si3N4@C composite with egg-like structure as high-performance \
+                   anode material for lithium ion batteries, Energy Storage Mater. 24 \
+                   (2020) 565–573, https://doi.org/10.1016/j.ensm.2019.06.031.";
+        let parsed = parse_reference(raw, 0);
+        assert_eq!(
+            parsed.title.as_deref(),
+            Some("Si@Si3N4@C composite with egg-like structure as high-performance anode material for lithium ion batteries")
+        );
+        assert_eq!(parsed.venue.as_deref(), Some("Energy Storage Mater"));
     }
 
     #[test]

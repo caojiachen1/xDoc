@@ -17,9 +17,15 @@ use std::path::Path;
 
 use crate::commands::grobid::{
     GrobidAuthorOutput, GrobidDateOutput, GrobidDocumentOutput, GrobidMetadataOutput,
-    GrobidVenueOutput,
+    GrobidRefOutput, GrobidVenueOutput,
 };
 use crate::commands::title_crf;
+
+/// Re-run field extraction for one already-segmented reference. Used to
+/// repair caches written by older parser versions without touching the PDF.
+pub(crate) fn reparse_reference(raw: &str, index: usize) -> GrobidRefOutput {
+    references::reparse_reference(raw, index)
+}
 
 pub(crate) fn parse_document(path: &Path) -> Result<GrobidDocumentOutput, String> {
     let started = std::time::Instant::now();

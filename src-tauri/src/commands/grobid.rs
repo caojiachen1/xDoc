@@ -606,6 +606,37 @@ fn parse_input_path(file_path: &str) -> PathBuf {
     }
 }
 
+/// Older native caches can contain titles polluted by the author prefix or
+/// replaced by volume/year because of the previous ". " split. The raw entry
+/// is still present, so re-run field extraction and persist the repaired
+/// values without forcing a full PDF parse.
+fn repair_reference_fields(doc: &mut GrobidDocumentOutput) -> bool {
+    let mut changed = false;
+    for (index, reference) in doc.references.iter_mut().enumerate() {
+        let Some(raw) = reference.raw.as_deref().filter(|raw| !raw.trim().is_empty()) else {
+            continue;
+        };
+        let parsed = grobid_rust::reparse_reference(raw, index);
+        if let Some(title) = parsed.title {
+            if reference.title.as_deref() != Some(title.as_str()) {
+                reference.title = Some(title);
+                changed = true;
+            }
+        }
+        if !parsed.authors.is_empty() && reference.authors != parsed.authors {
+            reference.authors = parsed.authors;
+            changed = true;
+        }
+        if let Some(venue) = parsed.venue {
+            if reference.venue.as_deref() != Some(venue.as_str()) {
+                reference.venue = Some(venue);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn load_grobid_json_cache(pdf_path: &Path) -> Option<GrobidDocumentOutput> {
     let cache_path = grobid_cache_path(pdf_path);
     if !cache_path.exists() {
@@ -634,18 +665,25 @@ fn load_grobid_json_cache(pdf_path: &Path) -> Option<GrobidDocumentOutput> {
             );
             return None;
         }
-        return Some(wrapper.doc);
+        let mut doc = wrapper.doc;
+        if repair_reference_fields(&mut doc) {
+            save_grobid_json_cache(pdf_path, &doc);
+        }
+        return Some(doc);
     }
 
     // v1 legacy format: the raw document, accepted without fingerprint checks.
     match serde_json::from_str::<GrobidDocumentOutput>(&content) {
-        Ok(doc) => {
+        Ok(mut doc) => {
             eprintln!(
                 "[grobid] JSON cache HIT (v1): {} ({} sections, {} refs)",
                 cache_path.display(),
                 doc.sections.len(),
                 doc.references.len()
             );
+            if repair_reference_fields(&mut doc) {
+                save_grobid_json_cache(pdf_path, &doc);
+            }
             Some(doc)
         }
         Err(e) => {
