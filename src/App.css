@@ -1081,6 +1081,24 @@
   /* font-family inherited from parent .ai-pane via inline style */
 }
 
+.ai-markdown-content a,
+.ai-markdown-content a:visited {
+  color: #64b5f6;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
+.ai-markdown-content a:hover {
+  color: #9bd1ff;
+}
+
+.ai-markdown-content a:focus-visible {
+  outline: 1px solid #64b5f6;
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
 .ai-markdown-content p {
   margin: 0 0 8px;
 }
