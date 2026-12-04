@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { getDocument, TextLayer } from "pdfjs-dist";
 import * as pdfjsWorker from "pdfjs-dist/build/pdf.worker.min.mjs";
 import { invoke } from "@tauri-apps/api/core";
@@ -2465,8 +2465,9 @@ function App() {
               <div className="text-pane" onMouseUp={selectMode === "box" ? handleTextSelection : undefined} style={{
                 height: zoom.topPaneHeight,
                 flex: typeof zoom.topPaneHeight === "string" ? `0 0 ${zoom.topPaneHeight}` : "none",
-                fontFamily: settings.textFontFamily
-              }}>
+                fontFamily: settings.textFontFamily,
+                "--pane-font-size": `${settings.textFontSize}px`,
+              } as CSSProperties}>
                 {/* ── Panel header ── */}
                 <div className="pane-header">
                   <h3 className="pane-title">{selectMode === "text" ? "选取文字" : "选取段落及分词区域"}</h3>
@@ -2523,7 +2524,7 @@ function App() {
                     textModeSelectedText.trim() ? (
                       <div className="pane-section-card">
                         <div className="pane-section-label">选中文字</div>
-                        <div className="pane-text-content" style={{ fontSize: settings.textFontSize, whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                        <div className="pane-text-content" style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>
                           {textModeSelectedText}
                         </div>
                       </div>
@@ -2557,7 +2558,7 @@ function App() {
                           {settings.pdfTextExtractionEnabled && (
                             <div className="pane-section-card">
                               <div className="pane-section-label">PDF 原文</div>
-                              <div className="ocr-latex-content pane-text-content" style={{ fontSize: settings.textFontSize }}>
+                              <div className="ocr-latex-content pane-text-content">
                                 {ocr.splitParagraphWords.map((word, idx) => (
                                   <span
                                     key={idx}
@@ -2612,7 +2613,7 @@ function App() {
                               ) : ocr.ocrText ? (
                                 <div
                                   className={showRawOcr ? "pane-text-content" : "ocr-latex-content pane-text-content"}
-                                  style={{ fontSize: settings.textFontSize, whiteSpace: showRawOcr ? "pre-wrap" : undefined }}
+                                  style={{ whiteSpace: showRawOcr ? "pre-wrap" : undefined }}
                                 >
                                   {showRawOcr
                                     ? ocr.ocrText
@@ -2638,7 +2639,7 @@ function App() {
 
               <div className="resizer-h" onMouseDown={zoom.handleMouseDownH} />
 
-              <div className="ai-pane" style={{ fontFamily: settings.aiFontFamily }}>
+              <div className="ai-pane" style={{ fontFamily: settings.aiFontFamily, "--pane-font-size": `${settings.aiFontSize}px` } as CSSProperties}>
                 {/* ── Panel header ── */}
                 <div className="pane-header">
                   <h3 className="pane-title">{aiChat.aiAction || "AI 解读"}</h3>
@@ -2659,7 +2660,7 @@ function App() {
 
                 {/* ── Scrollable content ── */}
                 <div className="ai-pane-scroll" ref={aiChat.aiScrollRef}>
-                  <div className="ai-content" style={{ fontSize: settings.aiFontSize }}>
+                  <div className="ai-content">
                     {aiChat.aiResult
                       ? aiChat.renderAiContent(aiChat.aiResult)
                       : aiChat.fulltextAiResultRef.current
@@ -2674,7 +2675,7 @@ function App() {
 
                   {/* Q&A follow-up history */}
                   {aiChat.qaHistory.length > 0 && (
-                    <div className="qa-history" style={{ fontSize: settings.aiFontSize }}>
+                    <div className="qa-history">
                       {aiChat.qaHistory.map((qa, idx) => (
                         <div key={idx} className="qa-pair">
                           <div className="qa-question">Q: {qa.question}</div>

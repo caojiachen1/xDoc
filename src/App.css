@@ -189,7 +189,7 @@
   width: 100%;
   padding: 0;
   overflow: hidden;
-  font-size: 12px;
+  font-size: var(--pane-font-size, 12px);
   line-height: 1.6;
   box-sizing: border-box;
   font-family: var(--fontFamilyBase);
@@ -363,7 +363,7 @@
   padding: 0;
   overflow: hidden;
   font-family: var(--fontFamilyBase);
-  font-size: 12px;
+  font-size: var(--pane-font-size, 12px);
   color: #ffffff;
   display: flex;
   flex-direction: column;
@@ -900,7 +900,7 @@
 
 /* OCR LaTeX content */
 .ocr-latex-content {
-  font-size: 14px;
+  font-size: inherit;
   line-height: 1.7;
   color: #ffffff;
   word-break: break-word;
@@ -3182,13 +3182,13 @@
 .text-pane .ocr-latex-content,
 .ai-pane .ai-markdown-content {
   font-family: var(--fontFamilyBase);
-  font-size: 12px;
+  font-size: inherit;
 }
 
 .text-pane .ocr-latex-content :is(h1, h2, h3, h4, h5, h6, table, code, pre, sup, sub),
 .ai-pane .ai-markdown-content :is(h1, h2, h3, h4, h5, h6, table, code, pre, sup, sub) {
   font-family: var(--fontFamilyBase);
-  font-size: 12px;
+  font-size: inherit;
 }
 
 .text-pane .ocr-latex-content .katex,
