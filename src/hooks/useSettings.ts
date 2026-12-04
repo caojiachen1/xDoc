@@ -43,8 +43,8 @@ export function useSettings(environmentReady: boolean) {
   const [searchIndexMode, setSearchIndexMode] = useState<"pdf" | "ocr">("pdf");
 
   // ── Font settings ────────────────────────────────────────────────
-  const [textFontSize, setTextFontSize] = useState(15);
-  const [aiFontSize, setAiFontSize] = useState(14);
+  const [textFontSize, setTextFontSize] = useState(12);
+  const [aiFontSize, setAiFontSize] = useState(12);
   const [textFontFamily, setTextFontFamily] = useState(FONT_PRESETS[0].value);
   const [aiFontFamily, setAiFontFamily] = useState(FONT_PRESETS[0].value);
 

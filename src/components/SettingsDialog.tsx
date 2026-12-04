@@ -54,6 +54,7 @@ export interface LlmSettings {
 
 /* ── font presets ──────────────────────────────────────── */
 export const FONT_PRESETS: { label: string; value: string }[] = [
+  { label: "菜单栏", value: "var(--fontFamilyBase)" },
   { label: "宋体 (Serif)", value: `"Times New Roman", SimSun, serif` },
   { label: "黑体 (Sans)", value: `"Microsoft YaHei", "PingFang SC", sans-serif` },
   { label: "系统默认", value: `system-ui, sans-serif` },
