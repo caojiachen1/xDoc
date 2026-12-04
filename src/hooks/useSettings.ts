@@ -26,6 +26,10 @@ export function useSettings(environmentReady: boolean) {
   const [pdfTextExtractionEnabled, setPdfTextExtractionEnabled] = useState(true);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+  // False until the initial DB read has completed. Persistence effects must
+  // not run before hydration, otherwise default values overwrite stored ones.
+  const [settingsHydrated, setSettingsHydrated] = useState(false);
+  const persistReady = environmentReady && settingsHydrated;
 
   // ── View ─────────────────────────────────────────────────────────
   const [zoomMode, setZoomMode] = useState<ZoomMode>("fit_page");
@@ -293,30 +297,30 @@ export function useSettings(environmentReady: boolean) {
         baseUrl: savedLlmBaseUrl,
         model: savedLlmModel,
       });
-    })();
+    })().finally(() => setSettingsHydrated(true));
   }, [environmentReady]);
 
   // ── Persist individual settings to DB ────────────────────────────
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ui.scoreThreshold", value: String(scoreThreshold) })
       .catch((e) => console.warn("[settings] persist ui.scoreThreshold failed:", e));
   }, [scoreThreshold, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ui.pdfTextExtractionEnabled", value: String(pdfTextExtractionEnabled) })
       .catch((e) => console.warn("[settings] persist ui.pdfTextExtractionEnabled failed:", e));
   }, [pdfTextExtractionEnabled, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ui.zoomMode", value: zoomMode })
       .catch((e) => console.warn("[settings] persist ui.zoomMode failed:", e));
   }, [zoomMode, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     const op = modelPath
       ? invoke("db_set_setting", { key: "ui.modelPath", value: modelPath })
       : invoke("db_delete_setting", { key: "ui.modelPath" });
@@ -324,49 +328,49 @@ export function useSettings(environmentReady: boolean) {
   }, [modelPath, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ui.layoutBackend", value: layoutBackend })
       .catch((e) => console.warn("[settings] persist ui.layoutBackend failed:", e));
   }, [layoutBackend, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ui.ggmlModelPath", value: ggmlModelPath })
       .catch((e) => console.warn("[settings] persist ui.ggmlModelPath failed:", e));
   }, [ggmlModelPath, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ui.v4ModelPath", value: v4ModelPath })
       .catch((e) => console.warn("[settings] persist ui.v4ModelPath failed:", e));
   }, [v4ModelPath, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ocr.enabled", value: String(ocrEnabled) })
       .catch((e) => console.warn("[settings] persist ocr.enabled failed:", e));
   }, [ocrEnabled, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ocr.modelPath", value: ocrModelPath })
       .catch((e) => console.warn("[settings] persist ocr.modelPath failed:", e));
   }, [ocrModelPath, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ocr.modelId", value: ocrModelId })
       .catch((e) => console.warn("[settings] persist ocr.modelId failed:", e));
   }, [ocrModelId, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "search.indexMode", value: searchIndexMode })
       .catch((e) => console.warn("[settings] persist search.indexMode failed:", e));
   }, [searchIndexMode, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_ai_config", {
       config: {
         vendor: llmSettings.vendor,
@@ -378,25 +382,25 @@ export function useSettings(environmentReady: boolean) {
   }, [llmSettings, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ui.textFontSize", value: String(textFontSize) })
       .catch((e) => console.warn("[settings] persist ui.textFontSize failed:", e));
   }, [textFontSize, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ui.aiFontSize", value: String(aiFontSize) })
       .catch((e) => console.warn("[settings] persist ui.aiFontSize failed:", e));
   }, [aiFontSize, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ui.textFontFamily", value: textFontFamily })
       .catch((e) => console.warn("[settings] persist ui.textFontFamily failed:", e));
   }, [textFontFamily, environmentReady]);
 
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!persistReady) return;
     void invoke("db_set_setting", { key: "ui.aiFontFamily", value: aiFontFamily })
       .catch((e) => console.warn("[settings] persist ui.aiFontFamily failed:", e));
   }, [aiFontFamily, environmentReady]);

@@ -19,6 +19,7 @@ dist-install/
 
 # Internal oracle harness
 src-tauri/examples/v4_oracle.rs
+oracle/
 
 # Editor directories and files
 .vscode/

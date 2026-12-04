@@ -40,6 +40,8 @@ pub fn get_full_pdf_text(file_path: &str) -> Result<String, String> {
         return Err("File not found".to_string());
     }
 
+    let _pdfium_guard = crate::commands::lock_pdfium();
+
     let bindings = super::bind_pdfium_with_candidates()?;
     let pdfium = pdfium_render::prelude::Pdfium::new(bindings);
     let document = pdfium

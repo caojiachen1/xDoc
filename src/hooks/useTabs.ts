@@ -1,7 +1,7 @@
 /**
  * useTabs — Tab system management (open, close, switch, reorder).
  */
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { TabInfo } from "../types";
 import { HOME_TAB_ID } from "../types";
@@ -18,9 +18,15 @@ export function useTabs(
   const [dragOverTabId, setDragOverTabId] = useState<string | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; tabId: string } | null>(null);
   const tabBarRef = useRef<HTMLDivElement>(null);
+  const tabsRef = useRef(tabs);
+  const tabSeqRef = useRef(0);
+  useEffect(() => { tabsRef.current = tabs; }, [tabs]);
 
   const openPaperTab = useCallback((paper: PaperInfo, loadPageData: (path: string, page: number) => Promise<void>, triggerGrobid: (path: string) => void, modelLoaded: boolean, scoreThreshold: number) => {
-    const existingTab = tabs.find(t => t.type === "reader" && t.documentPath === paper.path);
+    // Read through a ref: two clicks in the same tick would otherwise both
+    // see the old tab list and open duplicate tabs for the same file.
+    const currentTabs = tabsRef.current;
+    const existingTab = currentTabs.find(t => t.type === "reader" && t.documentPath === paper.path);
     if (existingTab) {
       setActiveTabId(existingTab.id);
       onDocumentChange(paper.path);
@@ -33,14 +39,16 @@ export function useTabs(
     const fileName = pathParts[pathParts.length - 1] || paper.name;
     const tabTitle = fileName.replace(/\.[^.]+$/, "");
 
+    tabSeqRef.current++;
     const newTab: TabInfo = {
-      id: `tab-${Date.now()}`,
+      id: `tab-${Date.now()}-${tabSeqRef.current}`,
       title: tabTitle,
       type: "reader",
       documentPath: paper.path,
     };
 
-    setTabs(prev => [...prev, newTab]);
+    tabsRef.current = [...currentTabs, newTab];
+    setTabs(tabsRef.current);
     setActiveTabId(newTab.id);
     onDocumentChange(paper.path);
 
@@ -58,9 +66,11 @@ export function useTabs(
   }, [tabs, onDocumentChange]);
 
   const closeTab = useCallback((tabId: string, clearDoc: () => void, loadPageData: (path: string, page: number) => Promise<void>, triggerGrobid: (path: string) => void, _modelLoaded: boolean, _scoreThreshold: number) => {
-    const idx = tabs.findIndex(t => t.id === tabId);
+    const currentTabs = tabsRef.current;
+    const idx = currentTabs.findIndex(t => t.id === tabId);
     if (idx === -1) return;
-    const newTabs = tabs.filter(t => t.id !== tabId);
+    const newTabs = currentTabs.filter(t => t.id !== tabId);
+    tabsRef.current = newTabs;
     setTabs(newTabs);
 
     // Only the active tab's close changes what's displayed. Side effects live
@@ -85,12 +95,13 @@ export function useTabs(
   const switchToTab = useCallback((tabId: string, clearDoc: () => void, loadPageData: (path: string, page: number) => Promise<void>, triggerGrobid: (path: string) => void) => {
     // Save current page of the outgoing tab before switching
     const currentPage = getCurrentPageIndex();
-    setTabs(prev => prev.map(t =>
+    tabsRef.current = tabsRef.current.map(t =>
       t.id === activeTabId ? { ...t, savedPageIndex: currentPage } : t
-    ));
+    );
+    setTabs(tabsRef.current);
 
     setActiveTabId(tabId);
-    const tab = tabs.find(t => t.id === tabId);
+    const tab = tabsRef.current.find(t => t.id === tabId);
     if (!tab) return;
     if (tab.type === "reader" && tab.documentPath) {
       onDocumentChange(tab.documentPath);
@@ -103,11 +114,10 @@ export function useTabs(
   }, [tabs, activeTabId, onDocumentChange, getCurrentPageIndex]);
 
   const addHomeTab = useCallback((clearDoc: () => void) => {
-    setTabs(prev => {
-      const withoutHome = prev.filter(t => t.id !== HOME_TAB_ID);
-      const homeTab: TabInfo = { id: HOME_TAB_ID, title: "主页", type: "home" };
-      return [...withoutHome, homeTab];
-    });
+    const withoutHome = tabsRef.current.filter(t => t.id !== HOME_TAB_ID);
+    const homeTab: TabInfo = { id: HOME_TAB_ID, title: "主页", type: "home" };
+    tabsRef.current = [...withoutHome, homeTab];
+    setTabs(tabsRef.current);
     setActiveTabId(HOME_TAB_ID);
     onDocumentChange(null);
     clearDoc();

@@ -10,8 +10,9 @@ import { fetch } from "@tauri-apps/plugin-http";
 import { marked } from "marked";
 import katex from "katex";
 import type { LlmSettings } from "../components/SettingsDialog";
-import type { TextSegment, DetectionResponse, ExtractContentResponse } from "../types";
+import type { TextSegment, ExtractContentResponse } from "../types";
 import { isSegmentGarbage } from "../types";
+import { sanitizeHtml } from "../utils/sanitizeHtml";
 
 export function useAiChat(
   llmSettings: LlmSettings,
@@ -33,6 +34,8 @@ export function useAiChat(
   const [qaLoading, setQaLoading] = useState(false);
   const qaSourceTextRef = useRef("");
   const aiScrollRef = useRef<HTMLDivElement>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const qaAbortRef = useRef<AbortController | null>(null);
 
   // ── Fulltext memory ──────────────────────────────────────────────
   const fulltextAiResultRef = useRef("");
@@ -62,6 +65,11 @@ export function useAiChat(
   // ── AI streaming request ─────────────────────────────────────────
   const requestAiDescription = useCallback(async (text: string, action: string = "解读", imageDataUrl?: string): Promise<string> => {
     if (!text.trim() && !imageDataUrl) { setAiResult(""); return ""; }
+    // Cancel any in-flight request so late chunks cannot overwrite the new one.
+    aiAbortRef.current?.abort();
+    qaAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
     setAiResult(`正在请求 AI ${action}...`);
     setFloatingMenu({ visible: false, x: 0, y: 0, selectedText: "" });
     setQaHistory([]);
@@ -111,6 +119,7 @@ export function useAiChat(
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify(requestBody),
+        signal: controller.signal,
       });
 
       if (!response.ok) {
@@ -138,11 +147,12 @@ export function useAiChat(
               try {
                 const parsed = JSON.parse(data);
                 const delta = parsed.choices?.[0]?.delta?.content;
-                if (delta) { result += delta; setAiResult(result); }
+                if (delta && !controller.signal.aborted) { result += delta; setAiResult(result); }
               } catch { /* skip */ }
             }
           }
         } catch {
+          if (controller.signal.aborted) return "";
           if (result) { const interrupted = result + "\n\n[流式输出中断]"; setAiResult(interrupted); return interrupted; }
           else throw new Error("流式读取失败");
         }
@@ -155,9 +165,12 @@ export function useAiChat(
       if (content) { setAiResult(content); saveAiResultToCache(content); return content; }
       setAiResult("AI 返回了空内容"); saveAiResultToCache("AI 返回了空内容"); return "AI 返回了空内容";
     } catch (e) {
+      if (controller.signal.aborted) return "";
       const errMsg = `请求失败: ${String(e)}`;
       setAiResult(errMsg);
       return errMsg;
+    } finally {
+      if (aiAbortRef.current === controller) aiAbortRef.current = null;
     }
   }, [llmSettings, selectedParagraph]);
 
@@ -170,6 +183,9 @@ export function useAiChat(
     setQaInput("");
     setQaLoading(true);
     setQaHistory(prev => [...prev, { question, answer: "" }]);
+    qaAbortRef.current?.abort();
+    const controller = new AbortController();
+    qaAbortRef.current = controller;
 
     try {
       const systemPrompt = "你是一位专业的文档分析助手。以下是文档的原文内容以及之前的AI解读。请根据用户的问题进行回答，用中文回复，简洁准确。";
@@ -189,6 +205,7 @@ export function useAiChat(
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify({ model: llmSettings.model, messages, temperature: 0.7, max_tokens: 2048, stream: true }),
+        signal: controller.signal,
       });
 
       if (!response.ok) throw new Error(`API 请求失败 (${response.status})`);
@@ -215,8 +232,10 @@ export function useAiChat(
         setQaHistory(prev => { const updated = [...prev]; updated[updated.length - 1] = { question, answer: content || "AI 返回了空内容" }; return updated; });
       }
     } catch (e) {
+      if (controller.signal.aborted) return;
       setQaHistory(prev => { const updated = [...prev]; updated[updated.length - 1] = { question, answer: `请求失败: ${String(e)}` }; return updated; });
     } finally {
+      if (qaAbortRef.current === controller) qaAbortRef.current = null;
       setQaLoading(false);
     }
   }, [qaInput, qaLoading, qaHistory, aiResult, llmSettings]);
@@ -242,8 +261,8 @@ export function useAiChat(
         setAiResult(`正在提取全文内容 (${page + 1}/${pdfPageCount} 页)...`);
         const result = await invoke<ExtractContentResponse>("get_pdf_paragraphs", { filePath: documentPath, pageIndex: page, scoreThreshold });
         if (fulltextCancelRef.current) { setAiResult("已取消全文提取"); return; }
-        const layoutResult = await invoke<DetectionResponse>("run_doclayout", { filePath: documentPath, scoreThreshold, pageIndex: page });
-        const textSegments = result.segments.filter(seg => !isSegmentGarbage(seg, layoutResult.boxes) && seg.text.trim());
+        if (result.layout_warning) setErrorMessage(result.layout_warning);
+        const textSegments = result.segments.filter(seg => !isSegmentGarbage(seg, result.boxes) && seg.text.trim());
         if (textSegments.length > 0) allTextParts.push(textSegments.map(s => s.text.trim()).join("\n"));
       }
       if (fulltextCancelRef.current) { setAiResult("已取消全文提取"); return; }
@@ -320,7 +339,7 @@ export function useAiChat(
         catch { nodes.push(<span key={key++} className="math-fallback">{`$${part.content}$`}</span>); }
       } else {
         const mdHtml = marked.parse(part.content, { async: false }) as string;
-        nodes.push(<span key={key++} dangerouslySetInnerHTML={{ __html: mdHtml }} />);
+        nodes.push(<span key={key++} dangerouslySetInnerHTML={{ __html: sanitizeHtml(mdHtml) }} />);
       }
     }
     return <div className="ai-markdown-content">{nodes}</div>;

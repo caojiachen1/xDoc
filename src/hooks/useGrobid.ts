@@ -16,7 +16,7 @@ export type GrobidStatus = "pending" | "parsing" | "done" | "error";
 
 export function useGrobid(
   documentPath: string,
-  _papersList: PaperInfo[],
+  papersList: PaperInfo[],
 ) {
   // ── Single-document parse state ──────────────────────────────────
   const [grobidLoading, setGrobidLoading] = useState(false);
@@ -27,9 +27,56 @@ export function useGrobid(
 
   // ── Batch parse state ────────────────────────────────────────────
   const [grobidStatusMap, setGrobidStatusMap] = useState<Record<string, GrobidStatus>>({});
+  const [hydrationTick, setHydrationTick] = useState(0);
   const grobidBatchRunningRef = useRef(false);
   const grobidBatchQueueRef = useRef<string[]>([]);
   const renamedPathsRef = useRef<Record<string, string>>({});
+
+  const resolveRenamedPath = (path: string): string => {
+    let resolved = path;
+    for (let i = 0; i < 8; i++) {
+      const next = renamedPathsRef.current[resolved];
+      if (!next || next === resolved) break;
+      resolved = next;
+    }
+    return resolved;
+  };
+
+  // ── Hydrate status icons from cached parses ──────────────────────
+  // Without this, every restart shows “—” for papers that already have a
+  // valid sidecar cache and then re-parses the whole library.
+  const statusHydratedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const pendingPaths = papersList
+      .filter(p => p.path.toLowerCase().endsWith(".pdf"))
+      .map(p => p.path)
+      .filter(p => !statusHydratedRef.current.has(p));
+    if (pendingPaths.length === 0) return;
+    pendingPaths.forEach(p => statusHydratedRef.current.add(p));
+    let cancelled = false;
+    invoke<boolean[]>("grobid_cache_status", { paths: pendingPaths })
+      .then((flags) => {
+        if (cancelled) return;
+        setGrobidStatusMap(prev => {
+          const next = { ...prev };
+          pendingPaths.forEach((p, i) => {
+            if (flags[i] && !next[p]) next[p] = "done";
+          });
+          return next;
+        });
+        // Let the batch scheduler know it can now decide what really needs
+        // parsing without starting the JVM for already-cached papers.
+        setHydrationTick(t => t + 1);
+      })
+      .catch((e) => {
+        // Allow a later papers update to retry instead of permanently
+        // treating these paths as hydrated.
+        pendingPaths.forEach(p => statusHydratedRef.current.delete(p));
+        setHydrationTick(t => t + 1);
+        console.warn("[Grobid] cache status check failed:", e);
+      });
+    return () => { cancelled = true; };
+  }, [papersList]);
 
   // ── Trigger Grobid parse for a single PDF ────────────────────────
   const triggerGrobidParse = useCallback((path: string, force: boolean = false) => {
@@ -40,15 +87,22 @@ export function useGrobid(
     setGrobidLoading(true);
     setGrobidError("");
     setGrobidDocument(null);
+    setGrobidStatusMap(prev => ({ ...prev, [path]: "parsing" }));
 
-    invoke<GrobidDocumentOutput>("grobid_parse_document", { filePath: path })
+    invoke<GrobidDocumentOutput>(
+      "grobid_parse_document",
+      force ? { filePath: path, force: true } : { filePath: path },
+    )
       .then((doc) => {
-        if (grobidCancelledRef.current) return;
+        setGrobidStatusMap(prev => ({ ...prev, [path]: "done" }));
+        // A different document may have been opened while this parse ran.
+        if (grobidCancelledRef.current || grobidParsedPathRef.current !== path) return;
         setGrobidDocument(doc);
         setGrobidLoading(false);
       })
       .catch((e) => {
-        if (grobidCancelledRef.current) return;
+        setGrobidStatusMap(prev => ({ ...prev, [path]: "error" }));
+        if (grobidCancelledRef.current || grobidParsedPathRef.current !== path) return;
         setGrobidError(String(e));
         setGrobidLoading(false);
       });
@@ -58,14 +112,20 @@ export function useGrobid(
   const triggerGrobidStructureOnly = useCallback(() => {
     const path = documentPath;
     if (!path) return;
+    grobidParsedPathRef.current = path;
     setGrobidLoading(true);
     setGrobidError("");
+    setGrobidStatusMap(prev => ({ ...prev, [path]: "parsing" }));
     invoke<GrobidDocumentOutput>("grobid_parse_document", { filePath: path, structureOnly: true })
       .then((doc) => {
+        setGrobidStatusMap(prev => ({ ...prev, [path]: "done" }));
+        if (grobidParsedPathRef.current !== path) return;
         setGrobidDocument(doc);
         setGrobidLoading(false);
       })
       .catch((e) => {
+        setGrobidStatusMap(prev => ({ ...prev, [path]: "error" }));
+        if (grobidParsedPathRef.current !== path) return;
         setGrobidError(String(e));
         setGrobidLoading(false);
       });
@@ -107,14 +167,15 @@ export function useGrobid(
     try {
       while (grobidBatchQueueRef.current.length > 0) {
         const path = grobidBatchQueueRef.current.shift()!;
-        setGrobidStatusMap(prev => ({ ...prev, [path]: "parsing" }));
+        const resolvedPath = resolveRenamedPath(path);
+        setGrobidStatusMap(prev => ({ ...prev, [resolvedPath]: "parsing" }));
         try {
           const result = await invoke<GrobidDocumentOutput>("grobid_parse_document", { filePath: path });
           crossValidate(path, result);
-          setGrobidStatusMap(prev => ({ ...prev, [path]: "done" }));
+          setGrobidStatusMap(prev => ({ ...prev, [resolveRenamedPath(path)]: "done" }));
         } catch (e) {
           console.error(`[Grobid batch] parse failed for ${path}:`, e);
-          setGrobidStatusMap(prev => ({ ...prev, [path]: "error" }));
+          setGrobidStatusMap(prev => ({ ...prev, [resolveRenamedPath(path)]: "error" }));
         }
       }
     } finally {
@@ -225,11 +286,15 @@ export function useGrobid(
   };
 
   // ── Start batch parsing ──────────────────────────────────────────
-  const startGrobidBatch = useCallback((papers: PaperInfo[], crossValidate: (path: string, doc: GrobidDocumentOutput) => void) => {
+  const startGrobidBatch = useCallback(async (papers: PaperInfo[], crossValidate: (path: string, doc: GrobidDocumentOutput) => void) => {
     const pdfPaths = papers
       .filter(p => p.path.toLowerCase().endsWith(".pdf"))
       .filter(p => !isCJKPaper(p))  // Skip CJK papers — OCR is authoritative
       .map(p => p.path);
+    // Wait for the cheap cache-status pass before deciding what to parse,
+    // otherwise startup batch-parses the whole library and launches the JVM
+    // even though every paper already has a fresh sidecar.
+    if (pdfPaths.some(p => !statusHydratedRef.current.has(p))) return;
     const newPaths = pdfPaths.filter(p =>
       !grobidBatchQueueRef.current.includes(p) &&
       grobidStatusMap[p] !== "done" &&
@@ -243,7 +308,19 @@ export function useGrobid(
       for (const p of newPaths) updated[p] = "pending";
       return updated;
     });
-    processGrobidBatch(crossValidate);
+    try {
+      // Only pay the JVM startup cost when there is actually something to
+      // parse; a fully cached library never launches the engine.
+      await invoke("grobid_ensure_ready");
+      processGrobidBatch(crossValidate);
+    } catch (e) {
+      console.error("[Grobid] engine init failed:", e);
+      setGrobidStatusMap(prev => {
+        const updated = { ...prev };
+        for (const p of newPaths) updated[p] = "error";
+        return updated;
+      });
+    }
   }, [grobidStatusMap, processGrobidBatch]);
 
   // ── Grobid event listener for async parse progress ───────────────
@@ -265,7 +342,24 @@ export function useGrobid(
     }>("grobid-parse-event", (event) => {
       if (cancelled) return;
       const { file_path: eventPath, status, result, error } = event.payload;
-      if (eventPath && eventPath !== documentPathRef.current) return;
+      // Follow rename chains so a parse that started before a rename still
+      // updates the status icon of the paper's new path.
+      let resolvedPath = eventPath;
+      if (eventPath) {
+        resolvedPath = resolveRenamedPath(eventPath);
+        const nextStatus: GrobidStatus | null =
+          status === "parsing" ? "parsing"
+          : status === "initializing" ? "pending"
+          : status === "completed" ? "done"
+          : status === "error" ? "error"
+          : null;
+        if (nextStatus) {
+          setGrobidStatusMap(prev => ({ ...prev, [resolvedPath!]: nextStatus }));
+        }
+      }
+      const isCurrentDocument =
+        !eventPath || eventPath === documentPathRef.current || resolvedPath === documentPathRef.current;
+      if (!isCurrentDocument) return;
       if (status === "initializing" || status === "parsing") {
         setGrobidLoading(true);
         setGrobidError("");
@@ -314,6 +408,7 @@ export function useGrobid(
     grobidDocument, setGrobidDocument,
     grobidError, setGrobidError,
     grobidStatusMap, setGrobidStatusMap,
+    hydrationTick,
     grobidParsedPathRef,
     grobidCancelledRef,
     grobidBatchRunningRef,

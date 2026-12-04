@@ -215,12 +215,19 @@ pub(crate) fn get_ocr_cache_text(
     ymin: f32,
     xmax: f32,
     ymax: f32,
+    ocr_state: State<'_, crate::commands::ocr::OcrState>,
     db: State<'_, SettingsDb>,
 ) -> Result<Option<String>, String> {
+    let model_id = ocr_state
+        .active_model_id
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "OCR model not initialized".to_string())?;
     let ixmin = xmin.round() as i32;
     let iymin = ymin.round() as i32;
     let ixmax = xmax.round() as i32;
     let iymax = ymax.round() as i32;
-    db.get_ocr_cache(&paper_id, page_index, ixmin, iymin, ixmax, iymax)
+    db.get_ocr_cache(&paper_id, page_index, ixmin, iymin, ixmax, iymax, &model_id)
         .map_err(|e| e.to_string())
 }

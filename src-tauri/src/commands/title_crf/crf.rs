@@ -402,8 +402,8 @@ mod tests {
 
     #[test]
     fn hex_float_roundtrip() {
-        assert!((parse_hex_float("0x1.0cfa7dc3b07ecp+0").unwrap() - 1.050686480552438).abs() < 1e-12);
-        assert!((parse_hex_float("0x1.ed0d5fc28acc2p-3").unwrap() - 0.24076213074698387).abs() < 1e-12);
+        assert!((parse_hex_float("0x1.0cfa7dc3b07ecp+0").unwrap() - 1.0506971934087188).abs() < 1e-12);
+        assert!((parse_hex_float("0x1.ed0d5fc28acc2p-3").unwrap() - 0.2407481652493058).abs() < 1e-12);
         assert_eq!(parse_hex_float("0x0p+0"), Some(0.0));
         assert_eq!(parse_hex_float("garbage"), None);
     }

@@ -167,6 +167,10 @@ pub struct OcrRegionResult {
 #[derive(Serialize, Clone)]
 struct OcrStreamToken {
     piece: String,
+    /// Correlates streamed pieces with the originating `run_ocr_region` call
+    /// so overlapping requests cannot interleave their output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -268,11 +272,14 @@ pub(crate) async fn run_ocr_region(
     ymax: f32,
     force_refresh: Option<bool>,
     paper_id: Option<String>,
+    request_id: Option<String>,
     state: State<'_, OcrState>,
     db: State<'_, SettingsDb>,
 ) -> Result<OcrRegionResult, String> {
+    let active_model_id = state.active_model_id.lock().unwrap().clone();
     let cache_key = format!(
-        "{}::{}_{}_{}_{}_{}",
+        "{}::{}::{}_{}_{}_{}_{}",
+        active_model_id.as_deref().unwrap_or("uninitialized"),
         file_path, page_index,
         xmin.round() as i32, ymin.round() as i32,
         xmax.round() as i32, ymax.round() as i32
@@ -282,13 +289,16 @@ pub(crate) async fn run_ocr_region(
         if let Some(cached_text) = state.ocr_cache.lock().unwrap().get(&cache_key) {
             return Ok(OcrRegionResult { text: cached_text.clone() });
         }
-        // Check persistent DB cache
-        if let Some(ref pid) = paper_id {
+        // Check persistent DB cache. Only a cache entry produced by the
+        // currently active model may be reused.
+        if let (Some(pid), Some(mid)) = (&paper_id, &active_model_id) {
             let ixmin = xmin.round() as i32;
             let iymin = ymin.round() as i32;
             let ixmax = xmax.round() as i32;
             let iymax = ymax.round() as i32;
-            if let Ok(Some(cached_text)) = db.get_ocr_cache(pid, page_index, ixmin, iymin, ixmax, iymax) {
+            if let Ok(Some(cached_text)) =
+                db.get_ocr_cache(pid, page_index, ixmin, iymin, ixmax, iymax, mid)
+            {
                 // Populate in-memory cache for faster subsequent lookups
                 state.ocr_cache.lock().unwrap().insert(cache_key, cached_text.clone());
                 return Ok(OcrRegionResult { text: cached_text });
@@ -326,8 +336,8 @@ pub(crate) async fn run_ocr_region(
     let cropped = image.crop_imm(cx.0, cx.1, crop_w, crop_h);
 
     let text = match engine {
-        OcrEngine::Gguf => run_gguf_ocr(&app, &state, &model_id, &model_root, &cropped)?,
-        OcrEngine::Ppocrv6 => run_ppocrv6_ocr(&app, &state, &model_id, &model_root, &cropped)?,
+        OcrEngine::Gguf => run_gguf_ocr(&app, &state, &model_id, &model_root, &cropped, request_id.as_deref())?,
+        OcrEngine::Ppocrv6 => run_ppocrv6_ocr(&app, &state, &model_id, &model_root, &cropped, request_id.as_deref())?,
     };
     let text = clean_special_tokens(&text);
 
@@ -340,8 +350,7 @@ pub(crate) async fn run_ocr_region(
         let iymin = ymin.round() as i32;
         let ixmax = xmax.round() as i32;
         let iymax = ymax.round() as i32;
-        let model_id_str = state.active_model_id.lock().unwrap().clone().unwrap_or_default();
-        let _ = db.set_ocr_cache(pid, page_index, ixmin, iymin, ixmax, iymax, &text, &model_id_str);
+        let _ = db.set_ocr_cache(pid, page_index, ixmin, iymin, ixmax, iymax, &text, &model_id);
     }
 
     Ok(OcrRegionResult { text })
@@ -353,6 +362,7 @@ fn run_gguf_ocr(
     model_id: &str,
     model_root: &PathBuf,
     cropped: &image::DynamicImage,
+    request_id: Option<&str>,
 ) -> Result<String, String> {
     let model_cfg = ocr_models::find_gguf_model(model_id)
         .ok_or_else(|| format!("Unknown GGUF model: {}", model_id))?;
@@ -384,9 +394,16 @@ fn run_gguf_ocr(
             }
         };
         let app_ref = app;
+        let req_id = request_id.map(|s| s.to_string());
         let result = backend
             .infer_streaming(model_root, model_cfg, &temp_path, &mut |piece: &str| {
-                let _ = app_ref.emit("ocr-stream-token", OcrStreamToken { piece: piece.to_string() });
+                let _ = app_ref.emit(
+                    "ocr-stream-token",
+                    OcrStreamToken {
+                        piece: piece.to_string(),
+                        request_id: req_id.clone(),
+                    },
+                );
             })
             .map(|r| r.text)
             .map_err(|e| format!("OCR inference failed: {e}"));
@@ -404,6 +421,7 @@ fn run_ppocrv6_ocr(
     model_id: &str,
     model_root: &PathBuf,
     cropped: &image::DynamicImage,
+    request_id: Option<&str>,
 ) -> Result<String, String> {
     let model_info = ocr_models::find_ppocrv6_model_by_id(model_id)
         .ok_or_else(|| format!("Unknown PPOCRv6 model: {}", model_id))?;
@@ -425,9 +443,16 @@ fn run_ppocrv6_ocr(
         let mut guard = guard;
         let backend = guard.as_mut().ok_or("PPOCRv6 backend not initialized")?;
         let app_ref = app;
+        let req_id = request_id.map(|s| s.to_string());
         backend
             .infer_text(model_root, model_info, cropped, &mut |chunk: &str| {
-                let _ = app_ref.emit("ocr-stream-token", OcrStreamToken { piece: chunk.to_string() });
+                let _ = app_ref.emit(
+                    "ocr-stream-token",
+                    OcrStreamToken {
+                        piece: chunk.to_string(),
+                        request_id: req_id.clone(),
+                    },
+                );
             })
             .map_err(|e| format!("PPOCRv6 inference failed: {e}"))?
     };
@@ -590,7 +615,7 @@ pub(crate) async fn convert_pdf_document(
                     let app_ref = &app;
                     backend
                         .infer_streaming(&model_root, model_cfg, &temp_path, &mut |piece: &str| {
-                            let _ = app_ref.emit("ocr-convert-token", OcrStreamToken { piece: piece.to_string() });
+                            let _ = app_ref.emit("ocr-convert-token", OcrStreamToken { piece: piece.to_string(), request_id: None });
                         })
                         .map(|r| r.text)
                         .map_err(|e| format!("OCR 识别失败: {e}"))

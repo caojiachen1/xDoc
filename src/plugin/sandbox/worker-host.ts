@@ -266,13 +266,9 @@ function handleUIRegistration(
         iframe.style.cssText = "width:100%;height:100%;border:none;border-radius:inherit";
         iframe.sandbox.add("allow-scripts");
         container.appendChild(iframe);
-        // Write HTML content into the iframe
-        const doc = iframe.contentDocument;
-        if (doc) {
-          doc.open();
-          doc.write(config.html!);
-          doc.close();
-        }
+        // Sandboxed frames have an opaque origin, so contentDocument is not
+        // reachable; srcdoc is the only reliable way to seed the document.
+        iframe.srcdoc = config.html!;
         return () => {
           container.removeChild(iframe);
         };

@@ -103,8 +103,9 @@ export function useOcr(
         }
         // Cache miss — run OCR with streaming
         let rawBuffer = "";
-        const unlistenPromise = listen<{ piece: string }>("ocr-stream-token", (event) => {
-          if (!cancelled) {
+        const requestId = crypto.randomUUID();
+        const unlistenPromise = listen<{ piece: string; request_id?: string }>("ocr-stream-token", (event) => {
+          if (!cancelled && event.payload.request_id === requestId) {
             rawBuffer += event.payload.piece;
             setOcrText(cleanSpecialTokens(stripThinkBlocks(rawBuffer)));
           }
@@ -118,6 +119,7 @@ export function useOcr(
           xmax: selectedParagraph.xmax,
           ymax: selectedParagraph.ymax,
           paperId: paperId ?? null,
+          requestId,
         })
           .then((result) => { if (!cancelled) setOcrText(cleanSpecialTokens(stripThinkBlocks(result.text))); })
           .catch((e) => { if (!cancelled) setOcrError(`OCR 识别失败: ${String(e)}`); })
@@ -143,7 +145,8 @@ export function useOcr(
     let cancelled = false;
     if (!selectedParagraph?.text) { setSplitParagraphWords([]); return; }
     const rawText = selectedParagraph.text.replace(/[\r\n]+/g, "");
-    invoke<string[]>("split_sentences", { text: rawText, language: "en" })
+    const language = /[\u4e00-\u9fff]/.test(rawText) ? "zh" : "en";
+    invoke<string[]>("split_sentences", { text: rawText, language })
       .then((sentences) => {
         if (cancelled) return;
         const formattedText = sentences.join("\n");
@@ -175,7 +178,8 @@ export function useOcr(
     let cancelled = false;
     if (!ocrText) { setSplitOcrText(""); return; }
     const rawText = ocrText.replace(/[\r\n]+/g, "");
-    invoke<string[]>("split_sentences", { text: rawText, language: "en" })
+    const language = /[\u4e00-\u9fff]/.test(rawText) ? "zh" : "en";
+    invoke<string[]>("split_sentences", { text: rawText, language })
       .then((sentences) => { if (!cancelled) setSplitOcrText(sentences.join("\n")); })
       .catch(() => { if (!cancelled) setSplitOcrText(rawText); });
     return () => { cancelled = true; };
@@ -196,8 +200,9 @@ export function useOcr(
     setOcrText("");
 
     let rawBuffer = "";
-    const unlistenPromise = listen<{ piece: string }>("ocr-stream-token", (event) => {
-      if (!cancelled) {
+    const requestId = crypto.randomUUID();
+    const unlistenPromise = listen<{ piece: string; request_id?: string }>("ocr-stream-token", (event) => {
+      if (!cancelled && event.payload.request_id === requestId) {
         rawBuffer += event.payload.piece;
         setOcrText(cleanSpecialTokens(stripThinkBlocks(rawBuffer)));
       }
@@ -212,6 +217,7 @@ export function useOcr(
       ymax: para.ymax,
       paperId: paperId ?? null,
       forceRefresh: true,
+      requestId,
     })
       .then((result) => { if (!cancelled) setOcrText(cleanSpecialTokens(stripThinkBlocks(result.text))); })
       .catch((e) => { if (!cancelled) setOcrError(`OCR 识别失败: ${String(e)}`); })

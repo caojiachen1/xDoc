@@ -47,6 +47,28 @@ impl Lexicons {
         self.first.contains(s) || self.last.contains(s)
     }
 
+    pub(crate) fn is_first_name(&self, s: &str) -> bool {
+        let s = s.trim_matches(|c: char| !c.is_alphabetic()).to_lowercase();
+        if s.is_empty() {
+            return false;
+        }
+        if self.first.contains(&s) {
+            return true;
+        }
+        s.split('-').next().map(|p| self.first.contains(p)).unwrap_or(false)
+    }
+
+    pub(crate) fn is_last_name(&self, s: &str) -> bool {
+        let s = s.trim_matches(|c: char| !c.is_alphabetic()).to_lowercase();
+        if s.is_empty() {
+            return false;
+        }
+        if self.last.contains(&s) {
+            return true;
+        }
+        s.split('-').last().map(|p| self.last.contains(p)).unwrap_or(false)
+    }
+
 }
 
 fn load_first_field_from_bytes(bytes: &[u8], set: &mut HashSet<String>, sep: char) {

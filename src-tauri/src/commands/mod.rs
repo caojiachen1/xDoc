@@ -11,6 +11,7 @@
 
 pub(crate) mod assets;
 pub(crate) mod grobid;
+pub(crate) mod grobid_rust;
 pub(crate) mod misc;
 pub(crate) mod model;
 pub(crate) mod ocr;
@@ -27,7 +28,10 @@ use std::{
     env,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use async_trait::async_trait;
@@ -97,6 +101,13 @@ pub struct ExtractContentResponse {
     pub page_index: u32,
     pub page_count: u32,
     pub segments: Vec<TextSegment>,
+    /// Layout boxes for this page (empty when layout detection failed).
+    pub boxes: Vec<LayoutBox>,
+    /// Set when layout detection failed and the response fell back to
+    /// text-only paragraphs. The UI can surface this instead of silently
+    /// showing a page without boxes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout_warning: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -225,12 +236,29 @@ pub(crate) fn make_cache_key(
     threshold: f32,
     engine: LayoutEngine,
 ) -> String {
+    // Include the file fingerprint so replacing a PDF in place invalidates
+    // cached boxes and previews instead of serving content from the old file.
+    let (len, modified) = std::fs::metadata(file_path)
+        .map(|m| {
+            let len = m.len();
+            let modified = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            (len, modified)
+        })
+        .unwrap_or((0, 0));
+
     format!(
-        "{}::{}::{}::{}",
+        "{}::{}::{}::{}::{}::{}",
         file_path,
         page_index,
         threshold_cache_key(threshold),
-        engine.as_str()
+        engine.as_str(),
+        len,
+        modified
     )
 }
 
@@ -283,6 +311,57 @@ pub(crate) fn collect_pdfium_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+/// Process-wide mutual exclusion for PDFium.
+///
+/// PDFium keeps global state (font cache, allocator, codec registry) and is not
+/// thread-safe. The app renders pages from several commands and background
+/// prefetch threads, so every binding must be serialized. An atomic-based lock
+/// is used instead of `MutexGuard` so the guard stays `Send` and can be held
+/// across `async` command bodies.
+static PDFIUM_IN_USE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct PdfiumGuard;
+
+impl Drop for PdfiumGuard {
+    fn drop(&mut self) {
+        PDFIUM_IN_USE.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn lock_pdfium() -> PdfiumGuard {
+    let mut spins = 0u32;
+    while PDFIUM_IN_USE
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        if spins < 500 {
+            std::hint::spin_loop();
+            spins += 1;
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    PdfiumGuard
+}
+
+/// Evict arbitrary entries once a cache exceeds `max`, never touching `keep`.
+/// Used to bound the full-page image caches, which otherwise grow with the
+/// number of pages visited.
+pub(crate) fn trim_cache<K, V>(map: &mut HashMap<K, V>, max: usize, keep: &K)
+where
+    K: Clone + Eq + std::hash::Hash,
+{
+    while map.len() > max {
+        let victim = map.keys().find(|k| *k != keep).cloned();
+        match victim {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
 pub(crate) fn bind_pdfium_with_candidates() -> Result<Box<dyn PdfiumLibraryBindings>, String> {
     let candidates = collect_pdfium_candidates();
     let existing: Vec<PathBuf> = candidates.into_iter().filter(|p| p.exists()).collect();
@@ -312,6 +391,7 @@ pub(crate) fn render_pdf_page(
     path: &Path,
     requested_page_index: u32,
 ) -> Result<(DynamicImage, u32, u32), String> {
+    let _pdfium_guard = crate::commands::lock_pdfium();
     let bindings = bind_pdfium_with_candidates()?;
 
     let pdfium = Pdfium::new(bindings);

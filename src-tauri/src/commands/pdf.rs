@@ -14,7 +14,7 @@ use tauri::State;
 
 use super::{
     bind_pdfium_with_candidates, image_to_data_url, load_document_as_image,
-    make_cache_key, make_prefetch_task_key, render_pdf_page, CachedInference,
+    make_cache_key, make_prefetch_task_key, render_pdf_page, trim_cache, CachedInference,
     ExtractContentResponse, LayoutBox, LayoutEngine, ModelState, TextSegment,
 };
 use super::model::{infer_layout_boxes_ctx, infer_with_engine};
@@ -187,6 +187,7 @@ fn extract_font_segments_from_page(
 }
 
 fn extract_raw_text_segments(path: &Path, page_index: u32) -> Result<Vec<TextSegment>, String> {
+    let _pdfium_guard = crate::commands::lock_pdfium();
     let bindings = bind_pdfium_with_candidates()?;
     let pdfium = Pdfium::new(bindings);
 
@@ -527,8 +528,17 @@ pub(crate) fn spawn_prefetch_for_pdf(
 
     let handle = tokio::runtime::Handle::current();
     thread::spawn(move || {
+        // Prefetch only a small window around the current page. Scanning every
+        // page of a 500-page PDF pins CPU/GPU for minutes and floods the
+        // caches with full-page PNG data URLs.
+        const AHEAD: u32 = 3;
+        const BEHIND: u32 = 1;
         let mut page_order: Vec<u32> = (0..page_count)
             .filter(|&p| p != requested_page)
+            .filter(|&p| {
+                (p >= requested_page && p - requested_page <= AHEAD)
+                    || (p < requested_page && requested_page - p <= BEHIND)
+            })
             .collect();
         page_order.sort_by_key(|&p| {
             if p >= requested_page {
@@ -583,6 +593,7 @@ pub(crate) fn spawn_prefetch_for_pdf(
             {
                 let mut cache = inference_cache.lock().unwrap();
                 cache.insert(cache_key.clone(), entry);
+                trim_cache(&mut cache, 96, &cache_key);
             }
 
             if let Some(ref pdu) = preview_data_url {
@@ -595,11 +606,12 @@ pub(crate) fn spawn_prefetch_for_pdf(
                         page_index: p,
                         page_count: page_count_local,
                         segments,
+                        boxes: boxes.clone(),
+                        layout_warning: None,
                     };
-                    response_cache
-                        .lock()
-                        .unwrap()
-                        .insert(cache_key, full_response);
+                    let mut full_cache = response_cache.lock().unwrap();
+                    full_cache.insert(cache_key.clone(), full_response);
+                    trim_cache(&mut full_cache, 96, &cache_key);
                 }
             }
         }
@@ -664,6 +676,7 @@ pub(crate) async fn get_pdf_paragraphs(
         cache.get(&cache_key).map(|e| e.boxes.clone())
     };
 
+    let mut layout_warning: Option<String> = None;
     let layout_boxes = if let Some(boxes) = cached_boxes {
         Some(boxes)
     } else {
@@ -687,14 +700,19 @@ pub(crate) async fn get_pdf_paragraphs(
                     page_count,
                     preview_data_url: Some(preview_data_url.clone()),
                 };
-                state
-                    .inference_cache
-                    .lock()
-                    .unwrap()
-                    .insert(cache_key.clone(), entry);
+                let mut cache = state.inference_cache.lock().unwrap();
+                cache.insert(cache_key.clone(), entry);
+                trim_cache(&mut cache, 96, &cache_key);
                 Some(boxes)
             }
-            Err(_) => None,
+            Err(e) => {
+                eprintln!(
+                    "[pdf] layout inference failed on page {}: {e}",
+                    actual_page_index
+                );
+                layout_warning = Some(format!("版面分析失败: {e}"));
+                None
+            }
         }
     };
 
@@ -727,13 +745,15 @@ pub(crate) async fn get_pdf_paragraphs(
         page_index: actual_page_index,
         page_count,
         segments,
+        boxes: layout_boxes.clone().unwrap_or_default(),
+        layout_warning,
     };
 
-    state
-        .response_cache
-        .lock()
-        .unwrap()
-        .insert(cache_key, response.clone());
+    {
+        let mut cache = state.response_cache.lock().unwrap();
+        cache.insert(cache_key.clone(), response.clone());
+        trim_cache(&mut cache, 96, &cache_key);
+    }
 
     Ok(response)
 }
@@ -760,6 +780,8 @@ pub(crate) async fn get_pdf_text(
         page_index: actual_page_index,
         page_count,
         segments,
+        boxes: Vec::new(),
+        layout_warning: None,
     })
 }
 
@@ -821,12 +843,15 @@ pub(crate) async fn prefetch_document(
 #[tauri::command]
 pub(crate) async fn render_pdf_thumbnails(
     file_path: String,
+    start_page: Option<u32>,
+    count: Option<u32>,
 ) -> Result<PdfThumbnailsResponse, String> {
     let path = Path::new(&file_path);
     if !path.exists() {
         return Err("File not found".to_string());
     }
 
+    let _pdfium_guard = crate::commands::lock_pdfium();
     let bindings = bind_pdfium_with_candidates()?;
     let pdfium = Pdfium::new(bindings);
     let document = pdfium
@@ -834,9 +859,15 @@ pub(crate) async fn render_pdf_thumbnails(
         .map_err(|e| format!("Failed to open PDF: {e}"))?;
 
     let page_count = document.pages().len() as u32;
-    let mut thumbnails = Vec::with_capacity(page_count as usize);
+    // Thumbnails are rendered lazily in small batches; rendering every page of
+    // a long document at once blocks the command and produces a huge payload.
+    const MAX_BATCH: u32 = 50;
+    let start = start_page.unwrap_or(0).min(page_count);
+    let batch = count.unwrap_or(24).clamp(1, MAX_BATCH);
+    let end = (start + batch).min(page_count);
+    let mut thumbnails = Vec::with_capacity((end - start) as usize);
 
-    for i in 0..page_count {
+    for i in start..end {
         let page = document
             .pages()
             .get(i as u16)
@@ -869,6 +900,7 @@ pub(crate) async fn extract_pdf_outline(
         return Err("File not found".to_string());
     }
 
+    let _pdfium_guard = crate::commands::lock_pdfium();
     let bindings = bind_pdfium_with_candidates()?;
     let pdfium = Pdfium::new(bindings);
     let document = pdfium
@@ -940,6 +972,7 @@ pub(crate) async fn extract_first_page_metadata(
 
         log("binding pdfium...");
         let (segments, page_width, page_height, full_text) = {
+            let _pdfium_guard = crate::commands::lock_pdfium();
             let bindings = bind_pdfium_with_candidates()?;
             let pdfium = Pdfium::new(bindings);
             log("loading PDF document...");
@@ -1464,13 +1497,30 @@ pub(crate) async fn extract_first_page_metadata(
 
 #[tauri::command]
 pub(crate) async fn read_file_base64(file_path: String) -> Result<String, String> {
-    let path = Path::new(&file_path);
-    if !path.exists() {
-        return Err(format!("File not found: {}", file_path));
+    /// Upper bound for files that are sent to the AI provider as base64.
+    /// Larger files are almost always a mistake and would freeze the app.
+    const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+
+    let meta = std::fs::metadata(&file_path)
+        .map_err(|e| format!("Failed to stat file: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("Not a file: {file_path}"));
     }
-    let bytes =
-        std::fs::read(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    if meta.len() > MAX_INPUT_BYTES {
+        return Err(format!(
+            "File is too large to attach ({:.1} MB, limit {} MB)",
+            meta.len() as f64 / (1024.0 * 1024.0),
+            MAX_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = std::fs::read(&file_path)
+            .map_err(|e| format!("Failed to read file: {e}"))?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1483,11 +1533,23 @@ pub(crate) async fn export_annotated_pdf(
     if !src.exists() {
         return Err("Source PDF not found".to_string());
     }
+    let out = Path::new(&output_path);
+    if out == src {
+        return Err("Output path must differ from the source file".to_string());
+    }
+    if !out
+        .extension()
+        .map(|ext| ext.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false)
+    {
+        return Err("Output file must be a .pdf".to_string());
+    }
 
     let sp = source_path.clone();
     let op = output_path.clone();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let _pdfium_guard = crate::commands::lock_pdfium();
         let bindings = bind_pdfium_with_candidates()?;
         let pdfium = Pdfium::new(bindings);
 
@@ -1654,6 +1716,7 @@ pub fn extract_pdf_images(
         return Err("File not found".to_string());
     }
 
+    let _pdfium_guard = crate::commands::lock_pdfium();
     let bindings = bind_pdfium_with_candidates()?;
     let pdfium = Pdfium::new(bindings);
     let document = pdfium

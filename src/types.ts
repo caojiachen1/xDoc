@@ -43,6 +43,8 @@ export interface ExtractContentResponse {
   page_index: number;
   page_count: number;
   segments: TextSegment[];
+  boxes: LayoutBox[];
+  layout_warning?: string;
 }
 
 // ── Grobid ──────────────────────────────────────────────────────────────────

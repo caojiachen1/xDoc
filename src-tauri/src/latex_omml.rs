@@ -12,7 +12,7 @@
 /// Convert a LaTeX math string into an `<m:oMath>` OMML fragment.
 pub fn latex_to_omml(latex: &str) -> String {
     let tokens = tokenize(latex);
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser { tokens, pos: 0, depth: 0 };
     let node = parser.parse_row(false);
     let mut out = String::from("<m:oMath>");
     serialize(&node, &mut out);
@@ -126,7 +126,12 @@ enum Node {
 struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
+
+/// Hard cap on brace nesting. Real formulas never approach this; the limit
+/// only prevents stack overflow from pathological OCR output.
+const MAX_PARSE_DEPTH: usize = 64;
 
 impl Parser {
     fn peek(&self) -> Option<&Tok> {
@@ -144,6 +149,12 @@ impl Parser {
     /// Parse a sequence of atoms until end or a closing brace (consumed by
     /// caller when `stop_on_brace` is true).
     fn parse_row(&mut self, stop_on_brace: bool) -> Node {
+        if self.depth >= MAX_PARSE_DEPTH {
+            // Degenerate nesting: emit what we have and stop consuming.
+            self.pos = self.tokens.len();
+            return Node::Empty;
+        }
+        self.depth += 1;
         let mut items: Vec<Node> = Vec::new();
         while let Some(tok) = self.peek() {
             match tok {
@@ -161,6 +172,7 @@ impl Parser {
                 }
             }
         }
+        self.depth -= 1;
         coalesce(items)
     }
 

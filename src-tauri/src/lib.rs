@@ -1,5 +1,4 @@
-use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[allow(dead_code)]
 mod gguf_ocr;
@@ -15,6 +14,24 @@ mod latex_omml;
 mod commands;
 pub mod ppdl_ffi;
 pub mod v4;
+
+pub use commands::grobid::grobid_worker_main;
+
+/// CLI/oracle helper: parse one PDF with the native Rust engine.
+pub fn rust_parse_document_json(path: &str) -> Result<String, String> {
+    let doc = commands::grobid_rust::parse_document(std::path::Path::new(path))?;
+    serde_json::to_string_pretty(&doc).map_err(|e| format!("serialize native parse: {e}"))
+}
+
+/// Diagnostic helper: line stream seen by the native layout engine.
+pub fn rust_dump_lines_json(path: &str) -> Result<String, String> {
+    commands::grobid_rust::debug_lines_json(std::path::Path::new(path))
+}
+
+/// CLI/oracle helper: parse PDFs with the JVM for comparison only.
+pub fn grobid_oracle_documents_json(paths: &[String]) -> Result<String, String> {
+    commands::grobid::grobid_oracle_documents_json(paths)
+}
 
 use commands::{
     grobid::GrobidEngineState,
@@ -50,70 +67,23 @@ pub fn run() {
         unsafe { SetDllDirectoryW(wide.as_ptr()); }
     }
 
-    // Open (or create) the settings DB.
-    let settings_db = match SettingsDb::open() {
-        Ok(db) => {
-            eprintln!("[init] settings db resolved to: {}", db.path.display());
-            db
-        }
-        Err(e) => {
-            eprintln!("[init] failed to open C:\\xDoc\\settings.db ({e}); falling back to exe dir");
-            let fallback_dir = env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-                .unwrap_or_else(|| PathBuf::from("."));
-            std::fs::create_dir_all(&fallback_dir).ok();
-            let path = fallback_dir.join("settings.db");
-            let conn = rusqlite::Connection::open(&path)
-                .expect("failed to open fallback settings.db");
-            conn.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous  = NORMAL;",
-            )
-            .ok();
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS settings (
-                    key   TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                 )",
-                [],
-            )
-            .ok();
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS journal_rankings (
-                    journal_norm TEXT PRIMARY KEY,
-                    journal      TEXT NOT NULL,
-                    zone         INTEGER NOT NULL,
-                    is_top       INTEGER NOT NULL DEFAULT 0,
-                    is_oa        INTEGER NOT NULL DEFAULT 0
-                 )",
-                [],
-            )
-            .ok();
-            SettingsDb {
-                conn: parking_lot::Mutex::new(conn),
-                path,
-            }
-        }
-    };
+    // Open (or create) the settings DB. The database layer handles fallback
+    // locations and always initialises the complete schema.
+    let settings_db = SettingsDb::open().expect("failed to open settings database");
+    eprintln!("[init] settings db resolved to: {}", settings_db.path.display());
 
     // Initialize journal rankings table from embedded data
     if let Err(e) = settings_db.init_journal_rankings() {
         eprintln!("[init] failed to init journal rankings: {e}");
     }
 
-    // Initialize plugin system
-    let plugin_data_dir = {
-        let base = if Path::new("C:\\xDoc").exists() {
-            PathBuf::from("C:\\xDoc")
-        } else {
-            env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-                .unwrap_or_else(|| PathBuf::from("."))
-        };
-        base
-    };
+    // Initialize plugin system next to the database so both live in the same
+    // writable, per-user location.
+    let plugin_data_dir = settings_db
+        .path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
     let plugin_state = PluginState::new(&plugin_data_dir);
     let discovered = plugin_state.scan_plugins();
     eprintln!("[init] plugin system initialized: {} plugin(s) found", discovered.len());
@@ -140,6 +110,7 @@ pub fn run() {
             error_msg: std::sync::Arc::new(std::sync::Mutex::new(None)),
             cached_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             init_done: std::sync::Arc::new(std::sync::Condvar::new()),
+            worker: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
         .manage(settings_db)
         .manage(plugin_state)
@@ -196,6 +167,7 @@ pub fn run() {
             commands::paper::paper_delete,
             commands::paper::paper_get_managed_dir,
             commands::paper::paper_file_size,
+            commands::paper::paper_file_sizes,
             commands::paper::paper_rename,
             commands::paper::paper_extract_title_fast,
             // Grobid
@@ -203,6 +175,7 @@ pub fn run() {
             commands::grobid::grobid_parse_document,
             commands::grobid::grobid_batch_parse,
             commands::grobid::grobid_save_ref_enrichment,
+            commands::grobid::grobid_cache_status,
             commands::grobid::grobid_clear_cache,
             // Grobid assets
             commands::assets::check_grobid_assets_exists,

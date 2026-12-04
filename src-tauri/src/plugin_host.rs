@@ -4,13 +4,68 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use tauri::{AppHandle, Emitter, State};
 
 use crate::pptx_gen::SlideData;
 use crate::settings_db::{PaperRecord, SettingsDb};
 use pdfium_render::prelude::*;
+
+/// Plugins that are compiled into the frontend bundle. Only these IDs may be
+/// registered as builtin from the webview; otherwise any page script could
+/// grant itself unrestricted file access.
+const BUILTIN_PLUGIN_IDS: &[&str] = &["ppt-generator"];
+/// Internal pseudo-plugin used by the plugin manager for its own storage.
+const INTERNAL_PLUGIN_IDS: &[&str] = &["__plugin_manager__"];
+
+fn validate_plugin_id(plugin_id: &str) -> Result<(), String> {
+    if plugin_id.is_empty() || plugin_id.len() > 64 {
+        return Err("Invalid plugin id".to_string());
+    }
+    if plugin_id.contains("..") || plugin_id.starts_with('.') {
+        return Err("Invalid plugin id".to_string());
+    }
+    if !plugin_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return Err("Invalid plugin id".to_string());
+    }
+    Ok(())
+}
+
+/// Join a caller-supplied relative path onto a trusted base directory,
+/// rejecting absolute paths, parent traversal and Windows path prefixes.
+fn safe_join(base: &Path, relative: &str) -> Result<PathBuf, String> {
+    let rel = Path::new(relative);
+    if rel.is_absolute() {
+        return Err("Absolute paths are not allowed".to_string());
+    }
+    let mut out = base.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            _ => return Err("Path traversal is not allowed".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+fn ensure_within(base: &Path, target: &Path) -> Result<(), String> {
+    let base = base
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve plugin directory: {e}"))?;
+    let target = target
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve target path: {e}"))?;
+    if target.starts_with(&base) {
+        Ok(())
+    } else {
+        Err("Path escapes plugin directory".to_string())
+    }
+}
 
 // ── Permission check helper ─────────────────────────────────────
 
@@ -20,10 +75,10 @@ fn require_permission(
     plugin_id: &str,
     permission: &str,
 ) -> std::result::Result<(), String> {
-    // Builtin plugins (those whose id is registered as builtin) bypass permission checks
-    // since they ship with the app. External plugins are strictly enforced.
-    // System-internal pluginIds (prefixed with __) also bypass checks.
-    if state.is_builtin(plugin_id) || plugin_id.starts_with("__") {
+    validate_plugin_id(plugin_id)?;
+    // Builtin plugins ship with the app; the internal manager plugin handles
+    // its own storage. External plugins are strictly enforced.
+    if state.is_builtin(plugin_id) || INTERNAL_PLUGIN_IDS.contains(&plugin_id) {
         return Ok(());
     }
     if !state.has_permission(plugin_id, permission) {
@@ -150,12 +205,17 @@ impl PluginState {
             .unwrap_or(false)
     }
 
-    /// Mark a plugin ID as builtin (called from frontend)
-    pub fn register_builtin(&self, plugin_id: &str) {
+    /// Mark a plugin ID as builtin (called from frontend).
+    /// Only IDs shipped with the frontend bundle are accepted.
+    pub fn register_builtin(&self, plugin_id: &str) -> Result<()> {
+        if !BUILTIN_PLUGIN_IDS.contains(&plugin_id) {
+            return Err(anyhow::anyhow!("Unknown builtin plugin id"));
+        }
         let mut ids = self.builtins.ids.lock();
         if !ids.contains(&plugin_id.to_string()) {
             ids.push(plugin_id.to_string());
         }
+        Ok(())
     }
 
     /// Check if a plugin is builtin
@@ -165,12 +225,14 @@ impl PluginState {
 
     /// Read plugin entry file content (for frontend dynamic loading)
     pub fn read_entry(&self, plugin_id: &str, entry_path: &str) -> Result<String, String> {
+        validate_plugin_id(plugin_id)?;
         let plugin_dir = self.plugins_dir.join(plugin_id);
-        let full_path = plugin_dir.join(entry_path);
+        let full_path = safe_join(&plugin_dir, entry_path)?;
 
         if !full_path.exists() {
             return Err(format!("Entry file not found: {}", full_path.display()));
         }
+        ensure_within(&plugin_dir, &full_path)?;
 
         fs::read_to_string(&full_path)
             .map_err(|e| format!("Failed to read entry: {e}"))
@@ -224,8 +286,9 @@ pub fn plugin_register_builtin(
     plugin_id: String,
     state: State<'_, PluginState>,
 ) -> Result<(), String> {
-    state.register_builtin(&plugin_id);
-    Ok(())
+    state
+        .register_builtin(&plugin_id)
+        .map_err(|e| e.to_string())
 }
 
 // ── PDF APIs (permission-checked) ─────────────────────────────
@@ -278,6 +341,7 @@ pub async fn plugin_pdf_page_count(
         return Err("File not found".to_string());
     }
     tauri::async_runtime::spawn_blocking(move || -> Result<u32, String> {
+        let _pdfium_guard = crate::commands::lock_pdfium();
         let bindings = crate::commands::bind_pdfium_with_candidates()?;
         let pdfium = Pdfium::new(bindings);
         let document = pdfium
@@ -303,6 +367,7 @@ pub async fn plugin_pdf_page_text(
         return Err("File not found".to_string());
     }
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let _pdfium_guard = crate::commands::lock_pdfium();
         let bindings = crate::commands::bind_pdfium_with_candidates()?;
         let pdfium = Pdfium::new(bindings);
         let document = pdfium
@@ -340,6 +405,7 @@ pub async fn plugin_pdf_outline(
         return Err("File not found".to_string());
     }
     tauri::async_runtime::spawn_blocking(move || -> Result<Vec<PluginPdfOutlineItem>, String> {
+        let _pdfium_guard = crate::commands::lock_pdfium();
         let bindings = crate::commands::bind_pdfium_with_candidates()?;
         let pdfium = Pdfium::new(bindings);
         let document = pdfium
@@ -400,6 +466,7 @@ pub async fn plugin_pdf_search(
     let q = if cs { query.clone() } else { query.to_lowercase() };
 
     tauri::async_runtime::spawn_blocking(move || -> Result<Vec<PluginPdfSearchResult>, String> {
+        let _pdfium_guard = crate::commands::lock_pdfium();
         let bindings = crate::commands::bind_pdfium_with_candidates()?;
         let pdfium = Pdfium::new(bindings);
         let document = pdfium
@@ -460,6 +527,7 @@ pub async fn plugin_pdf_info(
     let file_size = fs::metadata(&path_buf).ok().map(|m| m.len());
 
     tauri::async_runtime::spawn_blocking(move || -> Result<PluginPdfInfo, String> {
+        let _pdfium_guard = crate::commands::lock_pdfium();
         let bindings = crate::commands::bind_pdfium_with_candidates()?;
         let pdfium = Pdfium::new(bindings);
         let document = pdfium
@@ -548,6 +616,7 @@ pub async fn plugin_extract_first_page_metadata(
         return Err("File not found".to_string());
     }
     tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let _pdfium_guard = crate::commands::lock_pdfium();
         let bindings = crate::commands::bind_pdfium_with_candidates()?;
         let pdfium = Pdfium::new(bindings);
         let document = pdfium
@@ -802,7 +871,11 @@ pub fn plugin_write_file(
     let plugin_dir = state.plugins_dir.join(&plugin_id);
     let data_dir = plugin_dir.join("data");
     fs::create_dir_all(&data_dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
-    let target = data_dir.join(&filename);
+    let target = safe_join(&data_dir, &filename)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {e}"))?;
+        ensure_within(&data_dir, parent)?;
+    }
     fs::write(&target, content.as_bytes()).map_err(|e| format!("Failed to write file: {e}"))?;
     Ok(target.to_string_lossy().to_string())
 }
@@ -815,10 +888,12 @@ pub fn plugin_read_file(
     state: State<'_, PluginState>,
 ) -> Result<String, String> {
     require_permission(&state, &plugin_id, "file:read")?;
-    let target = state.plugins_dir.join(&plugin_id).join("data").join(&filename);
+    let data_dir = state.plugins_dir.join(&plugin_id).join("data");
+    let target = safe_join(&data_dir, &filename)?;
     if !target.exists() {
         return Err(format!("File not found: {}", filename));
     }
+    ensure_within(&data_dir, &target)?;
     fs::read_to_string(&target).map_err(|e| format!("Failed to read file: {e}"))
 }
 
@@ -831,6 +906,9 @@ pub async fn plugin_install_from_zip(
     state: State<'_, PluginState>,
 ) -> Result<String, String> {
     use std::io::Read;
+
+    const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
     let zip_bytes = fs::read(&zip_path)
         .map_err(|e| format!("Failed to read zip file: {e}"))?;
@@ -853,46 +931,94 @@ pub async fn plugin_install_from_zip(
         }
     }
 
-    let install_name = plugin_dir_name.unwrap_or_else(|| {
+    let raw_name = plugin_dir_name.unwrap_or_else(|| {
         Path::new(&zip_path)
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "unknown-plugin".to_string())
     });
+    // Only accept a plain, single-segment directory name.
+    if raw_name.contains('/') || raw_name.contains('\\') {
+        return Err("Invalid plugin directory name in zip".to_string());
+    }
+    let install_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    validate_plugin_id(&install_name)?;
 
     let install_dir = state.plugins_dir.join(&install_name);
     fs::create_dir_all(&install_dir)
         .map_err(|e| format!("Failed to create plugin dir: {e}"))?;
+    let install_dir = install_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve plugin dir: {e}"))?;
+
+    let mut total_written: u64 = 0;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)
             .map_err(|e| format!("Failed to read zip entry: {e}"))?;
-        let name = entry.name().to_string();
 
-        if name.ends_with('/') {
-            continue;
-        }
-
-        let relative_path = if let Some(slash_pos) = name.find('/') {
-            &name[slash_pos + 1..]
-        } else {
-            &name
+        // `enclosed_name` rejects absolute paths and `..` components.
+        let enclosed = match entry.enclosed_name() {
+            Some(path) => path,
+            None => return Err("Zip contains an unsafe path".to_string()),
         };
 
-        if relative_path.is_empty() {
+        if entry.is_dir() {
             continue;
         }
 
-        let target_path = install_dir.join(relative_path);
+        // Reject symlinks: they could point outside the plugin directory.
+        if let Some(mode) = entry.unix_mode() {
+            if mode & 0o170000 == 0o120000 {
+                return Err("Zip contains a symlink".to_string());
+            }
+        }
+
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(format!("Zip entry is too large: {}", enclosed.display()));
+        }
+
+        let relative = enclosed
+            .strip_prefix(&install_name)
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|_| enclosed.to_path_buf());
+        let relative_str = relative.to_string_lossy();
+        if relative_str.is_empty() {
+            continue;
+        }
+
+        let target_path = safe_join(&install_dir, &relative_str)?;
         if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent).ok();
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create directory: {e}"))?;
+            ensure_within(&install_dir, parent)?;
         }
 
         let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)
-            .map_err(|e| format!("Failed to read entry {name}: {e}"))?;
+        entry
+            .by_ref()
+            .take(MAX_ENTRY_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to read entry {}: {e}", relative_str))?;
+        if buf.len() as u64 > MAX_ENTRY_BYTES {
+            return Err(format!("Zip entry is too large: {}", relative_str));
+        }
+        total_written += buf.len() as u64;
+        if total_written > MAX_TOTAL_BYTES {
+            return Err("Zip archive is too large".to_string());
+        }
+
         fs::write(&target_path, &buf)
-            .map_err(|e| format!("Failed to write {relative_path}: {e}"))?;
+            .map_err(|e| format!("Failed to write {}: {e}", relative_str))?;
     }
 
     let manifest_path = install_dir.join("plugin.json");

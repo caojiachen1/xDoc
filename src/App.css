@@ -801,6 +801,28 @@
   padding: 8px 6px;
 }
 
+.pdf-thumbnail-load-more {
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--text-secondary, #888);
+  background: transparent;
+  border: 1px dashed var(--border-color, rgba(128, 128, 128, 0.35));
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.pdf-thumbnail-load-more:hover:not(:disabled) {
+  color: var(--text-primary, #ddd);
+  border-color: var(--accent-color, #4a9eff);
+}
+
+.pdf-thumbnail-load-more:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
 .pdf-thumbnail {
   display: flex;
   flex-direction: column;
@@ -1642,6 +1664,27 @@
 .grobid-status-pending {
   color: rgba(255, 255, 255, 0.2);
   font-size: 12px;
+}
+
+.home-favorite-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  color: rgba(255, 255, 255, 0.25);
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.home-favorite-btn:hover {
+  color: #f5c451;
+  background: rgba(245, 196, 81, 0.12);
+}
+
+.home-favorite-btn.active {
+  color: #f5c451;
 }
 @keyframes grobid-spin {
   from { transform: rotate(0deg); }

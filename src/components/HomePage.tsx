@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback, useRef } from "react";
+import { useState, useMemo, useEffect, useCallback, useRef, useDeferredValue } from "react";
 import { createPortal } from "react-dom";
 import { Trash2, Search, FileText, BookOpen, Star, FolderOpen, Info, Upload, Copy, Check, Folder, RefreshCw, CheckCircle, Loader2, XCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Quote, Languages, Presentation, FileDown } from "lucide-react";
 import ConfirmDialog from "./ConfirmDialog";
@@ -29,6 +29,7 @@ export interface PaperInfo {
   fileSize?: number;
   metadata?: PaperMetadata;
   metadataExtracted?: boolean;
+  favorite?: boolean;
 }
 
 type CollectionType = "all" | "recent" | "favorites";
@@ -45,6 +46,7 @@ interface HomePageProps {
   llmSettings?: LlmSettings;
   onUpdateTitleTranslation?: (paperId: string, translation: string) => void;
   onUpdateAbstractTranslation?: (paperId: string, translation: string) => void;
+  onToggleFavorite?: (paperId: string) => void;
   onSelectPaper?: (paper: PaperInfo | null) => void;
 }
 
@@ -83,6 +85,7 @@ export default function HomePage({
   llmSettings,
   onUpdateTitleTranslation,
   onUpdateAbstractTranslation,
+  onToggleFavorite,
   onSelectPaper,
 }: HomePageProps) {
   const [selectedCollection, setSelectedCollection] =
@@ -114,6 +117,15 @@ export default function HomePage({
   });
   const [showChinese, setShowChinese] = useState(false);
   const [translatingIds, setTranslatingIds] = useState<Set<string>>(new Set());
+  const translatingIdsRef = useRef<Set<string>>(new Set());
+  // Title translation is throttled: firing one LLM request per visible paper
+  // at once gets rate-limited on large libraries.
+  const titleTranslationQueueRef = useRef<PaperInfo[]>([]);
+  const queuedTitleIdsRef = useRef<Set<string>>(new Set());
+  const activeTitleTranslationsRef = useRef(0);
+  const pumpTitleTranslationsRef = useRef<() => void>(() => {});
+  const papersRef = useRef(papers);
+  useEffect(() => { papersRef.current = papers; }, [papers]);
   const [translatingAbstractId, setTranslatingAbstractId] = useState<string | null>(null);
   const [showTranslatedAbstract, setShowTranslatedAbstract] = useState(false);
 
@@ -177,10 +189,20 @@ export default function HomePage({
   }, [selectedPaperId, papers, onSelectPaper]);
 
   // Auto-trigger metadata extraction when selecting a paper without metadata
+  // Only auto-extract once per paper per session. Without this guard a failed
+  // extraction leaves `metadataExtracted` false and the effect immediately
+  // retries forever (each failure updates `papers`, re-arming the effect).
+  const autoExtractAttemptedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!selectedPaperId) return;
     const paper = papers.find((p) => p.id === selectedPaperId);
-    if (paper && !paper.metadataExtracted && !extractingPaperId) {
+    if (
+      paper &&
+      !paper.metadataExtracted &&
+      !extractingPaperId &&
+      !autoExtractAttemptedRef.current.has(paper.id)
+    ) {
+      autoExtractAttemptedRef.current.add(paper.id);
       onExtractMetadata(paper.id);
     }
   }, [selectedPaperId, papers, extractingPaperId, onExtractMetadata]);
@@ -223,6 +245,10 @@ export default function HomePage({
 
     const apiKey = llmSettings.vendorApiKeys[llmSettings.vendor];
     if (!apiKey || !llmSettings.baseUrl) return;
+    // Guard against duplicate in-flight translations: the auto-translate
+    // effect runs again whenever `papers` changes, before state has updated.
+    if (translatingIdsRef.current.has(paper.id)) return;
+    translatingIdsRef.current.add(paper.id);
 
     setTranslatingIds(prev => new Set(prev).add(paper.id));
     try {
@@ -254,6 +280,7 @@ export default function HomePage({
     } catch (e) {
       console.warn(`[HomePage] translate title failed for "${title}":`, e);
     } finally {
+      translatingIdsRef.current.delete(paper.id);
       setTranslatingIds(prev => {
         const next = new Set(prev);
         next.delete(paper.id);
@@ -308,16 +335,28 @@ export default function HomePage({
     }
   }, [llmSettings, onUpdateAbstractTranslation]);
 
+  const recentCount = useMemo(() => {
+    const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    return papers.filter((p) => new Date(p.importDate).getTime() > sevenDaysAgo).length;
+  }, [papers]);
+
+  const favoriteCount = useMemo(
+    () => papers.filter((p) => p.favorite).length,
+    [papers],
+  );
+
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
   const filteredPapers = useMemo(() => {
     let result = papers;
     if (selectedCollection === "recent") {
       const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
       result = result.filter((p) => new Date(p.importDate).getTime() > sevenDaysAgo);
     } else if (selectedCollection === "favorites") {
-      result = [];
+      result = result.filter((p) => p.favorite);
     }
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
+    if (deferredSearchQuery.trim()) {
+      const q = deferredSearchQuery.toLowerCase();
       result = result.filter(
         (p) =>
           p.name.toLowerCase().includes(q) ||
@@ -326,16 +365,52 @@ export default function HomePage({
       );
     }
     return result;
-  }, [papers, selectedCollection, searchQuery]);
+  }, [papers, selectedCollection, deferredSearchQuery]);
 
-  // Auto-translate all visible papers when Chinese mode is enabled
+  // A selection made in one view must not survive a filter change and get
+  // deleted while invisible.
+  useEffect(() => {
+    setSelectedIds(prev => {
+      if (prev.size === 0) return prev;
+      const visible = new Set(filteredPapers.map(p => p.id));
+      const next = new Set([...prev].filter(id => visible.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [filteredPapers]);
+
+  // Auto-translate all visible papers when Chinese mode is enabled.
+  // Requests are queued and run two at a time; otherwise a 500-paper library
+  // would fire 500 LLM calls in the same tick.
+  useEffect(() => {
+    pumpTitleTranslationsRef.current = () => {
+      while (
+        activeTitleTranslationsRef.current < 2 &&
+        titleTranslationQueueRef.current.length > 0
+      ) {
+        const next = titleTranslationQueueRef.current.shift()!;
+        queuedTitleIdsRef.current.delete(next.id);
+        const latest = papersRef.current.find(p => p.id === next.id) || next;
+        if (translatingIdsRef.current.has(next.id)) continue;
+        if (!latest.metadata?.title || latest.metadata?.titleTranslation) continue;
+        activeTitleTranslationsRef.current++;
+        void translatePaperTitle(latest).finally(() => {
+          activeTitleTranslationsRef.current = Math.max(0, activeTitleTranslationsRef.current - 1);
+          pumpTitleTranslationsRef.current();
+        });
+      }
+    };
+  });
+
   useEffect(() => {
     if (!showChinese || !llmSettings) return;
     for (const paper of filteredPapers) {
-      if (paper.metadata?.title && !paper.metadata?.titleTranslation && !translatingIds.has(paper.id)) {
-        translatePaperTitle(paper);
-      }
+      if (!paper.metadata?.title || paper.metadata?.titleTranslation) continue;
+      if (translatingIdsRef.current.has(paper.id)) continue;
+      if (queuedTitleIdsRef.current.has(paper.id)) continue;
+      queuedTitleIdsRef.current.add(paper.id);
+      titleTranslationQueueRef.current.push(paper);
     }
+    pumpTitleTranslationsRef.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showChinese, filteredPapers, llmSettings]);
 
@@ -352,15 +427,19 @@ export default function HomePage({
     }
     if (journalsToFetch.size === 0) return;
     const fetchAll = async () => {
-      const updates = new Map<string, JournalRanking | null>();
-      for (const journal of journalsToFetch) {
-        try {
-          const r = await lookupJournalRanking(journal);
-          updates.set(journal, r);
-        } catch {
-          updates.set(journal, null);
-        }
-      }
+      const journals = Array.from(journalsToFetch);
+      // One IPC round-trip per journal, issued in parallel; a sequential loop
+      // made the ranking column appear slowly on large libraries.
+      const results = await Promise.all(
+        journals.map(async (journal) => {
+          try {
+            return [journal, await lookupJournalRanking(journal)] as const;
+          } catch {
+            return [journal, null] as const;
+          }
+        }),
+      );
+      const updates = new Map<string, JournalRanking | null>(results);
       if (!cancelled) {
         setRankingMap(prev => {
           const merged = new Map(prev);
@@ -400,6 +479,9 @@ export default function HomePage({
   };
 
   const handleConvertDocument = async (paper: PaperInfo, format: "docx" | "markdown") => {
+    // One conversion at a time: progress events carry no request id, so a
+    // second run would interleave messages with the first.
+    if (convertState) return;
     const ext = format === "docx" ? "docx" : "md";
     const baseName = paper.name.replace(/\.[^.]+$/, "") || "document";
     let outputPath: string | null = null;
@@ -453,7 +535,7 @@ export default function HomePage({
   // ── Drag and Drop ──────────────────────────────────────────────────────────
   // Use Tauri's native file-drop event for reliable file path access.
   // HTML5 drag events are kept only for the visual overlay feedback.
-  const dragCounterRef = { current: 0 };
+  const dragCounterRef = useRef(0);
 
   useEffect(() => {
     const win = getCurrentWindow();
@@ -609,8 +691,8 @@ export default function HomePage({
               {col.key === "all"
                 ? papers.length
                 : col.key === "recent"
-                  ? filteredPapers.length
-                  : 0}
+                  ? recentCount
+                  : favoriteCount}
             </span>
           </div>
         ))}
@@ -685,7 +767,8 @@ export default function HomePage({
               <thead>
                 <tr>
                   <th style={{ width: "3%" }}></th>
-                  <th style={{ width: "28%" }}>标题</th>
+                  <th style={{ width: "3%" }}></th>
+                  <th style={{ width: "25%" }}>标题</th>
                   <th style={{ width: "18%" }}>作者</th>
                   <th style={{ width: "12%" }}>期刊</th>
                   <th style={{ width: "7%" }}>分区</th>
@@ -753,6 +836,18 @@ export default function HomePage({
                       setContextMenu({ x: e.clientX, y: e.clientY, paper });
                     }}
                   >
+                    <td style={{ textAlign: "center" }}>
+                      <button
+                        className={`home-favorite-btn ${paper.favorite ? "active" : ""}`}
+                        title={paper.favorite ? "取消收藏" : "收藏"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleFavorite?.(paper.id);
+                        }}
+                      >
+                        <Star size={14} fill={paper.favorite ? "currentColor" : "none"} />
+                      </button>
+                    </td>
                     <td style={{ textAlign: "center" }}>
                       {(() => {
                         const st = grobidStatusMap?.[paper.path];

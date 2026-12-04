@@ -23,6 +23,7 @@ import katex from "katex";
 import "katex/dist/katex.min.css";
 import SettingsDialog from "./components/SettingsDialog";
 import { latexToHtmlPreprocess } from "./utils/latex";
+import { sanitizeHtml } from "./utils/sanitizeHtml";
 import EnvironmentCheck from "./components/EnvironmentCheck";
 import HomePage, { type PaperInfo } from "./components/HomePage";
 import ReferenceSidebar from "./components/ReferenceSidebar";
@@ -345,7 +346,13 @@ function pdfRunRects(model: PdfCharModel, lo: number, hi: number): Array<{ left:
 
 function App() {
   // ── Local state (not managed by hooks) ─────────────────────────────────────
-  const [environmentReady, setEnvironmentReady] = useState(false);
+  const [environmentReady, setEnvironmentReady] = useState(() => {
+    try {
+      return localStorage.getItem("xdoc.setup.completed") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [documentPath, setDocumentPath] = useState("");
   const [previewSrc, setPreviewSrc] = useState("");
   const [boxes, setBoxes] = useState<LayoutBox[]>([]);
@@ -779,16 +786,10 @@ function App() {
         setPdfPageIndex(textResult.page_index);
         setPdfPageCount(textResult.page_count);
         setSegments(textResult.segments);
-
-        const modelResult = await invoke<DetectionResponse>("run_doclayout", {
-          filePath,
-          scoreThreshold: settings.scoreThreshold,
-          pageIndex: newPage,
-        });
-        if (!isCurrent()) return;
-
-        setPreviewSrc(modelResult.preview_data_url);
-        setBoxes(modelResult.boxes);
+        setBoxes(textResult.boxes ?? []);
+        if (textResult.layout_warning) {
+          settings.setErrorMessage(textResult.layout_warning);
+        }
       } else if (isPdf) {
         const textResult = await invoke<ExtractContentResponse>("get_pdf_text", {
           filePath,
@@ -801,6 +802,7 @@ function App() {
         setPdfPageIndex(textResult.page_index);
         setPdfPageCount(textResult.page_count);
         setSegments(textResult.segments);
+        setBoxes([]);
       } else if (layoutReady) {
         const modelResult = await invoke<DetectionResponse>("run_doclayout", {
           filePath,
@@ -930,20 +932,17 @@ function App() {
 
   // ── Grobid batch with engine init ─────────────────────────────────────────
   const batchParseWithInit = useCallback((papersList: PaperInfo[]) => {
-    invoke("grobid_ensure_ready").then(() => {
-      grobid.startGrobidBatch(papersList, crossValidateAndUpdate);
-    }).catch(e => {
-      console.error("[Grobid] engine init failed:", e);
-    });
+    // startGrobidBatch already starts the engine only when work is queued.
+    void grobid.startGrobidBatch(papersList, crossValidateAndUpdate);
   }, [grobid.startGrobidBatch, crossValidateAndUpdate]);
 
   // ── Auto-start batch parsing when papers list changes ─────────────────────
   useEffect(() => {
     if (papers.papersList.length > 0) {
-      const timer = setTimeout(() => batchParseWithInit(papers.papersList), 2000);
+      const timer = setTimeout(() => batchParseWithInit(papers.papersList), 500);
       return () => clearTimeout(timer);
     }
-  }, [papers.papersList.length]);
+  }, [papers.papersList.length, grobid.hydrationTick]);
 
   // ── Grobid auto-trigger when activeTabId changes ───────────────────────────
   useEffect(() => {
@@ -1415,7 +1414,7 @@ function App() {
           <div
             key={`table-${tokenIndex++}`}
             className="ocr-html-table"
-            dangerouslySetInnerHTML={{ __html: part }}
+            dangerouslySetInnerHTML={{ __html: sanitizeHtml(part) }}
           />
         );
         continue;
@@ -1453,7 +1452,14 @@ function App() {
 
   // ── Render ─────────────────────────────────────────────────────────────────
   if (!environmentReady) {
-    return <EnvironmentCheck onAllChecksPassed={() => setEnvironmentReady(true)} />;
+    return (
+      <EnvironmentCheck
+        onAllChecksPassed={() => {
+          try { localStorage.setItem("xdoc.setup.completed", "1"); } catch { /* ignore */ }
+          setEnvironmentReady(true);
+        }}
+      />
+    );
   }
 
   return (
@@ -1592,6 +1598,8 @@ function App() {
             </MenuTrigger>
             <MenuPopover className="menu-popover-smooth">
               <MenuList>
+                <MenuItem onClick={() => setEnvironmentReady(false)}>环境检查 / 初始设置</MenuItem>
+                <div className="menu-divider" />
                 <MenuItem
                   onClick={() => void aiChat.handleFulltextAiAction()}
                   disabled={!documentPath || !layoutReady || settings.loading || aiChat.fulltextExtracting}
@@ -1756,6 +1764,7 @@ function App() {
               llmSettings={settings.llmSettings}
               onUpdateTitleTranslation={papers.handleUpdateTitleTranslation}
               onUpdateAbstractTranslation={papers.handleUpdateAbstractTranslation}
+              onToggleFavorite={papers.handleToggleFavorite}
               onSelectPaper={handleHomeSelectPaper}
             />
           </Card>
@@ -2102,6 +2111,17 @@ function App() {
                               <span className="pdf-thumbnail-label">{idx + 1}</span>
                             </div>
                           ))}
+                          {sidebar.thumbnails.length < sidebar.thumbnailPageCount && (
+                            <button
+                              className="pdf-thumbnail-load-more"
+                              disabled={sidebar.thumbnailBatchLoading}
+                              onClick={() => sidebar.loadMoreThumbnails()}
+                            >
+                              {sidebar.thumbnailBatchLoading
+                                ? "加载中…"
+                                : `加载更多 (${sidebar.thumbnails.length}/${sidebar.thumbnailPageCount})`}
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <div className="pdf-sidebar-outline">

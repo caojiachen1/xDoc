@@ -411,8 +411,12 @@ impl GgufBackend {
             .unwrap_or(4);
 
         // Load text model
-        let model_path_c = CString::new(text_model.to_str().unwrap())
-            .map_err(|_| anyhow!("Invalid model path"))?;
+        let model_path_c = CString::new(
+            text_model
+                .to_str()
+                .ok_or_else(|| anyhow!("Model path is not valid UTF-8"))?,
+        )
+        .map_err(|_| anyhow!("Invalid model path"))?;
         let mut mparams = unsafe { (lib.llama_model_default_params)() };
         mparams.n_gpu_layers = if self.force_cpu { 0 } else { -1 };
         mparams.use_mmap = true;
@@ -449,8 +453,12 @@ impl GgufBackend {
         }
 
         // Initialize multimodal context
-        let mmproj_c = CString::new(mmproj.to_str().unwrap())
-            .map_err(|_| anyhow!("Invalid mmproj path"))?;
+        let mmproj_c = CString::new(
+            mmproj
+                .to_str()
+                .ok_or_else(|| anyhow!("mmproj path is not valid UTF-8"))?,
+        )
+        .map_err(|_| anyhow!("Invalid mmproj path"))?;
         let mut mtmd_p = unsafe { (lib.mtmd_context_params_default)() };
         mtmd_p.use_gpu = !self.force_cpu;
         mtmd_p.n_threads = n_threads;

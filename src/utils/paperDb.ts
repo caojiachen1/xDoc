@@ -32,6 +32,7 @@ export interface PaperRecord {
   language: string | null;
   keywords: string | null; // JSON array
   metadata_extracted: boolean;
+  favorite: boolean;
 }
 
 // ── Tauri command wrappers ────────────────────────────────────────────────
@@ -118,6 +119,7 @@ export function recordToPaperInfo(record: PaperRecord): PaperInfo {
     fileSize: record.file_size ?? undefined,
     metadata,
     metadataExtracted: record.metadata_extracted,
+    favorite: record.favorite ?? false,
   };
 }
 
@@ -149,6 +151,7 @@ export function paperInfoToRecord(paper: PaperInfo): PaperRecord {
     language: paper.metadata?.language || null,
     keywords: toJsonOrNull(paper.metadata?.keywords),
     metadata_extracted: paper.metadataExtracted || false,
+    favorite: paper.favorite || false,
   };
 }
 

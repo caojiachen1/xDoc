@@ -28,28 +28,31 @@ export function usePapers(
   // once and keep using a stale LLM config / rename callback.
   const llmSettingsRef = useRef(llmSettings);
   const onPaperRenamedRef = useRef(onPaperRenamed);
+  const papersListRef = useRef(papersList);
   useEffect(() => { llmSettingsRef.current = llmSettings; });
   useEffect(() => { onPaperRenamedRef.current = onPaperRenamed; });
+  useEffect(() => { papersListRef.current = papersList; }, [papersList]);
 
   // ── Load papers from DB (called on init) ─────────────────────────
   const loadPapersFromDb = useCallback(async () => {
     try {
       const records = await listPapers();
       const papers = records.map(recordToPaperInfo);
-      // Backfill fileSize
+      // Backfill fileSize in one batch IPC instead of one call per paper.
       const needsBackfill = papers.filter(p => !p.fileSize);
       if (needsBackfill.length > 0) {
-        for (const p of needsBackfill) {
-          const target = p.managedPath || p.path;
-          try {
-            const size = await invoke<number>("paper_file_size", { filePath: target });
-            p.fileSize = size;
-          } catch { /* non-fatal */ }
-        }
-        for (const p of needsBackfill) {
-          if (p.fileSize) {
-            try { await savePaper(paperInfoToRecord(p)); } catch { /* non-fatal */ }
-          }
+        const targets = needsBackfill.map(p => p.managedPath || p.path);
+        try {
+          const sizes = await invoke<(number | null)[]>("paper_file_sizes", { paths: targets });
+          needsBackfill.forEach((p, i) => {
+            if (sizes[i]) p.fileSize = sizes[i] as number;
+          });
+          const updated = needsBackfill.filter(p => p.fileSize);
+          await Promise.all(updated.map(p =>
+            savePaper(paperInfoToRecord(p)).catch(() => { /* non-fatal */ })
+          ));
+        } catch (e) {
+          console.warn("[App] batch file-size backfill failed:", e);
         }
       }
       setPapersList(papers);
@@ -112,12 +115,17 @@ export function usePapers(
         console.error(`[App] failed to import dropped file ${name}:`, e);
       }
     }
-    if (newPapers.length > 0) setPapersList(prev => [...prev, ...newPapers]);
+    if (newPapers.length > 0) {
+      setPapersList(prev => {
+        const existing = new Set(prev.map(p => p.originalPath || p.path));
+        return [...prev, ...newPapers.filter(p => !existing.has(p.originalPath || p.path))];
+      });
+    }
   }, [papersList]);
 
   // ── Delete paper ─────────────────────────────────────────────────
   const handleDeletePaper = useCallback(async (id: string) => {
-    const paper = papersList.find(p => p.id === id);
+    const paper = papersListRef.current.find(p => p.id === id);
     if (!paper) return;
     try {
       await dbDeletePaper(id);              // 先删数据库，失败则不更新 UI
@@ -153,7 +161,10 @@ export function usePapers(
           onPaperRenamedRef.current?.(paperId, currentPath, newPath);
           currentPath = newPath;
           currentName = newPath.replace(/\\/g, "/").split("/").pop() || currentName;
-          const early: PaperInfo = { ...paper, path: currentPath, managedPath: currentPath, name: currentName };
+          const early: PaperInfo = {
+            ...(papersListRef.current.find(p => p.id === paperId) || paper),
+            path: currentPath, managedPath: currentPath, name: currentName,
+          };
           setPapersList(prev => prev.map(p => p.id === paperId ? early : p));
           try { await savePaper(paperInfoToRecord(early)); } catch (e) { console.warn("[App] save early rename failed:", e); }
         }
@@ -163,11 +174,17 @@ export function usePapers(
     }
 
     try {
-      const base64Data = await base64Promise;
+      let base64Data = await base64Promise;
+      if (!base64Data) {
+        // The file was renamed while the read was in flight; retry with the
+        // current path before giving up.
+        base64Data = await invoke<string>("read_file_base64", { filePath: currentPath });
+      }
       if (!base64Data) throw new Error("failed to read PDF bytes");
       const metadata = await extractMetadataEnhanced(currentPath, base64Data, llmSettingsRef.current);
+      const latest = papersListRef.current.find(p => p.id === paperId) || paper;
       let renamedPaper: PaperInfo = {
-        ...paper, path: currentPath, managedPath: currentPath, name: currentName,
+        ...latest, path: currentPath, managedPath: currentPath, name: currentName,
         metadata, metadataExtracted: true,
       };
       // Phase 2: only rename again when the full pipeline improved the title.
@@ -187,7 +204,10 @@ export function usePapers(
       try { await savePaper(paperInfoToRecord(renamedPaper)); } catch (e) { console.warn("[App] save metadata failed:", e); }
     } catch (e) {
       console.error("Metadata extraction failed:", e);
-      const updatedPaper: PaperInfo = { ...paper, path: currentPath, managedPath: currentPath, name: currentName, metadataExtracted: true };
+      // Do not mark extraction as completed: the paper should be retryable
+      // instead of staying permanently blank.
+      const latest = papersListRef.current.find(p => p.id === paperId) || paper;
+      const updatedPaper: PaperInfo = { ...latest, path: currentPath, managedPath: currentPath, name: currentName };
       setPapersList(prev => prev.map(p => p.id === paperId ? updatedPaper : p));
       try { await savePaper(paperInfoToRecord(updatedPaper)); } catch (e2) { console.warn("[App] save metadata flag failed:", e2); }
     } finally {
@@ -197,20 +217,31 @@ export function usePapers(
 
   // ── Translation updates ──────────────────────────────────────────
   const handleUpdateTitleTranslation = useCallback(async (paperId: string, translation: string) => {
-    const paper = papersList.find(p => p.id === paperId);
+    const paper = papersListRef.current.find(p => p.id === paperId);
     if (!paper) return;
     const updated: PaperInfo = { ...paper, metadata: { ...paper.metadata, titleTranslation: translation } };
-    setPapersList(prev => prev.map(p => p.id === paperId ? updated : p));
+    setPapersList(prev => prev.map(p => p.id === paperId ? { ...p, metadata: { ...p.metadata, titleTranslation: translation } } : p));
     try { await savePaper(paperInfoToRecord(updated)); } catch (e) { console.warn("[App] persist titleTranslation failed:", e); }
-  }, [papersList]);
+  }, []);
 
   const handleUpdateAbstractTranslation = useCallback(async (paperId: string, translation: string) => {
-    const paper = papersList.find(p => p.id === paperId);
+    const paper = papersListRef.current.find(p => p.id === paperId);
     if (!paper) return;
     const updated: PaperInfo = { ...paper, metadata: { ...paper.metadata, abstractTranslation: translation } };
-    setPapersList(prev => prev.map(p => p.id === paperId ? updated : p));
+    setPapersList(prev => prev.map(p => p.id === paperId ? { ...p, metadata: { ...p.metadata, abstractTranslation: translation } } : p));
     try { await savePaper(paperInfoToRecord(updated)); } catch (e) { console.warn("[App] persist abstractTranslation failed:", e); }
-  }, [papersList]);
+  }, []);
+
+  // ── Favorites ────────────────────────────────────────────────────
+  const handleToggleFavorite = useCallback(async (paperId: string) => {
+    const paper = papersListRef.current.find(p => p.id === paperId);
+    if (!paper) return;
+    const nextFavorite = !paper.favorite;
+    papersListRef.current = papersListRef.current.map(p => p.id === paperId ? { ...p, favorite: nextFavorite } : p);
+    setPapersList(papersListRef.current);
+    try { await savePaper(paperInfoToRecord({ ...paper, favorite: nextFavorite })); }
+    catch (e) { console.warn("[App] persist favorite failed:", e); }
+  }, []);
 
   return {
     papersList, setPapersList,
@@ -222,5 +253,6 @@ export function usePapers(
     handleExtractMetadata,
     handleUpdateTitleTranslation,
     handleUpdateAbstractTranslation,
+    handleToggleFavorite,
   };
 }

@@ -42,6 +42,7 @@ fn extract_all_pages_text(file_path: &str) -> Result<Vec<(u32, String)>, String>
     }
 
     eprintln!("[search] Opening PDF: {}", file_path);
+    let _pdfium_guard = crate::commands::lock_pdfium();
     let bindings = bind_pdfium_with_candidates()?;
     let pdfium = pdfium_render::prelude::Pdfium::new(bindings);
     let document = pdfium
@@ -170,19 +171,23 @@ pub(crate) async fn search_index_all(
         })
         .await;
 
+        let mut status = "indexed";
         match pages_result {
             Ok(Ok(pages)) => {
                 if let Err(e) = db.index_paper_text(&pid, &pages) {
                     eprintln!("[search] failed to index paper {}: {}", pid, e);
+                    status = "failed";
                 } else {
                     indexed += 1;
                 }
             }
             Ok(Err(e)) => {
                 eprintln!("[search] failed to extract text for {}: {}", pid, e);
+                status = "failed";
             }
             Err(e) => {
                 eprintln!("[search] spawn_blocking failed for {}: {}", pid, e);
+                status = "failed";
             }
         }
 
@@ -192,7 +197,7 @@ pub(crate) async fn search_index_all(
                 "current": i + 1,
                 "total": total,
                 "paper_name": paper.name,
-                "status": "indexed",
+                "status": status,
             }),
         );
     }
@@ -221,8 +226,8 @@ pub(crate) async fn search_paper(
     eprintln!("[search] Paper indexed: {}", is_indexed);
 
     if !is_indexed {
-        eprintln!("[search] Paper not indexed, returning empty results");
-        return Ok(vec![]);
+        eprintln!("[search] Paper not indexed: {}", paper_id);
+        return Err("该论文尚未建立搜索索引，请先执行全文索引".to_string());
     }
 
     let raw_results = db
@@ -533,7 +538,7 @@ pub(crate) async fn search_index_paper_ocr(
         ).unwrap_or(0);
         eprintln!("[search-ocr] force_refresh: cleared {} FTS entries for paper_id={}", fts_deleted, pid);
         let mut mem_cache = ocr_cache_arc.lock().unwrap();
-        let prefix = format!("{}::", fp);
+        let prefix = format!("{}::{}::", active_model_id, fp);
         mem_cache.retain(|k, _| !k.starts_with(&prefix));
         eprintln!("[search-ocr] force_refresh: cleared in-memory cache entries for {}", fp);
     }
@@ -541,6 +546,7 @@ pub(crate) async fn search_index_paper_ocr(
     // Open PDF and get page count (CPU-heavy, but fast — just pdfium open)
     let fp_clone = fp.clone();
     let total_pages = tauri::async_runtime::spawn_blocking(move || -> Result<u32, String> {
+        let _pdfium_guard = crate::commands::lock_pdfium();
         let bindings = bind_pdfium_with_candidates()?;
         let pdfium = pdfium_render::prelude::Pdfium::new(bindings);
         let document = pdfium
@@ -566,6 +572,7 @@ pub(crate) async fn search_index_paper_ocr(
         // Render page to image (CPU-heavy → spawn_blocking)
         let fp_render = fp.clone();
         let page_image = tauri::async_runtime::spawn_blocking(move || -> Result<image::DynamicImage, String> {
+            let _pdfium_guard = crate::commands::lock_pdfium();
             let bindings = bind_pdfium_with_candidates()?;
             let pdfium = pdfium_render::prelude::Pdfium::new(bindings);
             let document = pdfium
@@ -646,12 +653,14 @@ pub(crate) async fn search_index_paper_ocr(
                 ),
             });
 
-            // Check persistent DB cache first
+            // Check persistent DB cache first. Entries produced by another OCR
+            // model must not be reused.
             let cached = conn.query_row(
                 "SELECT text FROM ocr_paragraph_cache
                  WHERE paper_id = ?1 AND page_index = ?2
-                   AND xmin = ?3 AND ymin = ?4 AND xmax = ?5 AND ymax = ?6",
-                rusqlite::params![&pid, page_idx as i32, ixmin, iymin, ixmax, iymax],
+                   AND xmin = ?3 AND ymin = ?4 AND xmax = ?5 AND ymax = ?6
+                   AND COALESCE(model_id, '') = ?7",
+                rusqlite::params![&pid, page_idx as i32, ixmin, iymin, ixmax, iymax, &active_model_id],
                 |row| row.get::<_, String>(0),
             ).ok();
 
@@ -661,7 +670,7 @@ pub(crate) async fn search_index_paper_ocr(
                     page_text_parts.push(text.clone());
                 }
                 let cache_key = format!(
-                    "{}::{}_{}_{}_{}_{}", fp, page_idx, ixmin, iymin, ixmax, iymax
+                    "{}::{}::{}_{}_{}_{}_{}", active_model_id, fp, page_idx, ixmin, iymin, ixmax, iymax
                 );
                 ocr_cache_arc.lock().unwrap().insert(cache_key, text);
                 continue;
@@ -712,7 +721,7 @@ pub(crate) async fn search_index_paper_ocr(
                 );
 
                 let cache_key = format!(
-                    "{}::{}_{}_{}_{}_{}", fp, page_idx, ixmin, iymin, ixmax, iymax
+                    "{}::{}::{}_{}_{}_{}_{}", active_model_id, fp, page_idx, ixmin, iymin, ixmax, iymax
                 );
                 ocr_cache_arc.lock().unwrap().insert(cache_key, text);
             }

@@ -1,0 +1,613 @@
+//! Reference-section detection, entry segmentation, and field parsing.
+//!
+//! This replaces GROBID's reference service for the fields xDoc consumes.
+//! It is intentionally deterministic: layout boundaries first, bibliographic
+//! regexes second. The oracle harness measures field-level differences against
+//! the JVM output so regressions are visible.
+
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+use super::doc::DocLine;
+use crate::commands::grobid::GrobidRefOutput;
+
+pub(crate) fn reference_start(lines: &[DocLine]) -> Option<usize> {
+    if let Some(i) = lines.iter().position(|line| is_reference_heading(&line.text)) {
+        return Some(i);
+    }
+    // Wiley/ACS PDFs often print the bibliography without a "References"
+    // heading: the first entry is simply "[1] ...". Detect a run of numbered
+    // entries so those papers do not lose the entire bibliography.
+    find_numbered_reference_block(lines).map(|i| i.saturating_sub(1))
+}
+
+fn find_numbered_reference_block(lines: &[DocLine]) -> Option<usize> {
+    static BRACKET: OnceLock<Regex> = OnceLock::new();
+    let re = BRACKET.get_or_init(|| Regex::new(r"^\s*\[\s*(\d{1,3})\s*\]\s+\S").expect("bracket ref"));
+    for (i, line) in lines.iter().enumerate() {
+        let Some(c) = re.captures(&line.text) else { continue };
+        if c.get(1).map(|m| m.as_str()) != Some("1") {
+            continue;
+        }
+        let mut expected = 2u32;
+        let mut seen = 1usize;
+        for next in lines.iter().skip(i + 1).take(40) {
+            if let Some(n) = re
+                .captures(&next.text)
+                .and_then(|c| c.get(1))
+                .and_then(|m| m.as_str().parse::<u32>().ok())
+            {
+                if n == expected {
+                    seen += 1;
+                    expected += 1;
+                    if seen >= 3 {
+                        return Some(i);
+                    }
+                } else if n > expected {
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_reference_heading(text: &str) -> bool {
+    let t = text
+        .trim()
+        .trim_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ':' || c.is_whitespace())
+        .to_ascii_lowercase();
+    let compact: String = t.chars().filter(|c| c.is_alphabetic()).collect();
+    matches!(
+        compact.as_str(),
+        "references" | "reference" | "bibliography" | "workscited" | "literaturecited"
+    ) || t.starts_with("references ")
+        || t.starts_with("bibliography ")
+}
+
+fn is_back_matter_heading(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    t.starts_with("appendix")
+        || t.starts_with("supplementary information")
+        || t.starts_with("acknowledg")
+        || t.starts_with("author contribution")
+        || t.starts_with("conflict of interest")
+        || t.starts_with("about the author")
+        || t.starts_with("附录")
+        || t.starts_with("致谢")
+}
+
+pub(crate) fn extract_references(lines: &[DocLine]) -> (Vec<GrobidRefOutput>, bool) {
+    let Some(start) = reference_start(lines) else {
+        return (Vec::new(), true);
+    };
+
+    let end = lines.len();
+
+    let body = &lines[start + 1..end];
+    if body.is_empty() {
+        return (Vec::new(), true);
+    }
+    let near_first = body
+        .iter()
+        .take(4)
+        .position(|line| marker_number(line.text.trim()) == Some(1));
+    let numbered_first = near_first.or_else(|| {
+        body.iter()
+            .enumerate()
+            .filter(|(_, line)| marker_number(line.text.trim()) == Some(1))
+            .max_by_key(|(_, line)| line.page)
+            .map(|(i, _)| i)
+    });
+    let first_entry = numbered_first.unwrap_or_else(|| {
+        body.iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let text = line.text.trim();
+                !text.is_empty() && (has_entry_marker(text) || is_marker_only(text))
+            })
+            .min_by(|(_, a), (_, b)| {
+                a.page
+                    .cmp(&b.page)
+                    .then(b.top.partial_cmp(&a.top).unwrap_or(std::cmp::Ordering::Equal))
+                    .then(a.left.partial_cmp(&b.left).unwrap_or(std::cmp::Ordering::Equal))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    });
+    let body = &body[first_entry..];
+    if body.is_empty() {
+        return (Vec::new(), true);
+    }
+    let anchor_page = body[0].page;
+    let anchor_top = body[0].top;
+    let anchor_left = body[0].left;
+    let body: Vec<&DocLine> = body
+        .iter()
+        .filter(|line| {
+            line.page != anchor_page
+                || (line.left - anchor_left).abs() > 30.0
+                || line.top <= anchor_top + 5.0 * line.font_size
+        })
+        .collect();
+    if body.is_empty() {
+        return (Vec::new(), true);
+    }
+
+    // PDFium sometimes emits all first lines of a reference page before all
+    // continuation lines. Restore column-major, top-to-bottom order so each
+    // continuation line follows its entry.
+    let mut ordered: Vec<&DocLine> = body.clone();
+    let mut xs: Vec<f32> = ordered.iter().map(|l| l.left).collect();
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut columns: Vec<f32> = Vec::new();
+    for x in xs {
+        if columns.last().map_or(true, |last| (x - *last).abs() > 30.0) {
+            columns.push(x);
+        }
+    }
+    ordered.sort_by(|a, b| {
+        a.page.cmp(&b.page).then_with(|| {
+            let col = |line: &DocLine| {
+                columns
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, x), (_, y)| {
+                        (line.left - **x)
+                            .abs()
+                            .partial_cmp(&(line.left - **y).abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            };
+            col(a).cmp(&col(b)).then_with(|| {
+                b.top
+                    .partial_cmp(&a.top)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })
+    });
+
+    let mut entries: Vec<Vec<DocLine>> = Vec::new();
+    let mut current: Vec<DocLine> = Vec::new();
+    let mut pending_markers: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+
+    for original in ordered.iter() {
+        if original.is_empty() {
+            continue;
+        }
+        let original_text = original.text.trim();
+        if original_text.is_empty() {
+            continue;
+        }
+        if is_marker_only(original_text) {
+            pending_markers.push_back(original_text.to_string());
+            continue;
+        }
+        let mut owned = (*original).clone();
+        if let Some(marker) = pending_markers.pop_front() {
+            owned.text = format!("{marker} {}", owned.text.trim());
+        }
+        let line = &owned;
+        let text = line.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let marker = has_entry_marker(text);
+        let gap_new = current.last().is_some_and(|prev| {
+            line.page == prev.page
+                && line.top > prev.bottom
+                && (line.top - prev.bottom) > 1.35 * line.font_size.max(prev.font_size)
+                && prev.text.trim().ends_with('.')
+                && starts_upper(text)
+                && !text.to_ascii_lowercase().starts_with("and ")
+        });
+        let block_new = current.last().is_some_and(|prev| {
+            line.page == prev.page
+                && line.block != prev.block
+                && current.len() >= 2
+                && prev.text.trim().ends_with('.')
+                && starts_upper(text)
+                && !text.to_ascii_lowercase().starts_with("and ")
+        });
+        let author_new = current
+            .last()
+            .is_some_and(|prev| {
+                ends_with_year(prev.text.trim())
+                    && looks_like_author_start(text)
+                    && !text.to_ascii_lowercase().starts_with("and ")
+            });
+
+        if marker || (current.is_empty() && !text.is_empty()) || gap_new || block_new || author_new {
+            if !current.is_empty() {
+                entries.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(line.clone());
+    }
+    if !current.is_empty() {
+        entries.push(current);
+    }
+
+    let mut out = Vec::new();
+    for entry in entries {
+        let raw = entry
+            .iter()
+            .map(|l| l.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let raw = clean_raw(&raw);
+        if raw.len() < 12 || looks_like_heading_noise(&raw) || looks_like_reference_fragment(&raw) {
+            continue;
+        }
+        out.push(parse_reference(&raw, out.len()));
+        if out.len() >= 300 {
+            break;
+        }
+    }
+    (out, true)
+}
+
+fn clean_raw(raw: &str) -> String {
+    static MARKER: OnceLock<Regex> = OnceLock::new();
+    let re = MARKER.get_or_init(|| {
+        Regex::new(r"^\s*(?:\[\s*\d{1,3}\s*\]|\(\s*\d{1,3}\s*\)|\d{1,3}[.)])\s*").expect("marker")
+    });
+    re.replace(raw.trim(), "").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn marker_number(text: &str) -> Option<u32> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:\[\s*(\d{1,3})\s*\]|\(\s*(\d{1,3})\s*\)|(\d{1,3})[.)])\s*")
+            .expect("marker number")
+    });
+    let c = re.captures(text)?;
+    (1..=3)
+        .find_map(|i| c.get(i).and_then(|m| m.as_str().parse::<u32>().ok()))
+}
+
+fn looks_like_reference_fragment(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.starts_with('(') && t.len() < 100 && !t.contains(").") {
+        return true;
+    }
+    if t.starts_with("10.") || (t.starts_with("1021/") && !t.contains(' ')) {
+        return true;
+    }
+    let alpha_words = t
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_alphabetic()))
+        .count();
+    alpha_words <= 2
+}
+
+fn has_entry_marker(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^\s*(?:\[\s*\d{1,3}\s*\]|\(\s*\d{1,3}\s*\)|\d{1,3}[.)])(?:\s+|$)").expect("marker"));
+    re.is_match(text)
+}
+
+fn is_marker_only(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^\s*(?:\[\s*\d{1,3}\s*\]|\(\s*\d{1,3}\s*\)|\d{1,3}[.)])\s*$").expect("marker only"));
+    re.is_match(text)
+}
+
+fn starts_upper(text: &str) -> bool {
+    text.chars()
+        .find(|c| c.is_alphabetic())
+        .map(|c| c.is_uppercase())
+        .unwrap_or(false)
+}
+
+fn ends_with_year(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?:19|20)\d{2}[a-z]?\.?\s*$").expect("year ending")
+    });
+    re.is_match(text)
+}
+
+fn looks_like_author_start(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^[A-Z][A-Za-z'’\-]+,?\s+(?:[A-Z][a-z]|[A-Z]\.)").expect("author start")
+    });
+    re.is_match(text.trim())
+}
+
+fn looks_like_heading_noise(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower == "references"
+        || lower == "bibliography"
+        || lower.starts_with("downloaded from")
+        || lower.starts_with("view publication stats")
+}
+
+fn parse_reference(raw: &str, index: usize) -> GrobidRefOutput {
+    let doi = find_doi(raw);
+    let year = find_year(raw);
+    let authors = parse_authors(raw, year.as_deref());
+    let title = parse_title(raw, authors.as_slice(), year.as_deref());
+    let venue = parse_venue(raw, title.as_deref());
+    let (volume, issue, pages) = parse_volume_issue_pages(raw);
+    let publisher = parse_publisher(raw);
+
+    GrobidRefOutput {
+        id: Some(format!("ref_{}", index + 1)),
+        title,
+        authors,
+        year: year.clone(),
+        month: None,
+        day: None,
+        date_raw: year.clone(),
+        venue,
+        volume,
+        issue,
+        pages,
+        publisher,
+        doi,
+        raw: Some(raw.to_string()),
+        crossref_journal: None,
+        crossref_abstract: None,
+        crossref_doi: None,
+        crossref_url: None,
+        crossref_authors: None,
+        crossref_date: None,
+        ranking: None,
+    }
+}
+
+fn find_doi(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+").expect("doi")
+    });
+    re.find_iter(text)
+        .map(|m| {
+            m.as_str()
+                .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']' | '}'))
+                .to_string()
+        })
+        .find(|s| s.len() > 8)
+}
+
+fn find_year(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\b(?:19|20)\d{2}\b").expect("year"));
+    re.find(text).map(|m| m.as_str().to_string())
+}
+
+fn author_head(raw: &str) -> String {
+    let mut head = String::new();
+    for (i, part) in raw.split(". ").enumerate() {
+        if i == 0 {
+            head = part.trim().to_string();
+            continue;
+        }
+        let last_word = head.split_whitespace().last().unwrap_or("");
+        let is_initial = last_word.len() == 1
+            && last_word.chars().all(|c| c.is_ascii_uppercase());
+        if !is_initial {
+            break;
+        }
+        head.push_str(". ");
+        head.push_str(part.trim());
+    }
+    head
+}
+
+fn parse_authors(raw: &str, year: Option<&str>) -> Vec<String> {
+    // Author lists end at the first sentence boundary. A single uppercase
+    // letter before the period is an initial ("Y. Bengio"), not a boundary.
+    let mut head = author_head(raw);
+    if let Some(y) = year {
+        if let Some(pos) = head.rfind(y) {
+            head.truncate(pos);
+        }
+    }
+    head = head
+        .trim()
+        .trim_end_matches(|c: char| c == ',' || c == '.' || c == ';')
+        .to_string();
+    if head.chars().count() > 300 {
+        head = head.chars().take(300).collect();
+    }
+    if head.is_empty() {
+        return Vec::new();
+    }
+
+    let normalized = head
+        .replace(", and ", ", ")
+        .replace(" and ", ", ")
+        .replace(';', ",");
+    let chunks: Vec<&str> = normalized
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chunks.len() {
+        let chunk = chunks[i];
+        let next_is_initial = chunks
+            .get(i + 1)
+            .map(|n| is_initials(n))
+            .unwrap_or(false);
+        if next_is_initial {
+            parts.push(format!("{}, {}", chunk, chunks[i + 1]));
+            i += 2;
+        } else if is_initials(chunk) {
+            if let Some(last) = parts.last_mut() {
+                last.push_str(", ");
+                last.push_str(chunk);
+            }
+            i += 1;
+        } else {
+            parts.push(chunk.to_string());
+            i += 1;
+        }
+        if parts.len() > 24 {
+            break;
+        }
+    }
+
+    parts
+        .into_iter()
+        .map(|p| {
+            p.trim()
+                .trim_matches(|c: char| c == ',' || c == '.' || c == ';' || c == '&')
+                .to_string()
+        })
+        .filter(|p| !p.is_empty() && p.len() <= 120)
+        .collect()
+}
+
+fn is_initials(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 10
+        && text
+            .split_whitespace()
+            .all(|w| w.chars().filter(|c| c.is_alphabetic()).count() <= 2)
+        && text.chars().any(|c| c.is_uppercase())
+}
+
+fn parse_title(raw: &str, authors: &[String], year: Option<&str>) -> Option<String> {
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    let quoted = QUOTED.get_or_init(|| {
+        Regex::new(r#"[“"](.{6,300}?)[”"]"#).expect("quoted title")
+    });
+    if let Some(c) = quoted.captures(raw) {
+        let t = clean_title(c.get(1).map(|m| m.as_str()).unwrap_or(""));
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+
+    // Most entries are "Authors. Title. Venue, year." — skip the exact author
+    // head first, so initials ("Y. Bengio") cannot be mistaken for a title.
+    let head = author_head(raw);
+    let offset = raw
+        .find(&head)
+        .map(|i| i + head.len())
+        .unwrap_or(0);
+    let rest = raw[offset..].trim_start_matches(|c: char| c == '.' || c == ' ' || c == ',');
+    for segment in rest.split(". ") {
+        let t = clean_title(segment);
+        if t.len() < 8 || t.len() > 260 {
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with(", and ")
+            || lower.starts_with("and ")
+            || (lower.contains(", and ") && t.split_whitespace().count() <= 12)
+            || is_venue_like(&t)
+            || t.chars().filter(|c| c.is_alphabetic()).count() < 4
+        {
+            continue;
+        }
+        if authors.iter().any(|a| t.starts_with(a)) {
+            continue;
+        }
+        if year.is_some_and(|y| t.contains(y)) && t.split_whitespace().count() < 4 {
+            continue;
+        }
+        return Some(t);
+    }
+    None
+}
+
+fn clean_title(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | ',' | '.' | ':' | ';')
+                || c.is_whitespace()
+        })
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_venue_like(text: &str) -> bool {
+    let l = text.to_ascii_lowercase();
+    l.starts_with("in ")
+        || l.contains("proceedings")
+        || l.contains("conference")
+        || l.contains("journal")
+        || l.contains("transactions")
+        || l.contains("press")
+        || l.contains("springer")
+        || l.contains("elsevier")
+        || l.contains("ieee")
+        || l.contains("acm")
+        || l.contains("arxiv")
+}
+
+fn parse_venue(raw: &str, title: Option<&str>) -> Option<String> {
+    let mut parts: Vec<&str> = raw.split(". ").collect();
+    if parts.len() <= 1 {
+        parts = vec![raw];
+    }
+    for part in parts {
+        let p = part.trim();
+        if p.len() < 5 || p.len() > 260 {
+            continue;
+        }
+        if title.is_some_and(|t| p.contains(t)) {
+            continue;
+        }
+        let l = p.to_ascii_lowercase();
+        if is_venue_like(p)
+            || l.contains("university")
+            || l.contains("department")
+            || l.contains("vol.")
+            || l.contains("pp.")
+        {
+            return Some(
+                p.trim_matches(|c: char| c == ',' || c == '.' || c == ';')
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
+fn parse_volume_issue_pages(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
+    static VIP: OnceLock<Regex> = OnceLock::new();
+    static VOL: OnceLock<Regex> = OnceLock::new();
+    static ISSUE: OnceLock<Regex> = OnceLock::new();
+    static PAGES: OnceLock<Regex> = OnceLock::new();
+    let vip = VIP.get_or_init(|| {
+        Regex::new(r"\b(\d{1,4})\s*\((\d{1,3})\)\s*[,:]?\s*(\d{1,6}\s*[-–]\s*\d{1,6})").expect("vip")
+    });
+    let vol = VOL.get_or_init(|| Regex::new(r"(?i)\bvol(?:ume)?\.?\s*(\d{1,4})").expect("vol"));
+    let issue = ISSUE.get_or_init(|| Regex::new(r"(?i)\b(?:no|issue)\.?\s*(\d{1,3})").expect("issue"));
+    let pages = PAGES.get_or_init(|| Regex::new(r"(?i)\bpp?\.?\s*(\d{1,6}\s*[-–]\s*\d{1,6})").expect("pages"));
+
+    if let Some(c) = vip.captures(raw) {
+        return (
+            Some(c[1].to_string()),
+            Some(c[2].to_string()),
+            Some(c[3].replace(' ', "").replace('–', "-")),
+        );
+    }
+    (
+        vol.captures(raw).map(|c| c[1].to_string()),
+        issue.captures(raw).map(|c| c[1].to_string()),
+        pages
+            .captures(raw)
+            .map(|c| c[1].replace(' ', "").replace('–', "-")),
+    )
+}
+
+fn parse_publisher(raw: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(Elsevier|Springer|IEEE|ACM|Wiley|Taylor\s*&\s*Francis|SAGE|Nature|Science|AAAS|MDPI|Frontiers|Cambridge University Press|Oxford University Press)\b")
+            .expect("publisher")
+    });
+    re.find(raw).map(|m| m.as_str().to_string())
+}

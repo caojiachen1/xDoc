@@ -10,7 +10,7 @@ use tauri::{Emitter, State};
 
 use super::{
     copy_from_cache, image_to_data_url, load_document_as_image, make_cache_key, resolve_model_path,
-    CachedInference, DetectionResponse, LayoutBox, LayoutEngine, ModelState, ModelDownloadProgress,
+    trim_cache, CachedInference, DetectionResponse, LayoutBox, LayoutEngine, ModelState, ModelDownloadProgress,
     TauriProgress, V4Engine,
 };
 use crate::ppdl_ffi::{PpdlBackend, PPDL_IMG_SIZE};
@@ -230,11 +230,11 @@ pub(crate) async fn run_doclayout(
                 page_count,
                 preview_data_url: Some(preview_data_url.clone()),
             };
-            state
-                .inference_cache
-                .lock()
-                .unwrap()
-                .insert(cache_key, entry);
+            {
+                let mut cache = state.inference_cache.lock().unwrap();
+                cache.insert(cache_key.clone(), entry);
+                trim_cache(&mut cache, 96, &cache_key);
+            }
 
             (
                 inferred_boxes,
@@ -571,7 +571,7 @@ pub(crate) fn infer_layout_boxes_ctx(
             std::path::Path::new(f).file_name().and_then(|s| s.to_str()).unwrap_or(f), p))
         .unwrap_or_else(|| "-".to_string());
     let mut top = boxes.iter().cloned().collect::<Vec<_>>();
-    top.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+    top.sort_by(|a, b| b.score.total_cmp(&a.score));
     let top_desc = top.iter().take(3)
         .map(|b| format!("cls{}={:.3}", b.cls_id, b.score))
         .collect::<Vec<_>>()
@@ -656,7 +656,7 @@ pub(crate) fn infer_layout_boxes_ggml(
 
     // detailed per-inference log (stderr; visible in `pnpm tauri dev` console)
     let mut top = dets.iter().cloned().collect::<Vec<_>>();
-    top.sort_by(|a, b| b[1].partial_cmp(&a[1]).unwrap());
+    top.sort_by(|a, b| b[1].total_cmp(&a[1]));
     let top_desc = top.iter().take(3)
         .map(|r| format!("cls{}={:.3}", r[0] as u32, r[1]))
         .collect::<Vec<_>>()

@@ -23,8 +23,8 @@ fn main() {
     if bin.is_empty() {
         // zeros tensor: model still produces 300 rows
         let input = vec![0f32; 3 * 800 * 800];
-        let dets = backend.infer(&input, ori_h, ori_w).expect("infer failed");
-        println!("rows={}", dets.len());
+        let (dets, infer_ms) = backend.infer(&input, ori_h, ori_w).expect("infer failed");
+        println!("rows={} infer_ms={:.2}", dets.len(), infer_ms);
         return;
     }
 
@@ -35,10 +35,10 @@ fn main() {
         .collect();
     assert_eq!(input.len(), 3 * 800 * 800);
 
-    let dets = backend.infer(&input, ori_h, ori_w).expect("infer failed");
+    let (dets, infer_ms) = backend.infer(&input, ori_h, ori_w).expect("infer failed");
     let mut rows: Vec<&[f32; 7]> = dets.iter().filter(|r| r[1] >= 0.3).collect();
-    println!("rows={} conf(>=0.3)={}", dets.len(), rows.len());
-    rows.sort_by(|a, b| b[1].partial_cmp(&a[1]).unwrap());
+    println!("rows={} conf(>=0.3)={} infer_ms={:.2}", dets.len(), rows.len(), infer_ms);
+    rows.sort_by(|a, b| b[1].total_cmp(&a[1]));
     for r in rows.iter().take(5) {
         println!("  cls={} score={:.3} box=({:.0},{:.0},{:.0},{:.0}) order={}",
             r[0] as u32, r[1], r[2], r[3], r[4], r[5], r[6] as u32);

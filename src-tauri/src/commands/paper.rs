@@ -83,16 +83,31 @@ pub(crate) fn paper_delete(id: String, db: State<'_, SettingsDb>) -> Result<(), 
     // ── Delete associated files on disk ──
     if let Some(mp) = managed_path {
         let p = Path::new(&mp);
-        // Delete the managed PDF file
-        if p.exists() {
-            let _ = std::fs::remove_file(p);
-        }
-        // Delete grobid cache file (<stem>.grobid.json alongside the PDF)
-        let grobid_cache = p.with_file_name(
-            format!("{}.grobid.json", p.file_stem().unwrap_or_default().to_string_lossy()),
-        );
-        if grobid_cache.exists() {
-            let _ = std::fs::remove_file(&grobid_cache);
+        // Only ever delete files inside the managed papers directory. A
+        // tampered DB (or IPC call) must not be able to remove arbitrary files.
+        let papers_dir = crate::settings_db::get_papers_dir();
+        let inside_papers = match (papers_dir.canonicalize(), p.canonicalize()) {
+            (Ok(dir), Ok(file)) => file.starts_with(&dir),
+            _ => false,
+        };
+        if !inside_papers {
+            eprintln!(
+                "[paper] refusing to delete file outside papers dir: {}",
+                p.display()
+            );
+        } else {
+            // Delete the managed PDF file
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+            // Delete grobid cache file (<stem>.grobid.json alongside the PDF)
+            let grobid_cache = p.with_file_name(format!(
+                "{}.grobid.json",
+                p.file_stem().unwrap_or_default().to_string_lossy()
+            ));
+            if grobid_cache.exists() {
+                let _ = std::fs::remove_file(&grobid_cache);
+            }
         }
     }
 
@@ -125,8 +140,31 @@ pub(crate) fn paper_file_size(file_path: String) -> Result<i64, String> {
         .map_err(|e| format!("Failed to get file size: {e}"))
 }
 
+/// Batch variant used when hydrating a library whose rows predate file_size.
+/// One IPC round-trip instead of one per paper.
 #[tauri::command]
-pub(crate) fn paper_rename(old_path: String, new_title: String) -> Result<String, String> {
+pub(crate) async fn paper_file_sizes(paths: Vec<String>) -> Result<Vec<Option<i64>>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .iter()
+            .map(|p| {
+                std::fs::metadata(p)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len() as i64)
+            })
+            .collect::<Vec<Option<i64>>>()
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking failed: {e}"))
+}
+
+#[tauri::command]
+pub(crate) fn paper_rename(
+    old_path: String,
+    new_title: String,
+    db: State<'_, SettingsDb>,
+) -> Result<String, String> {
     let old = Path::new(&old_path);
     if !old.exists() {
         return Err(format!("File not found: {}", old_path));
@@ -212,5 +250,18 @@ pub(crate) fn paper_rename(old_path: String, new_title: String) -> Result<String
         }
     }
 
-    Ok(final_path.to_string_lossy().to_string())
+    // Annotations and the papers row are keyed by path; migrate them so the
+    // renamed PDF does not lose its highlights or disappear from the library.
+    let old_str = old.to_string_lossy().to_string();
+    let new_str = final_path.to_string_lossy().to_string();
+    if old_str != new_str {
+        if let Err(e) = db.rename_annotations(&old_str, &new_str) {
+            eprintln!("[paper_rename] failed to migrate annotations: {e}");
+        }
+        if let Err(e) = db.update_paper_managed_path(&old_str, &new_str) {
+            eprintln!("[paper_rename] failed to update paper path: {e}");
+        }
+    }
+
+    Ok(new_str)
 }

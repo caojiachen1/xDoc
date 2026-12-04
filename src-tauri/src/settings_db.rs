@@ -2,7 +2,7 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The C-drive directory where we persist user settings.
 const DB_DIR: &str = "C:\\xDoc";
@@ -81,6 +81,8 @@ pub struct PaperRecord {
     pub language: Option<String>,
     pub keywords: Option<String>,      // JSON array
     pub metadata_extracted: bool,
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 /// Owns the SQLite connection. Wrapped in a Tauri-managed state.
@@ -90,10 +92,48 @@ pub struct SettingsDb {
 }
 
 impl SettingsDb {
-    /// Open (or create) the settings database at `C:\xDoc\settings.db`.
+    /// Open (or create) the settings database.
+    ///
+    /// Tries `C:\xDoc` first (legacy location), then the per-user local app
+    /// data directory, the executable directory and the temp directory. Every
+    /// candidate gets the full schema, so a fallback database is fully usable.
     pub fn open() -> Result<Self> {
-        let dir = PathBuf::from(DB_DIR);
-        std::fs::create_dir_all(&dir)
+        let mut candidates: Vec<PathBuf> = vec![PathBuf::from(DB_DIR)];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(local).join("xDoc"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                candidates.push(parent.join("xDocData"));
+            }
+        }
+        candidates.push(std::env::temp_dir().join("xDoc"));
+
+        let mut last_error: Option<anyhow::Error> = None;
+        for dir in candidates {
+            // Never silently abandon an existing database: a transient lock or
+            // corruption must surface, not look like an empty fresh library.
+            let existing_db = dir.join(DB_FILE).exists();
+            match Self::open_at(&dir) {
+                Ok(db) => {
+                    eprintln!("[db] using {}", db.path.display());
+                    return Ok(db);
+                }
+                Err(e) => {
+                    eprintln!("[db] cannot use {}: {e}", dir.display());
+                    if existing_db {
+                        return Err(e);
+                    }
+                    last_error = Some(e);
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no writable directory for settings.db")))
+    }
+
+    fn open_at(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir)
             .map_err(|e| anyhow::anyhow!("无法创建数据库目录 {}: {}", dir.display(), e))?;
         let path = dir.join(DB_FILE);
 
@@ -147,7 +187,8 @@ impl SettingsDb {
                 isbn                TEXT,
                 language            TEXT,
                 keywords            TEXT,
-                metadata_extracted  INTEGER DEFAULT 0
+                metadata_extracted  INTEGER DEFAULT 0,
+                favorite            INTEGER NOT NULL DEFAULT 0
              )",
             [],
         )
@@ -167,6 +208,26 @@ impl SettingsDb {
             if !has_col {
                 conn.execute("ALTER TABLE papers ADD COLUMN abstract_translation TEXT", [])
                     .map_err(|e| anyhow::anyhow!("迁移 abstract_translation 列失败: {e}"))?;
+            }
+        }
+
+        // Migration: add favorite column if missing (for existing DBs)
+        {
+            let has_col: bool = conn
+                .prepare("PRAGMA table_info(papers)")
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map([], |row| {
+                        Ok(row.get::<_, String>(1)?)
+                    })?;
+                    Ok(rows.filter_map(|r| r.ok()).any(|name| name == "favorite"))
+                })
+                .unwrap_or(false);
+            if !has_col {
+                conn.execute(
+                    "ALTER TABLE papers ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| anyhow::anyhow!("迁移 favorite 列失败: {e}"))?;
             }
         }
 
@@ -356,13 +417,13 @@ impl SettingsDb {
                 last_read_date, file_size, title, title_translation,
                 authors, abstract_text, abstract_translation, journal, publisher, date,
                 volume, issue, pages, doi, url, journal_abbrev,
-                issn, isbn, language, keywords, metadata_extracted
+                issn, isbn, language, keywords, metadata_extracted, favorite
              ) VALUES (
                 ?1,  ?2,  ?3,  ?4,  ?5,
                 ?6,  ?7,  ?8,  ?9,
                 ?10, ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25, ?26
+                ?22, ?23, ?24, ?25, ?26, ?27
              )
              ON CONFLICT(id) DO UPDATE SET
                 name                 = excluded.name,
@@ -389,7 +450,8 @@ impl SettingsDb {
                 isbn                 = excluded.isbn,
                 language             = excluded.language,
                 keywords             = excluded.keywords,
-                metadata_extracted   = excluded.metadata_extracted",
+                metadata_extracted   = excluded.metadata_extracted,
+                favorite             = excluded.favorite",
             params![
                 paper.id,
                 paper.name,
@@ -417,6 +479,7 @@ impl SettingsDb {
                 paper.language,
                 paper.keywords,
                 paper.metadata_extracted as i32,
+                paper.favorite as i32,
             ],
         )?;
         Ok(())
@@ -430,7 +493,7 @@ impl SettingsDb {
                     last_read_date, file_size, title, title_translation,
                     authors, abstract_text, abstract_translation, journal, publisher, date,
                     volume, issue, pages, doi, url, journal_abbrev,
-                    issn, isbn, language, keywords, metadata_extracted
+                    issn, isbn, language, keywords, metadata_extracted, favorite
              FROM papers ORDER BY import_date DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -461,6 +524,7 @@ impl SettingsDb {
                 language: row.get(23)?,
                 keywords: row.get(24)?,
                 metadata_extracted: row.get::<_, i32>(25)? != 0,
+                favorite: row.get::<_, i32>(26).unwrap_or(0) != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -530,6 +594,26 @@ impl SettingsDb {
     pub fn delete_annotations(&self, file_path: &str) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM annotations WHERE file_path = ?1", params![file_path])?;
+        Ok(())
+    }
+
+    /// Move annotation records when the underlying PDF is renamed.
+    pub fn rename_annotations(&self, old_path: &str, new_path: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE OR REPLACE annotations SET file_path = ?2 WHERE file_path = ?1",
+            params![old_path, new_path],
+        )?;
+        Ok(())
+    }
+
+    /// Keep the managed path in sync after a file rename.
+    pub fn update_paper_managed_path(&self, old_path: &str, new_path: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE papers SET managed_path = ?2 WHERE managed_path = ?1",
+            params![old_path, new_path],
+        )?;
         Ok(())
     }
 
@@ -1003,10 +1087,14 @@ impl SettingsDb {
             return Ok(vec![]);
         }
 
-        let pattern = format!("%{}%", trimmed);
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{}%", escaped);
         let mut stmt = conn.prepare(
             "SELECT page_index, text FROM papers_fts
-             WHERE paper_id = ?1 AND text LIKE ?2
+             WHERE paper_id = ?1 AND text LIKE ?2 ESCAPE '\\'
              ORDER BY page_index
              LIMIT ?3",
         )?;
@@ -1116,14 +1204,24 @@ impl SettingsDb {
         ymin: i32,
         xmax: i32,
         ymax: i32,
+        model_id: &str,
     ) -> Result<Option<String>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT text FROM ocr_paragraph_cache
              WHERE paper_id = ?1 AND page_index = ?2
-               AND xmin = ?3 AND ymin = ?4 AND xmax = ?5 AND ymax = ?6",
+               AND xmin = ?3 AND ymin = ?4 AND xmax = ?5 AND ymax = ?6
+               AND COALESCE(model_id, '') = ?7",
         )?;
-        let mut rows = stmt.query(params![paper_id, page_index as i32, xmin, ymin, xmax, ymax])?;
+        let mut rows = stmt.query(params![
+            paper_id,
+            page_index as i32,
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+            model_id
+        ])?;
         if let Some(row) = rows.next()? {
             Ok(Some(row.get(0)?))
         } else {

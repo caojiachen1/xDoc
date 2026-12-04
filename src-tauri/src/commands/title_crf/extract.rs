@@ -24,6 +24,7 @@ pub struct Token {
 pub struct Line {
     pub tokens: Vec<Token>,
     pub left: f32,
+    pub right: f32,
     pub top: f32,
     pub bottom: f32,
     pub font_size: f32,
@@ -49,6 +50,14 @@ struct Ch {
     space_before: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct PageBlocks {
+    pub page_index: u16,
+    pub blocks: Vec<Block>,
+    pub raw_text: String,
+}
+
+/// Extract the first `page_index` page. Kept for the fast title path.
 pub fn extract_page(pdfium: &Pdfium, pdf: &Path, page_index: u16) -> Result<Vec<Block>, String> {
     let doc = pdfium
         .load_pdf_from_file(pdf, None)
@@ -57,6 +66,38 @@ pub fn extract_page(pdfium: &Pdfium, pdf: &Path, page_index: u16) -> Result<Vec<
         .pages()
         .get(page_index)
         .map_err(|e| format!("读取页面失败: {e}"))?;
+    extract_page_blocks(&page)
+}
+
+/// Extract every page with one PDFium document handle. The old per-page path
+/// reopened the file for each page, which dominated parse time on long papers.
+pub fn extract_document(
+    pdfium: &Pdfium,
+    pdf: &Path,
+    max_pages: Option<u16>,
+) -> Result<Vec<PageBlocks>, String> {
+    let doc = pdfium
+        .load_pdf_from_file(pdf, None)
+        .map_err(|e| format!("打开 PDF 失败: {e}"))?;
+    let count = doc.pages().len();
+    let limit = max_pages.unwrap_or(count).min(count);
+    let mut pages = Vec::with_capacity(limit as usize);
+    for i in 0..limit {
+        let page = doc
+            .pages()
+            .get(i)
+            .map_err(|e| format!("读取页面失败: {e}"))?;
+        let raw_text = page.text().map(|t| t.all()).unwrap_or_default();
+        pages.push(PageBlocks {
+            page_index: i,
+            blocks: extract_page_blocks(&page)?,
+            raw_text,
+        });
+    }
+    Ok(pages)
+}
+
+fn extract_page_blocks(page: &PdfPage<'_>) -> Result<Vec<Block>, String> {
     let text = page.text().map_err(|e| format!("抽取文本层失败: {e}"))?;
 
     let mut chars: Vec<Ch> = Vec::with_capacity(text.len() as usize);
@@ -101,27 +142,51 @@ pub fn extract_page(pdfium: &Pdfium, pdf: &Path, page_index: u16) -> Result<Vec<
             .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    let mut lines: Vec<Vec<Ch>> = Vec::new();
+    // First group characters into horizontal rows, then split each row at
+    // large x gaps. Two-column papers and arXiv sidebars otherwise merge into
+    // one "line" and interleave unrelated text.
+    let mut rows: Vec<Vec<Ch>> = Vec::new();
     let mut line_cy = 0f32;
     let mut line_fs = 0f32;
     for ch in chars {
-        if lines.is_empty() {
+        if rows.is_empty() {
             line_cy = ch.cy;
             line_fs = ch.fs;
-            lines.push(vec![ch]);
+            rows.push(vec![ch]);
             continue;
         }
         let tol = 0.45 * line_fs.max(ch.fs);
         if (ch.cy - line_cy).abs() <= tol {
             line_cy = (line_cy * 0.8) + (ch.cy * 0.2);
-            lines.last_mut().unwrap().push(ch);
+            rows.last_mut().unwrap().push(ch);
         } else {
             line_cy = ch.cy;
             line_fs = ch.fs;
-            lines.push(vec![ch]);
+            rows.push(vec![ch]);
         }
     }
 
+    let mut lines: Vec<Vec<Ch>> = Vec::new();
+    for mut row in rows {
+        row.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut segment: Vec<Ch> = Vec::new();
+        let mut prev_right: Option<f32> = None;
+        let mut prev_fs = 0f32;
+        for ch in row {
+            let gap = prev_right.map(|r| ch.x0 - r).unwrap_or(0.0);
+            if !segment.is_empty() && gap > 1.15 * prev_fs.max(ch.fs).max(1.0) {
+                lines.push(std::mem::take(&mut segment));
+            }
+            prev_right = Some(ch.x1);
+            prev_fs = ch.fs;
+            segment.push(ch);
+        }
+        if !segment.is_empty() {
+            lines.push(segment);
+        }
+    }
+
+    let page_width = page.width().value;
     let mut out_lines: Vec<Line> = Vec::new();
     for mut chars in lines {
         chars.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
@@ -180,27 +245,106 @@ pub fn extract_page(pdfium: &Pdfium, pdf: &Path, page_index: u16) -> Result<Vec<
             continue;
         }
         let left = tokens.first().map(|t| t.x).unwrap_or(0.0);
+        let right = tokens.last().map(|t| t.x + t.width).unwrap_or(left);
         let top = chars.iter().map(|c| c.top).fold(f32::MIN, f32::max);
         let bottom = chars.iter().map(|c| c.bottom).fold(f32::MAX, f32::min);
         let font_size = median(&chars.iter().map(|c| c.fs).collect::<Vec<_>>());
         out_lines.push(Line {
             tokens,
             left,
+            right,
             top,
             bottom,
             font_size,
         });
     }
 
-    // Re-sort lines by visual position: out_lines is already in reading order
-    // from the char sort, but char-grouping can interleave; sort defensively.
+    // Drop rotated margin artifacts (arXiv stamps, vertical watermarks): they
+    // are narrow strips pinned to the left/right edge.
+    let margin = page_width * 0.08;
+    let narrow = page_width * 0.12;
+    out_lines.retain(|l| {
+        let w = l.right - l.left;
+        !(w < narrow && (l.left < margin || l.right > page_width - margin))
+    });
+
+    // Re-sort lines by visual position, then restore column reading order:
+    // full-width lines are separators, each band is read left column first.
     out_lines.sort_by(|a, b| {
         b.top
             .partial_cmp(&a.top)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    let out_lines = reorder_columns(out_lines, page_width);
 
     Ok(group_blocks(out_lines))
+}
+
+/// Reconstruct two-column reading order. Lines wider than 58% of the page are
+/// treated as full-width separators (title, abstract, section headers).
+fn reorder_columns(lines: Vec<Line>, page_width: f32) -> Vec<Line> {
+    if lines.is_empty() || page_width <= 0.0 {
+        return lines;
+    }
+    let full_threshold = page_width * 0.58;
+
+    let mut out: Vec<Line> = Vec::new();
+    let mut band: Vec<Line> = Vec::new();
+
+    let flush = |band: &mut Vec<Line>, out: &mut Vec<Line>| {
+        if band.is_empty() {
+            return;
+        }
+        // Detect an arbitrary number of columns. Reference pages are often
+        // three columns wide, where the old left/right split interleaved them.
+        let mut starts: Vec<f32> = band.iter().map(|l| l.left).collect();
+        starts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut columns: Vec<f32> = Vec::new();
+        for x in starts {
+            if columns
+                .last()
+                .map_or(true, |last| (x - *last).abs() > 18.0)
+            {
+                columns.push(x);
+            }
+        }
+        if columns.len() > 1 {
+            for column in &columns {
+                let mut group: Vec<Line> = band
+                    .iter()
+                    .filter(|l| {
+                        columns
+                            .iter()
+                            .min_by(|a, b| {
+                                (l.left - **a)
+                                    .abs()
+                                    .partial_cmp(&(l.left - **b).abs())
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .is_some_and(|nearest| (nearest - column).abs() < f32::EPSILON)
+                    })
+                    .cloned()
+                    .collect();
+                group.sort_by(|a, b| b.top.partial_cmp(&a.top).unwrap_or(std::cmp::Ordering::Equal));
+                out.extend(group);
+            }
+        } else {
+            band.sort_by(|a, b| b.top.partial_cmp(&a.top).unwrap_or(std::cmp::Ordering::Equal));
+            out.append(band);
+        }
+        band.clear();
+    };
+
+    for line in lines {
+        if line.right - line.left > full_threshold {
+            flush(&mut band, &mut out);
+            out.push(line);
+        } else {
+            band.push(line);
+        }
+    }
+    flush(&mut band, &mut out);
+    out
 }
 
 fn group_blocks(lines: Vec<Line>) -> Vec<Block> {
