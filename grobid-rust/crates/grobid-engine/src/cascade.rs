@@ -94,14 +94,21 @@ pub fn post_process_figure_captions(
     doc: &Document,
     factory: &crate::features::FeatureFactory,
     model: &CrfModel,
+    bib_ref_callout_type: &str,
+    known_labels: &std::collections::HashSet<String>,
 ) {
     for figure in figures {
         if figure.caption_layout_tokens.is_empty() {
             continue;
         }
-        if let Some((labels, tokens)) =
-            crate::fulltext::process_short(doc, &figure.caption_layout_tokens, factory, model)
-        {
+        if let Some((labels, tokens)) = crate::fulltext::process_short_with_callout(
+            doc,
+            &figure.caption_layout_tokens,
+            factory,
+            model,
+            bib_ref_callout_type,
+            known_labels,
+        ) {
             figure.labeled_caption = Some(labels);
             figure.caption_layout_tokens = tokens;
         }
@@ -114,23 +121,32 @@ pub fn post_process_table_captions(
     doc: &Document,
     factory: &crate::features::FeatureFactory,
     model: &CrfModel,
+    bib_ref_callout_type: &str,
+    known_labels: &std::collections::HashSet<String>,
 ) {
     for table in tables {
         if !table.figure.caption_layout_tokens.is_empty() {
-            if let Some((labels, tokens)) = crate::fulltext::process_short(
+            if let Some((labels, tokens)) = crate::fulltext::process_short_with_callout(
                 doc,
                 &table.figure.caption_layout_tokens,
                 factory,
                 model,
+                bib_ref_callout_type,
+                known_labels,
             ) {
                 table.figure.labeled_caption = Some(labels);
                 table.figure.caption_layout_tokens = tokens;
             }
         }
         if !table.note_layout_tokens.is_empty() {
-            if let Some((labels, tokens)) =
-                crate::fulltext::process_short(doc, &table.note_layout_tokens, factory, model)
-            {
+            if let Some((labels, tokens)) = crate::fulltext::process_short_with_callout(
+                doc,
+                &table.note_layout_tokens,
+                factory,
+                model,
+                bib_ref_callout_type,
+                known_labels,
+            ) {
                 table.labeled_note = Some(labels);
                 table.note_layout_tokens = tokens;
             }
@@ -249,6 +265,9 @@ pub fn process_figures(
         }
         let cluster_tokens = cluster.concat_tokens();
         let labels = model.label(&cluster.feature_block());
+        if std::env::var_os("GROBID_TRACE_FIGLABELS").is_some() {
+            eprintln!("FIGLABELS {:?}", labels.lines().take(12).collect::<Vec<_>>());
+        }
         let mut figure = figure_extraction_result(&cluster_tokens, &labels);
         figure.layout_tokens = cluster_tokens.clone();
         figure.block_ptrs = block_ptrs(&cluster_tokens);
@@ -260,6 +279,92 @@ pub fn process_figures(
         figures.push(figure);
     }
     figures
+}
+
+/// `Document.assignGraphicObjectsToFigures` — the part that re-derives the
+/// caption token span from the figure blocks. It runs even when the ALTO has
+/// no images, and Java uses it before checking `isCompleteForTEI`.
+pub fn assign_graphic_objects_to_figures(doc: &Document, figures: &mut [Figure]) {
+    let block_box = |block: &grobid_core::layout::Block| -> BoundingBox {
+        block.bounding_box.clone().unwrap_or_else(|| {
+            let mut box_ = BoundingBox::from_layout_token(&block.tokens[0]);
+            for token in &block.tokens[1..] {
+                box_ = box_.bound_box(&BoundingBox::from_layout_token(token));
+            }
+            box_
+        })
+    };
+    let box_distance = |a: &BoundingBox, b: &BoundingBox| -> f64 {
+        let ax = a.x + a.width / 2.0;
+        let ay = a.y + a.height / 2.0;
+        let bx = b.x + b.width / 2.0;
+        let by = b.y + b.height / 2.0;
+        ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
+    };
+
+    for figure in figures.iter_mut() {
+        let mut result: Vec<LayoutToken> = Vec::new();
+        let mut discarded: Vec<Vec<LayoutToken>> = Vec::new();
+        let ptrs = figure.block_ptrs.clone();
+        let mut index = 0usize;
+        while index < ptrs.len() {
+            let Some(block) = doc.blocks.get(ptrs[index] as usize) else {
+                index += 1;
+                continue;
+            };
+            let norm = Document::normalize_tokens_text(&block.tokens)
+                .trim()
+                .to_lowercase();
+            let starts_figure = ["fig", "abb", "scheme", "photo", "gambar", "quadro", "wykres", "fuente", "video"]
+                .iter()
+                .any(|prefix| norm.starts_with(prefix));
+            if starts_figure {
+                result.extend(block.tokens.iter().cloned());
+                let mut prev_box = block_box(block);
+                index += 1;
+                while index < ptrs.len() {
+                    let Some(next) = doc.blocks.get(ptrs[index] as usize) else {
+                        index += 1;
+                        continue;
+                    };
+                    let next_box = block_box(next);
+                    if box_distance(&prev_box, &next_box) < 15.0 {
+                        result.extend(next.tokens.iter().cloned());
+                        prev_box = next_box;
+                        index += 1;
+                    } else {
+                        discarded.push(next.tokens.clone());
+                        index += 1;
+                        break;
+                    }
+                }
+                break;
+            } else {
+                let figure_text = Document::normalize_tokens_text(&figure.layout_tokens).to_lowercase();
+                if !Document::normalize_tokens_text(&block.tokens)
+                    .trim()
+                    .to_lowercase()
+                    .contains(figure_text.trim())
+                {
+                    figure.discarded_pieces_tokens.push(block.tokens.clone());
+                }
+            }
+            index += 1;
+        }
+        if !result.is_empty() {
+            if std::env::var_os("GROBID_TRACE_FIGTOK").is_some() {
+                eprintln!(
+                    "FIGTOK id={:?} head={:?}",
+                    figure.id,
+                    result.iter().take(12).map(|t| t.text.as_str()).collect::<Vec<_>>()
+                );
+            }
+            figure.caption = Document::normalize_tokens_text(&result);
+            figure.caption_layout_tokens = result.clone();
+            figure.layout_tokens = result;
+            figure.discarded_pieces_tokens.extend(discarded);
+        }
+    }
 }
 
 /// `FullTextParser.processTables` without `Document.postProcessTables`, which
@@ -335,22 +440,6 @@ pub fn process_equations(
 
     if let Some(equation) = current {
         results.push(equation);
-    }
-    // Java's label cluster often carries the surrounding equation-number sugar,
-    // e.g. content `... = 0, (` followed by label `1` and a stray `)` cluster.
-    // Fold that pattern into a `(1)` label before assigning ids.
-    let mut index = 0usize;
-    while index + 1 < results.len() {
-        let split_sugar = results[index].content.trim_end().ends_with('(')
-            && !results[index].label.is_empty()
-            && results[index + 1].content.trim() == ")";
-        if split_sugar {
-            let content = results[index].content.trim_end();
-            results[index].content = content[..content.len() - 1].to_string();
-            results[index].label = format!("({})", results[index].label);
-            results.remove(index + 1);
-        }
-        index += 1;
     }
     for (index, equation) in results.iter_mut().enumerate() {
         equation.id = Some((start_id + index as i32).to_string());

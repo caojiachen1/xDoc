@@ -118,6 +118,24 @@ pub fn process_short(
     factory: &FeatureFactory,
     model: &grobid_crf::CrfModel,
 ) -> Option<(String, Vec<LayoutToken>)> {
+    process_short_with_callout(
+        doc,
+        tokens,
+        factory,
+        model,
+        "UNKNOWN",
+        &std::collections::HashSet::new(),
+    )
+}
+
+pub fn process_short_with_callout(
+    doc: &Document,
+    tokens: &[LayoutToken],
+    factory: &FeatureFactory,
+    model: &grobid_crf::CrfModel,
+    bib_ref_callout_type: &str,
+    known_labels: &std::collections::HashSet<String>,
+) -> Option<(String, Vec<LayoutToken>)> {
     if tokens.is_empty() {
         return None;
     }
@@ -158,7 +176,19 @@ pub fn process_short(
     pieces.sort_by_key(|piece| (piece.left.block_ptr, piece.left.token_doc_pos));
     pieces.dedup_by_key(|piece| (piece.left.block_ptr, piece.left.token_doc_pos, piece.right.block_ptr, piece.right.token_doc_pos));
 
-    let features = get_body_text_featured(doc, &pieces, factory)?;
+    let features = get_body_text_featured_with_callout_info(
+        doc,
+        &pieces,
+        factory,
+        bib_ref_callout_type,
+        known_labels,
+    )?;
+    if std::env::var_os("GROBID_DUMP_NOTE_FEATURES").is_some()
+        && features.contains("These")
+        && features.contains("theorems")
+    {
+        let _ = std::fs::write("oracle/work/rnote0.features", &features);
+    }
     if features.trim().is_empty() {
         return None;
     }
@@ -212,10 +242,95 @@ pub fn body_tokens_for_labels(
     tokens
 }
 
+/// Infers the `bibRefCalloutType` used by the fulltext feature vector.
+///
+/// Java builds a reference matcher from the bibliographic reference section and
+/// checks whether most entries start with a number or with an author name.
+pub fn infer_bib_ref_callout_type(doc: &Document, pieces: &[DocumentPiece]) -> String {
+    infer_bib_ref_callout_info(doc, pieces).0
+}
+
+pub fn infer_bib_ref_callout_info(
+    doc: &Document,
+    pieces: &[DocumentPiece],
+) -> (String, usize) {
+    use std::collections::BTreeSet;
+
+    let mut seen_blocks = BTreeSet::new();
+    let mut numeric = 0usize;
+    let mut author = 0usize;
+    for piece in pieces {
+        let first = piece.left.block_ptr;
+        let last = piece.right.block_ptr;
+        for block_ptr in first..=last {
+            if !seen_blocks.insert(block_ptr) {
+                continue;
+            }
+            let Some(block) = doc.blocks.get(block_ptr) else {
+                continue;
+            };
+            let Some(token) = block
+                .tokens
+                .iter()
+                .find(|token| !token.text.trim().is_empty() && token.text != "\n")
+            else {
+                continue;
+            };
+            let text = token.text.trim();
+            if std::env::var_os("GROBID_DUMP_REFS").is_some() {
+                let head: String = block
+                    .tokens
+                    .iter()
+                    .take(6)
+                    .map(|t| t.text.as_str())
+                    .collect();
+                eprintln!("REFBLOCK {block_ptr} {:?}", head);
+            }
+            let first_char = text.chars().next();
+            if text.starts_with('[') || first_char.is_some_and(|c| c.is_ascii_digit()) {
+                numeric += 1;
+            } else if first_char.is_some_and(|c| c.is_ascii_alphabetic()) {
+                author += 1;
+            }
+        }
+    }
+    let total = numeric + author;
+    let callout_type = if total == 0 {
+        "UNKNOWN"
+    } else if numeric * 2 > total {
+        "NUMBER"
+    } else if author * 2 > total {
+        "AUTHOR"
+    } else {
+        "UNKNOWN"
+    };
+    (callout_type.to_string(), numeric)
+}
+
 pub fn get_body_text_featured(
     doc: &Document,
     pieces: &[DocumentPiece],
     factory: &FeatureFactory,
+) -> Option<String> {
+    get_body_text_featured_with_callout(doc, pieces, factory, "UNKNOWN")
+}
+
+pub fn get_body_text_featured_with_callout(
+    doc: &Document,
+    pieces: &[DocumentPiece],
+    factory: &FeatureFactory,
+    bib_ref_callout_type: &str,
+) -> Option<String> {
+    let empty = std::collections::HashSet::new();
+    get_body_text_featured_with_callout_info(doc, pieces, factory, bib_ref_callout_type, &empty)
+}
+
+pub fn get_body_text_featured_with_callout_info(
+    doc: &Document,
+    pieces: &[DocumentPiece],
+    factory: &FeatureFactory,
+    bib_ref_callout_type: &str,
+    known_labels: &std::collections::HashSet<String>,
 ) -> Option<String> {
     if pieces.is_empty() || doc.blocks.is_empty() {
         return None;
@@ -531,7 +646,10 @@ pub fn get_body_text_featured(
                     page_pos
                 };
 
-                features.callout_type = Some("UNKNOWN".to_string());
+                features.callout_type = Some(bib_ref_callout_type.to_string());
+                if known_labels.contains(token.text.trim()) {
+                    features.callout_known = true;
+                }
                 if token.superscript {
                     features.superscript = true;
                 }

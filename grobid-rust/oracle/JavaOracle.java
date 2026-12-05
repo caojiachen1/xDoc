@@ -1415,6 +1415,162 @@ public class JavaOracle {
             return;
         }
 
+        if ("fullteitei".equals(mode)) {
+            java.lang.reflect.Field unsafeField =
+                    sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+            unsafeField.setAccessible(true);
+            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) unsafeField.get(null);
+            org.grobid.core.document.DocumentSource source =
+                    (org.grobid.core.document.DocumentSource)
+                            unsafe.allocateInstance(org.grobid.core.document.DocumentSource.class);
+            source.setXmlFile(new File(altoPath));
+            if (pdfPath != null) source.setPdfFile(new File(pdfPath));
+            org.grobid.core.engines.EngineParsers parsers =
+                    new org.grobid.core.engines.EngineParsers();
+            org.grobid.core.engines.TracingFullTextParser parser =
+                    new org.grobid.core.engines.TracingFullTextParser(parsers);
+            Document full = parser.processing(source,
+                    org.grobid.core.engines.config.GrobidAnalysisConfig.defaultInstance());
+            java.nio.file.Files.write(new File(outPath + ".labels").toPath(),
+                    (org.grobid.core.engines.TracingFullTextParser.LAST == null ? ""
+                            : org.grobid.core.engines.TracingFullTextParser.LAST)
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.write(new File(outPath + ".shorts").toPath(),
+                    String.join("\n=====\n",
+                            org.grobid.core.engines.TracingFullTextParser.SHORT_CALLS)
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Object matcher = full.getReferenceMarkerMatcher();
+            if (matcher != null) {
+                try {
+                    java.lang.reflect.Field af = matcher.getClass().getDeclaredField("allLabels");
+                    af.setAccessible(true);
+                    Object labels = af.get(matcher);
+                    java.nio.file.Files.write(new File(outPath + ".refs").toPath(),
+                            String.valueOf(labels).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                } catch (Exception ignored) {
+                }
+            }
+            System.err.println("FIGCOUNT " + full.getFigures().size());
+            for (org.grobid.core.data.Figure f : full.getFigures()) {
+                System.err.println("FIG " + f.getHeader() + " | " + f.getCaption()
+                        + " | complete=" + f.isCompleteForTEI());
+            }
+            java.nio.file.Files.write(
+                    new File(outPath).toPath(),
+                    (full.getTei() == null ? "" : full.getTei())
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return;
+        }
+
+        if ("fulltextprocessed".equals(mode)) {
+            doc.produceStatistics();
+            org.grobid.core.engines.Segmentation segmentation =
+                    new org.grobid.core.engines.Segmentation();
+            String segFeatures = segmentation.getAllLinesFeatured(doc);
+            String segLabelled = segmentation.label(segFeatures);
+            org.grobid.core.document.BasicStructureBuilder.generalResultSegmentation(
+                    doc, segLabelled, doc.getTokenizations());
+            java.util.SortedSet<org.grobid.core.document.DocumentPiece> body =
+                    doc.getDocumentPart(
+                            org.grobid.core.engines.label.SegmentationLabels.BODY);
+            org.grobid.core.engines.EngineParsers parsers =
+                    new org.grobid.core.engines.EngineParsers();
+            org.grobid.core.engines.FullTextParser fullTextParser =
+                    new org.grobid.core.engines.FullTextParser(parsers);
+            org.apache.commons.lang3.tuple.Pair<String,
+                    org.grobid.core.layout.LayoutTokenization> featSeg =
+                    org.grobid.core.engines.FullTextParser.getBodyTextFeatured(doc, body);
+            String labelled = fullTextParser.label(featSeg.getLeft());
+            String afterFixInvalid =
+                    org.grobid.core.utilities.LabelUtils.postProcessFulltextFixInvalidTableOrFigure(labelled);
+            java.lang.reflect.Method processFigures = org.grobid.core.engines.FullTextParser.class
+                    .getDeclaredMethod("processFigures", String.class, List.class, int.class,
+                            org.grobid.core.engines.config.GrobidAnalysisConfig.class);
+            processFigures.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<org.grobid.core.data.Figure> figures =
+                    (List<org.grobid.core.data.Figure>) processFigures.invoke(fullTextParser,
+                            afterFixInvalid, featSeg.getRight().getTokenization(), 0,
+                            org.grobid.core.engines.config.GrobidAnalysisConfig.defaultInstance());
+            doc.setFigures(figures);
+            java.lang.reflect.Method fixFigures = org.grobid.core.engines.FullTextParser.class
+                    .getDeclaredMethod("fixFiguresLabellingResults", Document.class, String.class);
+            fixFigures.setAccessible(true);
+            String afterFixFigures = (String) fixFigures.invoke(null, doc, afterFixInvalid);
+            java.lang.reflect.Method postCaptions = org.grobid.core.engines.FullTextParser.class
+                    .getDeclaredMethod("postProcessFigureCaptions", List.class, Document.class);
+            postCaptions.setAccessible(true);
+            postCaptions.invoke(fullTextParser, figures, doc);
+            java.lang.reflect.Method getBadFigures = org.grobid.core.engines.FullTextParser.class
+                    .getDeclaredMethod("getBadFigures", List.class);
+            getBadFigures.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<org.grobid.core.data.Figure> bad =
+                    (List<org.grobid.core.data.Figure>) getBadFigures.invoke(null, figures);
+            long numberFigures = java.util.Arrays.stream(afterFixFigures.split("\n"))
+                    .filter(r -> r.endsWith("I-<figure>")).count();
+            java.lang.reflect.Method revert = org.grobid.core.engines.FullTextParser.class
+                    .getDeclaredMethod("revertResultsForBadItems", List.class, String.class, boolean.class);
+            revert.setAccessible(true);
+            String afterRevert = (String) revert.invoke(null, bad, afterFixFigures,
+                    figures.size() <= numberFigures);
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\"stages\": {");
+            sb.append("\"raw\": ").append(labelsJson(labelled)).append(", ");
+            sb.append("\"fixInvalid\": ").append(labelsJson(afterFixInvalid)).append(", ");
+            sb.append("\"fixFigures\": ").append(labelsJson(afterFixFigures)).append(", ");
+            sb.append("\"revert\": ").append(labelsJson(afterRevert));
+            sb.append("}, \"figures\": [");
+            for (int i = 0; i < figures.size(); i++) {
+                org.grobid.core.data.Figure f = figures.get(i);
+                if (i > 0) sb.append(",");
+                sb.append("{\"header\": ").append(quote(f.getHeader()))
+                        .append(", \"label\": ").append(quote(f.getLabel()))
+                        .append(", \"caption\": ").append(quote(f.getCaption()))
+                        .append(", \"complete\": ").append(f.isCompleteForTEI())
+                        .append(", \"layoutTokens\": ").append(f.getLayoutTokens().size())
+                        .append(", \"xml\": ").append(quote(firstChars(
+                                f.toTEI(org.grobid.core.engines.config.GrobidAnalysisConfig.defaultInstance(),
+                                        doc, new org.grobid.core.document.TEIFormatter(doc, fullTextParser), null),
+                                400)))
+                        .append("}");
+            }
+            sb.append("], \"bad\": ").append(bad.size());
+            org.grobid.core.document.TEIFormatter fmt =
+                    new org.grobid.core.document.TEIFormatter(doc, fullTextParser);
+            StringBuilder bodyTei = new StringBuilder();
+            fmt.toTEIBody(bodyTei, afterRevert, new org.grobid.core.data.BiblioItem(),
+                    doc.getBibDataSets(),
+                    new org.grobid.core.layout.LayoutTokenization(featSeg.getRight().getTokenization()),
+                    figures, null, null, null, doc,
+                    org.grobid.core.engines.config.GrobidAnalysisConfig.defaultInstance());
+            sb.append(", \"body\": ").append(quote(firstChars(bodyTei.toString(), 6000)));
+            sb.append(", \"clusters\": [");
+            org.grobid.core.tokenization.TaggingTokenClusteror clusteror =
+                    new org.grobid.core.tokenization.TaggingTokenClusteror(
+                            org.grobid.core.GrobidModels.FULLTEXT,
+                            afterRevert, featSeg.getRight().getTokenization());
+            boolean firstCluster = true;
+            for (org.grobid.core.tokenization.TaggingTokenCluster cluster : clusteror.cluster()) {
+                if (cluster == null) continue;
+                String text = org.grobid.core.utilities.LayoutTokensUtil.normalizeText(
+                        cluster.concatTokens());
+                if (!text.contains("Figure") && !text.contains("Field-correlation")
+                        && !text.contains("baryonic") && !text.contains("present treatment")
+                        && !text.contains("Between the times")) continue;
+                if (!firstCluster) sb.append(",");
+                firstCluster = false;
+                sb.append("{\"label\": ").append(quote(cluster.getTaggingLabel().getLabel()))
+                        .append(", \"text\": ").append(quote(text)).append("}");
+            }
+            sb.append("]}");
+            java.nio.file.Files.write(
+                    new File(outPath).toPath(),
+                    sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return;
+        }
+
         if ("full".equals(mode)) {
             doc.produceStatistics();
             org.grobid.core.engines.Segmentation segmentation =
@@ -1584,6 +1740,22 @@ public class JavaOracle {
             return "0.0";
         }
         return String.format(Locale.ROOT, "%.6f", value);
+    }
+
+    private static String firstChars(String value, int limit) {
+        if (value == null) {
+            return null;
+        }
+        return value.length() <= limit ? value : value.substring(0, limit);
+    }
+
+    private static String labelsJson(String labelled) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String line : labelled.split("\n")) {
+            String[] fields = line.trim().split("\\s+");
+            out.add(fields[fields.length - 1]);
+        }
+        return quoteList(out);
     }
 
     private static String quote(String value) {

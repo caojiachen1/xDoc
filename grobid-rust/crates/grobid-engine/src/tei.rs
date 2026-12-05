@@ -10,6 +10,250 @@ pub const VERSION: &str = "0.9.1-SNAPSHOT";
 pub const REVISION: &str = "0.9.0-21-g8ca258576";
 const DEFAULT_PARAMETERS: &str = "startPage=-1, endPage=-1, consolidateCitations=0, consolidateHeader=0, consolidateFunders=0, includeRawAffiliations=false, includeRawCitations=false, includeRawCopyrights=false, generateTeiIds=false, generateTeiCoordinates=null, flavor=null, debugLabelingCollector=disabled";
 
+/// `org.grobid.core.data.Note` as the body formatter needs it.
+#[derive(Clone, Debug, Default)]
+pub struct Note {
+    pub label: Option<String>,
+    pub text: String,
+    pub tokens: Vec<grobid_core::layout::LayoutToken>,
+    pub identifier: String,
+    pub note_type: String,
+    pub labelled: Option<String>,
+    pub rendered: String,
+}
+
+/// `TEIFormatter.getTeiNotes` / `makeNotes`: split a note zone into numbered
+/// notes, consuming the leading number from the layout tokens.
+pub fn build_notes(
+    doc: &grobid_core::layout::Document,
+    pieces: &[grobid_core::layout::DocumentPiece],
+    note_type: &str,
+    start_index: usize,
+) -> Vec<Note> {
+    let mut notes = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for piece in pieces {
+        let mut tokens = Vec::new();
+        for index in piece.left.token_doc_pos..=piece.right.token_doc_pos {
+            if let Some(token) = doc.tokenizations.get(index) {
+                tokens.push(token.clone());
+            }
+        }
+        if tokens.is_empty() {
+            continue;
+        }
+        let text = grobid_core::layout::Document::normalize_tokens_text(&tokens);
+        if text.chars().count() < 6 || seen.contains(&text) {
+            continue;
+        }
+        seen.push(text.clone());
+        make_notes(tokens, &text, note_type, start_index + notes.len(), &mut notes);
+    }
+    for note in &mut notes {
+        note.text = note.text.replace("- ", "");
+    }
+    notes
+}
+
+fn make_notes(
+    tokens: Vec<grobid_core::layout::LayoutToken>,
+    text: &str,
+    note_type: &str,
+    start_index: usize,
+    notes: &mut Vec<Note>,
+) {
+    let mut label = None;
+    let mut current_number = None;
+    let mut rest = text.to_string();
+    let mut label_group = String::new();
+    if let Some((group, remainder)) = split_note_label(text) {
+        label_group = group.clone();
+        let number = group.replace('.', "");
+        current_number = number.trim().parse::<i32>().ok();
+        label = current_number.map(|number| number.to_string());
+        rest = remainder;
+    }
+
+    let mut consumed = 0usize;
+    let mut label_tokens = 0usize;
+    let mut to_consume = label_group.clone();
+    for token in &tokens {
+        if consumed >= label_group.chars().count() {
+            break;
+        }
+        if token.text.is_empty() {
+            label_tokens += 1;
+            continue;
+        }
+        if to_consume.starts_with(&token.text) {
+            consumed += token.text.chars().count();
+            to_consume = to_consume[token.text.len()..].to_string();
+            label_tokens += 1;
+        } else {
+            break;
+        }
+    }
+    let body_tokens = tokens[label_tokens.min(tokens.len())..].to_vec();
+    let identifier = format!("{note_type}_{start_index}");
+    notes.push(Note {
+        label,
+        text: rest.clone(),
+        tokens: body_tokens.clone(),
+        identifier,
+        note_type: note_type.to_string(),
+        labelled: None,
+        rendered: String::new(),
+    });
+
+    if let Some(number) = current_number {
+        let mut next_label = format!(" {}", number + 1);
+        if label_group.contains('.') {
+            next_label.push('.');
+        }
+        if let Some(position) = rest.find(&next_label) {
+            if let Some(note) = notes.last_mut() {
+                note.text = rest[..position].to_string();
+            }
+            let prefix = rest[..position + 1].chars().count();
+            let mut pos = 0usize;
+            let mut previous = Vec::new();
+            let mut next = Vec::new();
+            for token in &body_tokens {
+                if token.text.is_empty() {
+                    continue;
+                }
+                pos += token.text.chars().count();
+                if pos <= prefix {
+                    previous.push(token.clone());
+                } else {
+                    next.push(token.clone());
+                }
+            }
+            if let Some(note) = notes.last_mut() {
+                note.tokens = previous;
+            }
+            let next_text = rest[position + 1..].to_string();
+            if !next.is_empty() && !next_text.is_empty() {
+                make_notes(next, &next_text, note_type, start_index + notes.len(), notes);
+            }
+        }
+    }
+}
+
+fn split_note_label(text: &str) -> Option<(String, String)> {
+    let mut chars = text.char_indices().peekable();
+    let mut saw_digit = false;
+    while let Some((index, ch)) = chars.peek().copied() {
+        if ch.is_ascii_digit() {
+            saw_digit = true;
+            chars.next();
+        } else if ch == '.' && saw_digit {
+            chars.next();
+            break;
+        } else {
+            break;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    let Some((space_index, space)) = chars.next() else {
+        return None;
+    };
+    if !space.is_whitespace() {
+        return None;
+    }
+    let group_end = space_index + space.len_utf8();
+    Some((
+        text[..group_end].to_string(),
+        text[group_end..].to_string(),
+    ))
+}
+
+fn write_notes(out: &mut String, notes: &[Note]) {
+    for note in notes {
+        if std::env::var_os("GROBID_TRACE_NOTES").is_some() {
+            eprintln!("NOTE {} rendered={:?}", note.identifier, note.rendered);
+        }
+        out.push_str(&format!(
+            "\t\t\t<note xmlns=\"http://www.tei-c.org/ns/1.0\" place=\"{}\"",
+            xml_text(&note.note_type)
+        ));
+        if let Some(label) = &note.label {
+            out.push_str(&format!(" n=\"{}\"", xml_text(label)));
+        }
+        out.push_str(&format!(
+            " xml:id=\"{}\"><p>{}</p></note>\n",
+            xml_text(&note.identifier),
+            if note.rendered.is_empty() {
+                xml_text(&note.text)
+            } else {
+                note.rendered.clone()
+            }
+        ));
+    }
+}
+
+/// `TEIFormatter.toTEINote`: short-label the note tokens, then serialize text
+/// clusters and resolve citation markers without adding spaces around the ref.
+pub fn render_note(
+    note: &Note,
+    targets: &std::collections::HashMap<String, usize>,
+) -> String {
+    let Some(labelled) = note.labelled.as_deref() else {
+        return xml_text(&note.text);
+    };
+    let mut out = String::new();
+    for cluster in crate::tokenization::cluster_with_features(labelled, &note.tokens) {
+        if std::env::var_os("GROBID_TRACE_NOTE_CLUSTER").is_some() {
+            let text = grobid_core::layout::Document::normalize_tokens_text(&cluster.concat_tokens());
+            eprintln!("NC {} {:?}", cluster.label, text);
+        }
+        if cluster.label == "<citation_marker>" {
+            let text = grobid_core::layout::Document::normalize_tokens_text(&cluster.concat_tokens());
+            emit_note_bibr(&mut out, &text, targets);
+        } else {
+            let text = grobid_core::layout::Document::normalize_tokens_text(&cluster.concat_tokens());
+            out.push_str(&xml_text(&text));
+        }
+    }
+    out
+}
+
+fn emit_note_bibr(
+    out: &mut String,
+    text: &str,
+    targets: &std::collections::HashMap<String, usize>,
+) {
+    let mut rest = text.trim();
+    while let Some(start) = rest.find('[') {
+        let Some(end_rel) = rest[start..].find(']') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        let before = &rest[..start];
+        if !before.is_empty() {
+            out.push_str(&xml_text(before));
+        }
+        let marker = &rest[start..end];
+        let inner = &rest[start + 1..end - 1];
+        if let Some(target) = targets.get(inner) {
+            out.push_str(&format!(
+                "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                target,
+                xml_text(marker)
+            ));
+        } else {
+            out.push_str(&xml_text(marker));
+            out.push(' ');
+        }
+        rest = &rest[end..];
+    }
+    if !rest.is_empty() {
+        out.push_str(&xml_text(rest));
+    }
+}
+
 fn tabs(out: &mut String, count: usize) {
     for _ in 0..count {
         out.push('\t');
@@ -596,7 +840,8 @@ fn numeric_marker(marker: &str) -> Option<String> {
 fn parse_marker_numbers(inner: &str) -> Option<(Vec<String>, bool)> {
     let mut numbers = Vec::new();
     let mut ranged = false;
-    for part in inner.split(',').map(|part| part.trim()) {
+    let normalized = inner.replace(['–', '−'], "-");
+    for part in normalized.split(',').map(|part| part.trim()) {
         if part.is_empty() {
             return None;
         }
@@ -708,7 +953,120 @@ fn emit_text_bibr(
         }
         rest = &rest[end..];
     }
+    while let Some((start, end, target)) = find_author_span(rest, targets) {
+        out.push_str(&xml_text(&rest[..start]));
+        out.push_str(&format!(
+            "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+            target,
+            html_encode(&rest[start..end])
+        ));
+        *counter += 1;
+        rest = &rest[end..];
+    }
     out.push_str(&xml_text(rest));
+}
+
+fn find_author_span(
+    text: &str,
+    targets: &std::collections::HashMap<String, usize>,
+) -> Option<(usize, usize, usize)> {
+    let lower = text.to_lowercase();
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (key, value) in targets {
+        let Some(spec) = key.strip_prefix("author:") else {
+            continue;
+        };
+        let Some((surname, year)) = spec.split_once('|') else {
+            continue;
+        };
+        let word = surname.split_whitespace().last().unwrap_or(surname);
+        if word.len() < 3 {
+            continue;
+        }
+        let Some(start) = lower.find(word) else {
+            continue;
+        };
+        let search_from = start + word.len();
+        let window_end = (search_from + 32).min(lower.len());
+        let Some(relative) = lower[search_from..window_end].find(year) else {
+            continue;
+        };
+        let mut end = search_from + relative + year.len();
+        if text[end..].starts_with(')') {
+            end += 1;
+        }
+        if best.map(|(best_start, _, _)| start < best_start).unwrap_or(true) {
+            best = Some((start, end, *value));
+        }
+    }
+    best
+}
+
+fn find_author_target(
+    text: &str,
+    targets: &std::collections::HashMap<String, usize>,
+) -> Option<usize> {
+    let lower = text.to_lowercase();
+    let mut years: Vec<String> = Vec::new();
+    let chars: Vec<char> = lower.chars().collect();
+    let mut index = 0usize;
+    while index + 4 <= chars.len() {
+        let candidate: String = chars[index..index + 4].iter().collect();
+        let before_ok = index == 0 || !chars[index - 1].is_ascii_digit();
+        let after_ok = index + 4 == chars.len() || !chars[index + 4].is_ascii_digit();
+        if before_ok
+            && after_ok
+            && (candidate.starts_with("19") || candidate.starts_with("20"))
+            && candidate.chars().all(|ch| ch.is_ascii_digit())
+        {
+            years.push(candidate);
+            index += 4;
+        } else {
+            index += 1;
+        }
+    }
+    if years.len() != 1 {
+        return None;
+    }
+    let year = &years[0];
+    let stop_words = [
+        "the", "this", "that", "these", "those", "see", "figure", "fig", "table", "equation",
+        "section", "in", "we", "however", "for", "on", "and", "of", "a", "an", "by", "with",
+        "from", "as", "at", "et", "al",
+    ];
+    let mut found: Option<usize> = None;
+    let mut candidates = 0usize;
+    for word in text.split(|ch: char| !ch.is_alphanumeric() && ch != '-') {
+        if word.chars().count() < 2 {
+            continue;
+        }
+        let mut chars = word.chars();
+        let Some(first) = chars.next() else {
+            continue;
+        };
+        if !first.is_uppercase() {
+            continue;
+        }
+        let lower_word = word.to_lowercase();
+        if stop_words.contains(&lower_word.as_str()) {
+            continue;
+        }
+        let key = format!("author:{lower_word}|{year}");
+        let Some(target) = targets.get(&key).copied() else {
+            continue;
+        };
+        candidates += 1;
+        match found {
+            Some(existing) if existing != target => return None,
+            Some(_) => {}
+            None => found = Some(target),
+        }
+    }
+    if candidates > 0 {
+        found
+    } else {
+        None
+    }
 }
 
 fn emit_bibr(
@@ -716,6 +1074,7 @@ fn emit_bibr(
     text: &str,
     counter: &mut usize,
     targets: &std::collections::HashMap<String, usize>,
+    keep_unsolved_callout: bool,
 ) {
     let trimmed = text.trim();
     // `[11] [13]`: several adjacent markers form one unsolved marker in Java.
@@ -748,6 +1107,66 @@ fn emit_bibr(
         return;
     }
     let mut rest = trimmed;
+    if trimmed.starts_with('(') && trimmed.ends_with(')') && trimmed.contains(';') {
+        let mut start = 0usize;
+        for (index, ch) in trimmed.char_indices() {
+            if ch == ';' {
+                let end = index + ch.len_utf8();
+                let segment = &trimmed[start..end];
+                if let Some(target) = find_author_target(segment, targets) {
+                    out.push_str(&format!(
+                        "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                        target,
+                        html_encode(segment)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "<ref type=\"bibr\">{}</ref>",
+                        html_encode(segment)
+                    ));
+                }
+                *counter += 1;
+                start = end;
+            }
+        }
+        let segment = &trimmed[start..];
+        if !segment.is_empty() {
+            if let Some(target) = find_author_target(segment, targets) {
+                out.push_str(&format!(
+                    "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                    target,
+                    html_encode(segment)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "<ref type=\"bibr\">{}</ref>",
+                    html_encode(segment)
+                ));
+            }
+            *counter += 1;
+        }
+        return;
+    }
+    if trimmed.starts_with('(') && trimmed.ends_with(')') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if let Some((numbers, _)) = parse_marker_numbers(inner) {
+            for number in &numbers {
+                match targets.get(number).copied() {
+                    Some(target) => out.push_str(&format!(
+                        "<ref type=\"bibr\" target=\"#b{}\">({number})</ref>",
+                        target
+                    )),
+                    None => {
+                        out.push('(');
+                        out.push_str(number);
+                        out.push(')');
+                    }
+                }
+                *counter += 1;
+            }
+            return;
+        }
+    }
     while let Some(start) = rest.find('[') {
         if let Some(end_rel) = rest[start..].find(']') {
             let end = start + end_rel + 1;
@@ -815,7 +1234,40 @@ fn emit_bibr(
         }
     }
     if !rest.trim().is_empty() {
-        out.push_str(&xml_text(rest));
+        let trimmed_rest = rest.trim();
+        if let Some(target) = find_author_target(trimmed_rest, targets) {
+            out.push_str(&format!(
+                "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                target,
+                html_encode(trimmed_rest)
+            ));
+            *counter += 1;
+        } else if let Some((start, end, target)) =
+            find_author_span(trimmed_rest, targets)
+        {
+            if start > 0 {
+                out.push_str(&xml_text(&trimmed_rest[..start]));
+            }
+            out.push_str(&format!(
+                "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                target,
+                html_encode(&trimmed_rest[start..end])
+            ));
+            if end < trimmed_rest.len() {
+                out.push_str(&xml_text(&trimmed_rest[end..]));
+            }
+            *counter += 1;
+        } else if keep_unsolved_callout
+            && (trimmed_rest.starts_with('(') || trimmed_rest.starts_with('['))
+        {
+            out.push_str(&format!(
+                "<ref type=\"bibr\">{}</ref>",
+                xml_text(trimmed_rest)
+            ));
+            *counter += 1;
+        } else {
+            out.push_str(&xml_text(rest));
+        }
     }
 }
 
@@ -826,8 +1278,8 @@ fn write_section(
     ref_counter: &mut usize,
     targets: &std::collections::HashMap<String, usize>,
     figure_count: usize,
-) {
-    if top {
+    keep_unsolved_callout: bool,
+) {    if top {
         out.push_str("<div xmlns=\"http://www.tei-c.org/ns/1.0\">");
     } else {
         out.push_str("<div>");
@@ -852,6 +1304,11 @@ fn write_section(
             equation_at += 1;
         }
         out.push_str("<p>");
+        if std::env::var_os("GROBID_TRACE_INLINE").is_some()
+            && paragraph.text().contains("Hu W")
+        {
+            eprintln!("HU INLINES {:?}", paragraph.inlines);
+        }
         if std::env::var_os("GROBID_TRACE_INLINE").is_some()
             && paragraph
                 .inlines
@@ -916,19 +1373,26 @@ fn write_section(
                     emit_text_bibr(out, text, ref_counter, targets);
                 }
                 crate::bodyassembly::Inline::Bibr(text) => {
-                    emit_bibr(out, text, ref_counter, targets);
+                    emit_bibr(
+                        out,
+                        text,
+                        ref_counter,
+                        targets,
+                        keep_unsolved_callout,
+                    );
                 }
                 crate::bodyassembly::Inline::Figure(text) => {
                     if !out.ends_with(' ') {
                         out.push(' ');
                     }
-                    let number = numeric_marker(text)
-                        .and_then(|value| value.parse::<usize>().ok())
-                        .unwrap_or(1);
-                    if number <= figure_count {
+                    let number = numeric_marker(text);
+                    let target = number
+                        .as_deref()
+                        .and_then(|value| targets.get(&format!("figure:{value}")).copied());
+                    if let Some(target) = target {
                         out.push_str(&format!(
                             "<ref type=\"figure\" target=\"#fig_{}\">{}</ref>",
-                            number.saturating_sub(1),
+                            target,
                             html_encode(text)
                         ));
                     } else {
@@ -937,6 +1401,7 @@ fn write_section(
                             html_encode(text)
                         ));
                     }
+                    let _ = figure_count;
                 }
                 crate::bodyassembly::Inline::Table(text) => {
                     if text.contains(" and ") {
@@ -966,13 +1431,28 @@ fn write_section(
                     if !out.ends_with(' ') {
                         out.push(' ');
                     }
-                    out.push_str(&format!(
-                        "<ref type=\"formula\" target=\"#formula_0\">{}</ref>",
-                        html_encode(text)
-                    ));
+                    let key = format!("formula:{}", text.trim().trim_matches(|ch: char| {
+                        ch.is_whitespace() || "()[]{}.,:;".contains(ch)
+                    }));
+                    if let Some(target) = targets.get(&key) {
+                        out.push_str(&format!(
+                            "<ref type=\"formula\" target=\"#formula_{}\">{}</ref>",
+                            target,
+                            html_encode(text)
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "<ref type=\"formula\">{}</ref>",
+                            html_encode(text)
+                        ));
+                    }
                 }
-                crate::bodyassembly::Inline::Footnote(_) => {
-                    out.push_str("<ref type=\"foot\" target=\"#foot_0\">foot_0</ref>");
+                crate::bodyassembly::Inline::Footnote(identifier) => {
+                    out.push_str(&format!(
+                        "<ref type=\"foot\" target=\"#{}\">{}</ref>",
+                        xml_text(identifier),
+                        xml_text(identifier)
+                    ));
                 }
             }
             index += 1;
@@ -986,7 +1466,15 @@ fn write_section(
         equation_at += 1;
     }
     for child in &section.children {
-        write_section(out, child, false, ref_counter, targets, figure_count);
+        write_section(
+            out,
+            child,
+            false,
+            ref_counter,
+            targets,
+            figure_count,
+            keep_unsolved_callout,
+        );
     }
     out.push_str("</div>");
 }
@@ -997,10 +1485,13 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
     out.push_str(&format!(
         "\t\t\t<biblStruct status=\"extracted\" xml:id=\"b{index}\">\n"
     ));
-    let has_analytic = match item.book_title.as_deref() {
-        Some(book) => item.title.as_deref().is_some_and(|title| title != book),
-        None => item.journal.is_some() || item.serie_title.is_some(),
-    };
+    let has_analytic = !((item.book_title.is_none()
+        && item.journal.is_none()
+        && item.serie_title.is_none())
+        || (item.book_title.is_some()
+            && item.title.is_none()
+            && item.journal.is_none()
+            && item.serie_title.is_none()));
     if has_analytic {
         out.push_str("\t\t\t\t<analytic>\n");
     } else {
@@ -1015,6 +1506,11 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
         } else if item.book_title.is_none() {
             out.push_str("\t\t\t\t\t<title/>\n");
         }
+    } else if let Some(title) = item.title.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t<title level=\"m\" type=\"main\">{}</title>\n",
+            html_encode(title)
+        ));
     } else if item.book_title.is_none() {
         out.push_str("\t\t\t\t\t<title/>\n");
     }
@@ -1037,13 +1533,19 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
             html_encode(arxiv)
         ));
     }
+    if let Some(pubnum) = item.pubnum.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "\t\t\t\t\t<idno>{}</idno>\n",
+            html_encode(&grobid_core::unicode::normalize_space(pubnum))
+        ));
+    }
     if has_analytic {
         out.push_str("\t\t\t\t</analytic>\n\t\t\t\t<monogr>\n");
     }
     if let Some(book) = item.book_title.as_deref() {
         out.push_str(&format!(
             "\t\t\t\t\t<title level=\"m\">{}</title>\n",
-            html_encode(book)
+            html_encode(&book.replace("- ", "-"))
         ));
     } else if let Some(journal) = item.journal.as_deref() {
         out.push_str(&format!(
@@ -1062,6 +1564,89 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
             html_encode(series)
         ));
     }
+    if item.book_title.is_some() {
+        let mut meet_loc = false;
+        if let Some(event) = item.event.as_deref().filter(|value| !value.is_empty()) {
+            out.push_str("\t\t\t\t\t<meeting>");
+            out.push_str(&html_encode(event));
+            if item.location.is_some() || item.town.is_some() || item.country.is_some() {
+                out.push_str("<address>");
+                if let Some(town) = item.town.as_deref() {
+                    out.push_str(&format!("<settlement>{}</settlement>", html_encode(town)));
+                }
+                if let Some(country) = item.country.as_deref() {
+                    out.push_str(&format!("<country>{}</country>", html_encode(country)));
+                }
+                if let Some(location) = item.location.as_deref() {
+                    if item.town.is_none() && item.country.is_none() {
+                        out.push_str(&format!("<addrLine>{}</addrLine>", html_encode(location)));
+                    }
+                }
+                out.push_str("</address>");
+                meet_loc = true;
+            }
+            out.push_str("</meeting>\n");
+        } else if let Some(book_title) = item.book_title.as_deref() {
+            let mut meeting = book_title.trim().to_string();
+            for prefix in [
+                "Proceedings of",
+                "proceedings of",
+                "In Proceedings of the",
+                "In: Proceeding of",
+            ] {
+                if meeting.starts_with(prefix) {
+                    meeting = meeting.replace(prefix, "").trim().to_string();
+                    meeting = grobid_core::unicode::clean_field(&meeting, false)
+                        .unwrap_or(meeting);
+                    out.push_str("\t\t\t\t\t<meeting>");
+                    out.push_str(&html_encode(&meeting));
+                    if item.location.is_some() || item.town.is_some() || item.country.is_some() {
+                        out.push_str("<address>");
+                        if let Some(town) = item.town.as_deref() {
+                            out.push_str(&format!(
+                                "<settlement>{}</settlement>",
+                                html_encode(town)
+                            ));
+                        }
+                        if let Some(country) = item.country.as_deref() {
+                            out.push_str(&format!(
+                                "<country>{}</country>",
+                                html_encode(country)
+                            ));
+                        }
+                        if let Some(location) = item.location.as_deref() {
+                            if item.town.is_none() && item.country.is_none() {
+                                out.push_str(&format!(
+                                    "<addrLine>{}</addrLine>",
+                                    html_encode(location)
+                                ));
+                            }
+                        }
+                        out.push_str("</address>");
+                        meet_loc = true;
+                    }
+                    out.push_str("</meeting>\n");
+                    break;
+                }
+            }
+        }
+        if !meet_loc && (item.location.is_some() || item.town.is_some() || item.country.is_some())
+        {
+            out.push_str("\t\t\t\t\t<meeting><address>");
+            if let Some(town) = item.town.as_deref() {
+                out.push_str(&format!("<settlement>{town}</settlement>"));
+            }
+            if let Some(country) = item.country.as_deref() {
+                out.push_str(&format!("<country>{country}</country>"));
+            }
+            if let Some(location) = item.location.as_deref() {
+                if item.town.is_none() && item.country.is_none() {
+                    out.push_str(&format!("<addrLine>{}</addrLine>", html_encode(location)));
+                }
+            }
+            out.push_str("</address></meeting>\n");
+        }
+    }
     let has_imprint = item.publication_date.is_some()
         || item.normalized_publication_date.is_some()
         || item.page_range.is_some()
@@ -1074,7 +1659,7 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
         if let Some(publisher) = item.publisher.as_deref() {
             publisher_xml = format!(
                 "\t\t\t\t\t\t<publisher>{}</publisher>\n",
-                html_encode(publisher)
+                html_encode(&publisher.replace("- ", "-"))
             );
         }
         let mut date_xml = String::new();
@@ -1123,13 +1708,27 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
             };
         }
         let mut place_xml = String::new();
-        if let Some(place) = item.publisher_place.as_deref() {
+        let place = if item.book_title.is_some() {
+            item.publisher_place.as_deref()
+        } else {
+            item.location
+                .as_deref()
+                .or(item.publisher_place.as_deref())
+        };
+        if let Some(place) = place {
             place_xml = format!(
                 "\t\t\t\t\t\t<pubPlace>{}</pubPlace>\n",
                 html_encode(place)
             );
         }
-        if item.journal.is_some() {
+        if item.book_title.is_some() {
+            out.push_str(&publisher_xml);
+            out.push_str(&date_xml);
+            out.push_str(&volume_xml);
+            out.push_str(&issue_xml);
+            out.push_str(&page_xml);
+            out.push_str(&place_xml);
+        } else if item.journal.is_some() {
             out.push_str(&volume_xml);
             out.push_str(&issue_xml);
             out.push_str(&page_xml);
@@ -1137,8 +1736,8 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
             out.push_str(&publisher_xml);
             out.push_str(&place_xml);
         } else {
-            out.push_str(&publisher_xml);
             out.push_str(&date_xml);
+            out.push_str(&publisher_xml);
             out.push_str(&volume_xml);
             out.push_str(&issue_xml);
             out.push_str(&page_xml);
@@ -1148,10 +1747,40 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
     } else {
         out.push_str("\t\t\t\t\t<imprint/>\n");
     }
-    out.push_str("\t\t\t\t</monogr>\n\t\t\t</biblStruct>\n");
+    out.push_str("\t\t\t\t</monogr>\n");
+    if let Some(note) = item.note.as_deref().filter(|note| !note.trim().is_empty()) {
+        out.push_str(&format!("\t\t\t\t<note>{}</note>\n", html_encode(note)));
+    }
+    out.push_str("\t\t\t</biblStruct>\n");
 }
 
 /// `TEIFormatter.toTEIBack` reference list.
+/// Render one section tree as a standalone `<div>` fragment (`toTEITextPiece`).
+pub fn render_section(
+    section: &crate::bodyassembly::Section,
+    targets: &std::collections::HashMap<String, usize>,
+    figure_count: usize,
+    xmlns: bool,
+    keep_unsolved_callout: bool,
+) -> String {
+    let mut out = String::new();
+    let mut ref_counter = 0usize;
+    write_section(
+        &mut out,
+        section,
+        xmlns,
+        &mut ref_counter,
+        targets,
+        figure_count,
+        keep_unsolved_callout,
+    );
+    out
+}
+
+pub fn render_figure(figure: &grobid_core::data::Figure) -> Option<String> {
+    figure_to_tei(figure)
+}
+
 pub fn to_tei_references(items: &[BiblioItem]) -> String {
     let mut out = String::new();
     out.push_str("\t\t\t<div type=\"references\">\n");
@@ -1174,7 +1803,7 @@ pub fn to_tei_body(
     targets: &std::collections::HashMap<String, usize>,
     back: &str,
 ) -> String {
-    to_tei_body_full(sections, targets, back, &[], &[])
+    to_tei_body_full(sections, targets, back, &[], &[], &[])
 }
 
 pub fn to_tei_body_full(
@@ -1183,6 +1812,7 @@ pub fn to_tei_body_full(
     back: &str,
     figures: &[grobid_core::data::Figure],
     tables: &[grobid_core::data::Table],
+    notes: &[Note],
 ) -> String {
     let mut out = String::new();
     if sections.is_empty() && figures.is_empty() && tables.is_empty() {
@@ -1204,7 +1834,15 @@ pub fn to_tei_body_full(
         if index > 0 {
             out.push('\n');
         }
-        write_section(&mut out, section, true, &mut ref_counter, targets, figure_count);
+        write_section(
+            &mut out,
+            section,
+            true,
+            &mut ref_counter,
+            targets,
+            figure_count,
+            true,
+        );
     }
     for figure in figures {
         if let Some(figure) = figure_to_tei(figure) {
@@ -1221,7 +1859,11 @@ pub fn to_tei_body_full(
     while out.ends_with('\n') {
         out.pop();
     }
-    out.push_str("\n\t\t</body>\n");
+    out.push('\n');
+    if !notes.is_empty() {
+        write_notes(&mut out, notes);
+    }
+    out.push_str("\t\t</body>\n");
     if !back.is_empty() {
         out.push_str("\t\t<back>\n");
         out.push_str(back);
@@ -1510,7 +2152,15 @@ fn to_tei_header_impl(
                 let targets = std::collections::HashMap::new();
                 let mut ref_counter = 0usize;
                 for section in &sections {
-                    write_section(&mut out, section, true, &mut ref_counter, &targets, 0);
+                    write_section(
+                        &mut out,
+                        section,
+                        true,
+                        &mut ref_counter,
+                        &targets,
+                        0,
+                        false,
+                    );
                 }
             } else {
                 let text = if fulltext {

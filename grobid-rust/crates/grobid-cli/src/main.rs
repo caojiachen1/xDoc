@@ -12,6 +12,54 @@ use grobid_core::Lexicon;
 use grobid_engine::section_header_featured;
 use serde_json::{json, Value};
 
+fn infer_reference_callout_type(labels: &[String]) -> String {
+    let mut numbered = 0usize;
+    let mut author = 0usize;
+    for raw in labels {
+        let mut label = raw.trim();
+        label = label.trim_start_matches(['(', '[', '{', '<', ',', '.', ' ', '\n']);
+        label = label.trim_end_matches([')', ']', '}', '>', ',', '.', ':', ' ', '\n']);
+        if label.is_empty() {
+            continue;
+        }
+        let first = label.chars().next().unwrap();
+        if first.is_ascii_digit()
+            || (first == '[' || first == '(')
+                && label.chars().any(|ch| ch.is_ascii_digit())
+        {
+            numbered += 1;
+        } else if first.is_ascii_alphabetic() {
+            author += 1;
+        }
+    }
+    if numbered > labels.len() / 2 {
+        "NUMBER".to_string()
+    } else if author > labels.len() / 2 {
+        "AUTHOR".to_string()
+    } else {
+        "UNKNOWN".to_string()
+    }
+}
+
+fn rewrite_superscript_footnotes(
+    section: &mut grobid_engine::bodyassembly::Section,
+    labels_by_id: &std::collections::HashMap<&str, &str>,
+) {
+    for paragraph in &mut section.paragraphs {
+        for inline in &mut paragraph.inlines {
+            if let grobid_engine::bodyassembly::Inline::Footnote(identifier) = inline {
+                if let Some(label) = labels_by_id.get(identifier.as_str()) {
+                    *inline =
+                        grobid_engine::bodyassembly::Inline::Text(format!(" {label} "));
+                }
+            }
+        }
+    }
+    for child in &mut section.children {
+        rewrite_superscript_footnotes(child, labels_by_id);
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -211,15 +259,196 @@ fn clean_abstract_tokens(tokens: &[grobid_core::layout::LayoutToken]) -> Vec<gro
     tokens[index..].to_vec()
 }
 
-fn zone_fundings(
+fn annotate_funding_text(
+    text: &str,
+    model: &grobid_crf::CrfModel,
+    lexicon: &grobid_core::lexicon::Lexicon,
+) -> String {
+    let text = grobid_core::unicode::normalise_text(text);
+    let tokens = grobid_core::analyzer::tokenize_with_layout_token(&text);
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    if let Some((annotations, _)) = grobid_engine::funding::processing_tokens(&tokens, model, lexicon)
+    {
+        let mut pos = 0usize;
+        for annotation in annotations {
+            let Some(relative) = text[pos..].find(&annotation.text) else {
+                continue;
+            };
+            let start = pos + relative;
+            let end = start + annotation.text.len();
+            let mut tag = format!("<rs type=\"{}\"", annotation.kind);
+            if let Some(subtype) = annotation.subtype.as_deref() {
+                tag.push_str(&format!(" subtype=\"{subtype}\""));
+            }
+            tag.push('>');
+            spans.push((start, end, format!("{tag}{}</rs>", grobid_core::unicode::xml_encode(&annotation.text))));
+            pos = end;
+        }
+    }
+    let mut boundaries = Vec::with_capacity(tokens.len() + 1);
+    boundaries.push(0usize);
+    for token in &tokens {
+        let last = *boundaries.last().unwrap();
+        boundaries.push(last + token.text.len());
+    }
+    if std::env::var_os("GROBID_TRACE_URL").is_some() && text.contains("lambda") {
+        eprintln!("URL TEXT {:?}", text);
+        eprintln!("URL HITS {:?}", lexicon.token_positions_url_pattern(&tokens));
+    }
+    for position in lexicon.token_positions_url_pattern(&tokens) {
+        if std::env::var_os("GROBID_TRACE_URL").is_some() {
+            eprintln!("URL POS {:?} TOKENS {:?}", position, tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>());
+        }
+        let Some(&start) = boundaries.get(position.start) else {
+            continue;
+        };
+        let Some(&end) = boundaries.get(position.end + 1) else {
+            continue;
+        };
+        if start >= end || end > text.len() {
+            continue;
+        }
+        let raw = &text[start..end];
+        let url = raw.trim();
+        if url.is_empty() {
+            continue;
+        }
+        let target = url.replace(' ', "");
+        spans.push((
+            start,
+            end,
+            format!(
+                "<ref type=\"url\" target=\"{}\">{}</ref>",
+                grobid_core::unicode::xml_encode(&target),
+                grobid_core::unicode::xml_encode(url)
+            ),
+        ));
+    }
+    spans.sort_by_key(|span| span.0);
+    let mut out = String::new();
+    let mut pos = 0usize;
+    for (start, end, markup) in spans {
+        if start < pos || end > text.len() {
+            continue;
+        }
+        out.push_str(&grobid_core::unicode::xml_encode(&text[pos..start]));
+        out.push_str(&markup);
+        pos = end;
+    }
+    out.push_str(&grobid_core::unicode::xml_encode(&text[pos..]));
+    out
+}
+
+fn render_funding_section(
+    section: &grobid_engine::bodyassembly::Section,
+    model: &grobid_crf::CrfModel,
+    lexicon: &grobid_core::lexicon::Lexicon,
+    xmlns: bool,
+) -> String {
+    let mut out = String::new();
+    if xmlns {
+        out.push_str("<div xmlns=\"http://www.tei-c.org/ns/1.0\">");
+    } else {
+        out.push_str("<div>");
+    }
+    if section.level > 0 {
+        out.push_str("<head");
+        if !section.number.is_empty() {
+            out.push_str(&format!(" n=\"{}\"", grobid_core::unicode::xml_encode(&section.number)));
+        }
+        out.push('>');
+        out.push_str(&grobid_core::unicode::xml_encode(&section.head));
+        out.push_str("</head>");
+    }
+    for paragraph in &section.paragraphs {
+        out.push_str("<p>");
+        out.push_str(&annotate_funding_text(&paragraph.text(), model, lexicon));
+        out.push_str("</p>");
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn mark_rendered_urls(rendered: &str) -> String {
+    let bytes = rendered.as_bytes();
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0usize;
+    let mut in_tag = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'<' => {
+                in_tag = true;
+                index += 1;
+                continue;
+            }
+            b'>' => {
+                in_tag = false;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !in_tag
+            && (rendered[index..].starts_with("http://")
+                || rendered[index..].starts_with("https://")
+                || rendered[index..].starts_with("ftp://"))
+        {
+            let start = index;
+            let mut end = start;
+            while end < bytes.len() {
+                let ch = bytes[end] as char;
+                if ch.is_whitespace() || ch == '<' || ch == '"' {
+                    break;
+                }
+                end += 1;
+            }
+            matches.push((start, end));
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    let mut output = rendered.to_string();
+    for (mut start, mut end) in matches.into_iter().rev() {
+        while end > start {
+            let last = rendered.as_bytes()[end - 1] as char;
+            if ".,;:)]}".contains(last) {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut url = &rendered[start..end];
+        if start > 0 && rendered.as_bytes()[start - 1] == b' ' {
+            start -= 1;
+            url = &rendered[start + 1..end];
+        }
+        let replacement = format!(
+            "<ref type=\"url\" target=\"{}\">{}</ref>",
+            grobid_core::unicode::xml_encode(url),
+            grobid_core::unicode::xml_encode(url)
+        );
+        output.replace_range(start..end, &replacement);
+    }
+    output
+}
+
+fn zone_sections(
     doc: &grobid_core::layout::Document,
     pieces: &[grobid_core::layout::DocumentPiece],
     fulltext_model: &grobid_crf::CrfModel,
-    funding_model: &grobid_crf::CrfModel,
     lexicon: &grobid_core::lexicon::Lexicon,
-) -> Vec<grobid_core::data::Funding> {
+    bib_ref_callout_type: &str,
+    known_labels: &std::collections::HashSet<String>,
+) -> Vec<grobid_engine::bodyassembly::Section> {
     let factory = grobid_engine::FeatureFactory::new(lexicon);
-    let Some(features) = grobid_engine::get_body_text_featured(doc, pieces, &factory) else {
+    let Some(features) = grobid_engine::fulltext::get_body_text_featured_with_callout_info(
+        doc,
+        pieces,
+        &factory,
+        bib_ref_callout_type,
+        known_labels,
+    ) else {
         return Vec::new();
     };
     if features.is_empty() {
@@ -229,7 +458,37 @@ fn zone_fundings(
     let labelled =
         grobid_engine::labelutils::post_process_fulltext_fix_invalid_table_or_figure(&labelled);
     let tokens = grobid_engine::fulltext::get_body_tokenizations(doc, pieces);
-    let sections = grobid_engine::bodyassembly::assemble(&labelled, &tokens, &[]);
+    grobid_engine::bodyassembly::assemble(&labelled, &tokens, &[])
+}
+
+fn zone_fundings(
+    doc: &grobid_core::layout::Document,
+    pieces: &[grobid_core::layout::DocumentPiece],
+    fulltext_model: &grobid_crf::CrfModel,
+    funding_model: &grobid_crf::CrfModel,
+    lexicon: &grobid_core::lexicon::Lexicon,
+    bib_ref_callout_type: &str,
+    known_labels: &std::collections::HashSet<String>,
+) -> Vec<grobid_core::data::Funding> {
+    let sections = zone_sections(
+        doc,
+        pieces,
+        fulltext_model,
+        lexicon,
+        bib_ref_callout_type,
+        known_labels,
+    );
+    if std::env::var_os("GROBID_TRACE_ACK").is_some() {
+        for section in &sections {
+            eprintln!(
+                "ACK HEAD level={} num={:?} head={:?}",
+                section.level, section.number, section.head
+            );
+            for paragraph in &section.paragraphs {
+                eprintln!("ACK P {:?}", paragraph.text());
+            }
+        }
+    }
     let mut fundings = Vec::new();
     for section in sections {
         for paragraph in section.paragraphs {
@@ -311,163 +570,11 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
     }
 
     let factory = grobid_engine::FeatureFactory::new(&lexicon);
-    let body_features =
-        grobid_engine::get_body_text_featured(&doc, &body_pieces, &factory).unwrap_or_default();
-    if std::env::var_os("GROBID_TRACE_BODY").is_some() {
-        eprintln!(
-            "body_pieces={} features={} chars={}",
-            body_pieces.len(),
-            body_features.lines().count(),
-            body_features.len()
-        );
-    }
-    let fulltext_model = grobid_crf::CrfModel::load(Path::new(&format!(
-        "{grobid_home}\\models\\fulltext\\model.wapiti"
-    )))?;
-    if let Some(abstract_text) = biblio.abstract_.clone() {
-        if !abstract_text.trim().is_empty() && !biblio.abstract_tokens.is_empty() {
-            let cleaned = clean_abstract_tokens(&biblio.abstract_tokens);
-            if let Some((labels, tokens)) =
-                grobid_engine::fulltext::process_short(&doc, &cleaned, &factory, &fulltext_model)
-            {
-                biblio.labeled_abstract = Some(labels);
-                biblio.abstract_tokens = tokens;
-            }
-        }
-    }
-    let body_labelled = if body_features.is_empty() {
-        String::new()
-    } else {
-        fulltext_model.label(&body_features)
-    };
-    let body_tokens = grobid_engine::fulltext::get_body_tokenizations(&doc, &body_pieces);
-    if std::env::var_os("GROBID_TRACE_ZONES").is_some() {
-        eprintln!("zones={:?}", zones.keys().collect::<Vec<_>>());
-    }
-    let funding_model = grobid_crf::CrfModel::load(Path::new(&format!(
-        "{grobid_home}\\models\\funding-acknowledgement\\model.wapiti"
-    )))?;
-    if let Some(pieces) = zones.get("<acknowledgement>") {
-        let mut merged = zone_fundings(
-            &doc,
-            pieces,
-            &fulltext_model,
-            &funding_model,
-            &lexicon,
-        );
-        merged.append(&mut biblio.fundings);
-        biblio.fundings = merged;
-    }
-    if let Some(pieces) = zones.get("<funding>") {
-        biblio.fundings.extend(zone_fundings(
-            &doc,
-            pieces,
-            &fulltext_model,
-            &funding_model,
-            &lexicon,
-        ));
-    }
-    if std::env::var_os("GROBID_TRACE_FUNDING").is_some() {
-        for funding in &biblio.fundings {
-            eprintln!(
-                "funding funder={:?} grant={:?} project={:?}",
-                funding
-                    .funder
-                    .as_ref()
-                    .and_then(|funder| funder.full_name.clone()),
-                funding.grant_number,
-                funding.project_full_name
-            );
-        }
-    }
-    let mut body_labelled =
-        grobid_engine::labelutils::post_process_fulltext_fix_invalid_table_or_figure(&body_labelled);
-    if std::env::var_os("GROBID_DUMP_BODY").is_some() {
-        std::fs::write("oracle/work/body.labels", &body_labelled).ok();
-    }
-
-    let figure_model = grobid_crf::CrfModel::load(Path::new(&format!(
-        "{grobid_home}\\models\\figure\\model.wapiti"
-    )))?;
-    let mut figures = grobid_engine::cascade::process_figures(&body_labelled, &body_tokens, &figure_model, 0);
-    let bad_figures: Vec<grobid_core::data::Figure> = figures
-        .iter()
-        .filter(|figure| !figure.is_complete_for_tei())
-        .cloned()
-        .collect();
-    body_labelled = grobid_engine::labelutils::revert_results_for_bad_items(
-        &bad_figures,
-        &body_labelled,
-        "<figure>",
-    );
-    figures.retain(|figure| figure.is_complete_for_tei());
-    if std::env::var_os("GROBID_TRACE_FIGURE").is_some() {
-        eprintln!(
-            "figures={} labels={:?}",
-            figures.len(),
-            figures.iter().map(|figure| figure.label.clone()).collect::<Vec<_>>()
-        );
-    }
-    grobid_engine::cascade::post_process_figure_captions(
-        &mut figures,
-        &doc,
-        &factory,
-        &fulltext_model,
-    );
-
-    let table_model = grobid_crf::CrfModel::load(Path::new(&format!(
-        "{grobid_home}\\models\\table\\model.wapiti"
-    )))?;
-    let mut tables = grobid_engine::cascade::process_tables(&body_labelled, &body_tokens, &table_model, 0);
-    let bad_tables: Vec<grobid_core::data::Figure> = tables
-        .iter()
-        .filter(|table| {
-            if !table.is_complete_for_tei() {
-                return true;
-            }
-            let mut copy = (*table).clone();
-            !copy.first_check()
-        })
-        .map(|table| table.figure.clone())
-        .collect();
-    if std::env::var_os("GROBID_DUMP_BODY").is_some() {
-        for figure in &figures {
-            eprintln!(
-                "figure id={:?} complete={} labeled={} head={:?} label={:?} caption={:?}",
-                figure.id,
-                figure.is_complete_for_tei(),
-                figure.labeled_caption.as_deref().map(|s| s.len()).unwrap_or(0),
-                figure.header,
-                figure.label,
-                figure.caption.chars().take(80).collect::<String>()
-            );
-        }
-    }
-    body_labelled = grobid_engine::labelutils::revert_results_for_bad_items(
-        &bad_tables,
-        &body_labelled,
-        "<table>",
-    );
-    tables.retain(|table| {
-        if !table.is_complete_for_tei() {
-            return false;
-        }
-        let mut copy = table.clone();
-        copy.first_check()
-    });
-    grobid_engine::cascade::post_process_table_captions(
-        &mut tables,
-        &doc,
-        &factory,
-        &fulltext_model,
-    );
-    let equations = grobid_engine::cascade::process_equations(&body_labelled, &body_tokens, 0);
-
-    let sections =
-        grobid_engine::bodyassembly::assemble(&body_labelled, &body_tokens, &equations);
+    let reference_pieces = zones.get("<references>").cloned().unwrap_or_default();
 
     // References: reference-segmenter -> entries -> citation parser -> TEI listBibl.
-    let reference_pieces = zones.get("<references>").cloned().unwrap_or_default();
+    // Parsed before body features because Java builds the reference marker
+    // matcher from the extracted reference labels before labelling the body.
     let mut reference_items: Vec<grobid_core::data::BiblioItem> = Vec::new();
     let mut reference_labels: Vec<String> = Vec::new();
     if !reference_pieces.is_empty() {
@@ -530,21 +637,389 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
                 reference_items = grobid_engine::citation::processing_string_multiple(&texts, &context)
                     .into_iter()
                     .flatten()
+                    .filter(|item| {
+                        item.title.is_some()
+                            || item.authors.is_some()
+                            || item.book_title.is_some()
+                            || item.journal.is_some()
+                            || item.pubnum.is_some()
+                            || item.publication_date.is_some()
+                            || item.doi.is_some()
+                            || item.arxiv_id.is_some()
+                            || item.page_range.is_some()
+                            || item.volume_block.is_some()
+                            || item.publisher.is_some()
+                            || item
+                                .full_authors
+                                .as_ref()
+                                .is_some_and(|authors| !authors.is_empty())
+                    })
                     .collect();
             }
         }
     }
 
+    let mut known_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in &reference_labels {
+        let mut label = raw.trim();
+        label = label.trim_start_matches(['(', '[', '{', '<', ',', '.', ' ', '\n']);
+        label = label.trim_end_matches([')', ']', '}', '>', ',', '.', ':', ' ', '\n']);
+        let cleaned: String = label
+            .chars()
+            .filter(|ch| !matches!(ch, '.' | '[' | ']' | '(' | ')' | '-' | ' '))
+            .collect();
+        if !cleaned.is_empty() {
+            known_labels.insert(cleaned);
+        }
+    }
+
+    let bib_ref_callout_type = infer_reference_callout_type(&reference_labels);
+    let body_features = grobid_engine::get_body_text_featured_with_callout_info(
+        &doc,
+        &body_pieces,
+        &factory,
+        &bib_ref_callout_type,
+        &known_labels,
+    )
+    .unwrap_or_default();
+    if std::env::var_os("GROBID_TRACE_BODY").is_some() {
+        eprintln!(
+            "body_pieces={} features={} chars={}",
+            body_pieces.len(),
+            body_features.lines().count(),
+            body_features.len()
+        );
+    }
+    let fulltext_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\fulltext\\model.wapiti"
+    )))?;
+    if let Some(abstract_text) = biblio.abstract_.clone() {
+        if !abstract_text.trim().is_empty() && !biblio.abstract_tokens.is_empty() {
+            let cleaned = clean_abstract_tokens(&biblio.abstract_tokens);
+            if let Some((labels, tokens)) =
+                grobid_engine::fulltext::process_short(&doc, &cleaned, &factory, &fulltext_model)
+            {
+                biblio.labeled_abstract = Some(labels);
+                biblio.abstract_tokens = tokens;
+            }
+        }
+    }
+    let body_labelled = if body_features.is_empty() {
+        String::new()
+    } else {
+        fulltext_model.label(&body_features)
+    };
+    let body_tokens = grobid_engine::fulltext::get_body_tokenizations(&doc, &body_pieces);
+    if std::env::var_os("GROBID_TRACE_ZONES").is_some() {
+        eprintln!("zones={:?}", zones.keys().collect::<Vec<_>>());
+    }
+    let funding_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\funding-acknowledgement\\model.wapiti"
+    )))?;
+    if let Some(pieces) = zones.get("<acknowledgement>") {
+        let mut merged = zone_fundings(
+            &doc,
+            pieces,
+            &fulltext_model,
+            &funding_model,
+            &lexicon,
+            &bib_ref_callout_type,
+            &known_labels,
+        );
+        merged.append(&mut biblio.fundings);
+        biblio.fundings = merged;
+    }
+    if let Some(pieces) = zones.get("<funding>") {
+        biblio.fundings.extend(zone_fundings(
+            &doc,
+            pieces,
+            &fulltext_model,
+            &funding_model,
+            &lexicon,
+            &bib_ref_callout_type,
+            &known_labels,
+        ));
+    }
+    if std::env::var_os("GROBID_TRACE_FUNDING").is_some() {
+        for funding in &biblio.fundings {
+            eprintln!(
+                "funding funder={:?} grant={:?} project={:?}",
+                funding
+                    .funder
+                    .as_ref()
+                    .and_then(|funder| funder.full_name.clone()),
+                funding.grant_number,
+                funding.project_full_name
+            );
+        }
+    }
+    let mut body_labelled =
+        grobid_engine::labelutils::post_process_fulltext_fix_invalid_table_or_figure(&body_labelled);
+    if std::env::var_os("GROBID_DUMP_BODY").is_some() {
+        std::fs::write("oracle/work/body.labels", &body_labelled).ok();
+    }
+
+    let figure_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\figure\\model.wapiti"
+    )))?;
+    let mut figures = grobid_engine::cascade::process_figures(&body_labelled, &body_tokens, &figure_model, 0);
+    grobid_engine::cascade::assign_graphic_objects_to_figures(&doc, &mut figures);
+    let bad_figures: Vec<grobid_core::data::Figure> = figures
+        .iter()
+        .filter(|figure| !figure.is_complete_for_tei())
+        .cloned()
+        .collect();
+    body_labelled = grobid_engine::labelutils::revert_results_for_bad_items(
+        &bad_figures,
+        &body_labelled,
+        "<figure>",
+    );
+    figures.retain(|figure| figure.is_complete_for_tei());
+    if std::env::var_os("GROBID_TRACE_FIGURE").is_some() {
+        eprintln!(
+            "figures={} labels={:?}",
+            figures.len(),
+            figures.iter().map(|figure| figure.label.clone()).collect::<Vec<_>>()
+        );
+    }
+    grobid_engine::cascade::post_process_figure_captions(
+        &mut figures,
+        &doc,
+        &factory,
+        &fulltext_model,
+        &bib_ref_callout_type,
+        &known_labels,
+    );
+
+    let table_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\table\\model.wapiti"
+    )))?;
+    let mut tables = grobid_engine::cascade::process_tables(&body_labelled, &body_tokens, &table_model, 0);
+    let bad_tables: Vec<grobid_core::data::Figure> = tables
+        .iter()
+        .filter(|table| {
+            if !table.is_complete_for_tei() {
+                return true;
+            }
+            let mut copy = (*table).clone();
+            !copy.first_check()
+        })
+        .map(|table| table.figure.clone())
+        .collect();
+    if std::env::var_os("GROBID_DUMP_BODY").is_some() {
+        for figure in &figures {
+            eprintln!(
+                "figure id={:?} complete={} labeled={} head={:?} label={:?} caption={:?}",
+                figure.id,
+                figure.is_complete_for_tei(),
+                figure.labeled_caption.as_deref().map(|s| s.len()).unwrap_or(0),
+                figure.header,
+                figure.label,
+                figure.caption.chars().take(80).collect::<String>()
+            );
+        }
+    }
+    body_labelled = grobid_engine::labelutils::revert_results_for_bad_items(
+        &bad_tables,
+        &body_labelled,
+        "<table>",
+    );
+    tables.retain(|table| {
+        if !table.is_complete_for_tei() {
+            return false;
+        }
+        let mut copy = table.clone();
+        copy.first_check()
+    });
+    grobid_engine::cascade::post_process_table_captions(
+        &mut tables,
+        &doc,
+        &factory,
+        &fulltext_model,
+        &bib_ref_callout_type,
+        &known_labels,
+    );
+    let equations = grobid_engine::cascade::process_equations(&body_labelled, &body_tokens, 0);
+
+    let mut notes = Vec::new();
+    if let Some(pieces) = zones.get("<footnote>") {
+        notes.extend(grobid_engine::tei::build_notes(&doc, pieces, "foot", 0));
+    }
+    if let Some(pieces) = zones.get("<marginnote>") {
+        notes.extend(grobid_engine::tei::build_notes(&doc, pieces, "margin", 0));
+    }
+    for note in &mut notes {
+        let tokens = note.tokens.clone();
+        if let Some((labelled, labelled_tokens)) =
+            grobid_engine::fulltext::process_short_with_callout(
+                &doc,
+                &tokens,
+                &factory,
+                &fulltext_model,
+                &bib_ref_callout_type,
+                &known_labels,
+            )
+        {
+            if std::env::var_os("GROBID_DUMP_NOTE").is_some() && note.identifier == "foot_0" {
+                let mut dump = String::new();
+                for (token, label) in labelled_tokens
+                    .iter()
+                    .zip(labelled.lines())
+                {
+                    dump.push_str(&format!("{}\t{}\n", token.text, label));
+                }
+                let _ = std::fs::write("oracle/work/rnote0.labels", dump);
+            }
+            note.labelled = Some(labelled);
+            note.tokens = labelled_tokens;
+        }
+    }
+    let note_ids: std::collections::HashMap<String, String> = notes
+        .iter()
+        .filter_map(|note| {
+            note.label
+                .as_ref()
+                .map(|label| (label.clone(), note.identifier.clone()))
+        })
+        .collect();
+
+    let marker_types = grobid_engine::cascade::post_process_callout(&body_labelled, &body_tokens);
+    if std::env::var_os("GROBID_TRACE_CALLOUT").is_some() {
+        eprintln!(
+            "marker types: {:?} {:?} {:?} {:?}",
+            marker_types[0], marker_types[1], marker_types[2], marker_types[3]
+        );
+    }
+    let sections = {
+        let mut sections = grobid_engine::bodyassembly::assemble_with_notes(
+            &body_labelled,
+            &body_tokens,
+            &equations,
+            &note_ids,
+        );
+        if marker_types[0] == grobid_engine::callout::MarkerType::SuperscriptNumber {
+            let labels_by_id: std::collections::HashMap<&str, &str> = note_ids
+                .iter()
+                .map(|(label, id)| (id.as_str(), label.as_str()))
+                .collect();
+            for section in &mut sections {
+                rewrite_superscript_footnotes(section, &labels_by_id);
+            }
+        }
+        sections
+    };
+
+    let mut annex_sections = Vec::new();
+    let mut annex_figures = Vec::new();
+    let mut annex_equations = Vec::new();
+    if let Some(annex_pieces) = zones.get("<annex>") {
+        let Some(features) = grobid_engine::fulltext::get_body_text_featured_with_callout_info(
+            &doc,
+            annex_pieces,
+            &factory,
+            &bib_ref_callout_type,
+            &known_labels,
+        ) else {
+            return Err("no annex features".into());
+        };
+        let annex_labelled = fulltext_model.label(&features);
+        let annex_tokens = grobid_engine::fulltext::get_body_tokenizations(&doc, annex_pieces);
+        annex_figures = grobid_engine::cascade::process_figures(
+            &annex_labelled,
+            &annex_tokens,
+            &figure_model,
+            figures.len() as i32,
+        );
+        grobid_engine::cascade::post_process_figure_captions(
+            &mut annex_figures,
+            &doc,
+            &factory,
+            &fulltext_model,
+            &bib_ref_callout_type,
+            &known_labels,
+        );
+        annex_equations = grobid_engine::cascade::process_equations(
+            &annex_labelled,
+            &annex_tokens,
+            equations.len() as i32,
+        );
+        if std::env::var_os("GROBID_TRACE_ANNEX").is_some() {
+            for figure in &annex_figures {
+                eprintln!(
+                    "annex fig id={:?} label={:?} caption={:?} tokens={:?} labeled={:?}",
+                    figure.id,
+                    figure.label,
+                    figure.caption.chars().take(80).collect::<String>(),
+                    figure
+                        .caption_layout_tokens
+                        .iter()
+                        .map(|token| token.text.as_str())
+                        .collect::<String>()
+                        .chars()
+                        .take(80)
+                        .collect::<String>(),
+                    figure
+                        .labeled_caption
+                        .as_deref()
+                        .map(|text| text.chars().take(80).collect::<String>())
+                );
+            }
+        }
+        annex_sections = grobid_engine::bodyassembly::assemble(
+            &annex_labelled,
+            &annex_tokens,
+            &annex_equations,
+        );
+    }
+
     let mut reference_targets: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
+    for equation in equations.iter().chain(annex_equations.iter()) {
+        let label = equation.label.trim().trim_matches(|ch: char| {
+            ch.is_whitespace() || "()[]{}.,:;".contains(ch)
+        });
+        if label.is_empty() {
+            continue;
+        }
+        if let Some(id) = equation.id.as_deref().and_then(|id| id.parse::<usize>().ok()) {
+            reference_targets.insert(format!("formula:{label}"), id);
+        }
+    }
+    for figure in figures.iter().filter(|figure| figure.is_complete_for_tei()) {
+        let label = figure.label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        if let Some(id) = figure.id.as_deref().and_then(|id| id.parse::<usize>().ok()) {
+            reference_targets.insert(format!("figure:{label}"), id);
+        }
+    }
     for (index, item) in reference_items.iter_mut().enumerate() {
         item.ordinal = Some(index as i32);
         if std::env::var_os("GROBID_TRACE_REFS").is_some() {
             eprintln!(
-                "ref {index} label={:?} title={:?}",
+                "ref {index} label={:?} title={:?} book={:?} journal={:?} pubnum={:?} arXiv={:?} pages={:?}",
                 reference_labels.get(index),
-                item.title
+                item.title,
+                item.book_title,
+                item.journal,
+                item.pubnum,
+                item.arxiv_id,
+                item.page_range
             );
+            if std::env::var_os("GROBID_TRACE_REF_FIELDS").is_some() {
+                eprintln!(
+                    "  location={:?} publisher_place={:?} event={:?} town={:?} country={:?} note={:?} first_author={:?} date={:?}",
+                    item.location,
+                    item.publisher_place,
+                    item.event,
+                    item.town,
+                    item.country,
+                    item.note,
+                    item.first_author_surname,
+                    item.publication_date
+                );
+            }
         }
         if let Some(raw) = reference_labels.get(index) {
             let digits: String = raw
@@ -559,13 +1034,174 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
         }
     }
 
+    for (index, item) in reference_items.iter().enumerate() {
+        let Some(date) = item.publication_date.as_deref() else {
+            continue;
+        };
+        let year: String = date.chars().filter(|ch| ch.is_ascii_digit()).take(4).collect();
+        if year.len() != 4 {
+            continue;
+        }
+        let mut surnames: Vec<String> = Vec::new();
+        if let Some(authors) = item.full_authors.as_deref() {
+            for person in authors {
+                if let Some(last_name) = person.last_name.as_deref() {
+                    surnames.push(last_name.to_string());
+                    if let Some(last_word) = last_name.split_whitespace().last() {
+                        if last_word != last_name {
+                            surnames.push(last_word.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if surnames.is_empty() {
+            if let Some(authors) = item.authors.as_deref() {
+                if let Some(first) = authors.split([',', ';']).next() {
+                    if let Some(last_word) = first.split_whitespace().last() {
+                        surnames.push(last_word.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(first) = item.first_author_surname.as_deref() {
+            surnames.push(first.to_string());
+        }
+        for surname in surnames {
+            let trimmed = surname.trim();
+            if trimmed.chars().count() < 2 {
+                continue;
+            }
+            reference_targets.insert(
+                format!("author:{}|{}", trimmed.to_lowercase(), year),
+                index,
+            );
+        }
+    }
+    let mut annex_reference_targets = reference_targets.clone();
+    if std::env::var_os("GROBID_TRACE_AUTHORKEYS").is_some() {
+        for (key, value) in &reference_targets {
+            if key.starts_with("author:") {
+                eprintln!("{key} -> {value}");
+            }
+        }
+    }
+    annex_reference_targets.retain(|key, _| !key.starts_with("formula:"));
+    for equation in &annex_equations {
+        let label = equation.label.trim().trim_matches(|ch: char| {
+            ch.is_whitespace() || "()[]{}.,:;".contains(ch)
+        });
+        if label.is_empty() {
+            continue;
+        }
+        if let Some(id) = equation.id.as_deref().and_then(|id| id.parse::<usize>().ok()) {
+            annex_reference_targets.insert(format!("formula:{label}"), id);
+        }
+    }
+
+    let mut back_prefix = String::new();
+    for (kind, zone_label) in [
+        ("acknowledgement", "<acknowledgement>"),
+        ("funding", "<funding>"),
+    ] {
+        let Some(pieces) = zones.get(zone_label) else {
+            continue;
+        };
+        for section in zone_sections(
+            &doc,
+            pieces,
+            &fulltext_model,
+            &lexicon,
+            &bib_ref_callout_type,
+            &known_labels,
+        ) {
+            if section.paragraphs.is_empty() && section.head.trim().is_empty() {
+                continue;
+            }
+            back_prefix.push_str(&format!("<div type=\"{kind}\">\n"));
+            back_prefix.push_str(&render_funding_section(
+                &section,
+                &funding_model,
+                &lexicon,
+                false,
+            ));
+            back_prefix.push_str("\n</div>\n");
+        }
+    }
+    if biblio.fundings.iter().any(|f| f.is_non_empty_funding()) {
+        back_prefix.push_str("<listOrg type=\"funding\">\n");
+        for funding in biblio.fundings.iter_mut() {
+            if funding.is_non_empty_funding() {
+                back_prefix.push_str(&funding.to_tei(4));
+            }
+        }
+        back_prefix.push_str("</listOrg>\n");
+    }
+    if let Some(pieces) = zones.get("<availability>") {
+        for section in zone_sections(
+            &doc,
+            pieces,
+            &fulltext_model,
+            &lexicon,
+            &bib_ref_callout_type,
+            &known_labels,
+        ) {
+            if section.paragraphs.is_empty() && section.head.trim().is_empty() {
+                continue;
+            }
+            back_prefix.push_str("<div type=\"availability\">\n");
+            back_prefix.push_str(&mark_rendered_urls(&grobid_engine::tei::render_section(
+                &section,
+                &reference_targets,
+                figures.iter().filter(|f| f.is_complete_for_tei()).count(),
+                true,
+                false,
+            )));
+            back_prefix.push_str("\n</div>\n");
+        }
+    }
+
+    if !annex_sections.is_empty() || !annex_figures.is_empty() {
+        back_prefix.push_str("\t\t\t<div type=\"annex\">\n");
+        let total_figures = figures
+            .iter()
+            .filter(|figure| figure.is_complete_for_tei())
+            .count()
+            + annex_figures
+                .iter()
+                .filter(|figure| figure.is_complete_for_tei())
+                .count();
+        for section in &annex_sections {
+            back_prefix.push_str(&grobid_engine::tei::render_section(
+                section,
+                &annex_reference_targets,
+                total_figures,
+                true,
+                true,
+            ));
+            back_prefix.push('\n');
+        }
+        for figure in &annex_figures {
+            if let Some(rendered) = grobid_engine::tei::render_figure(figure) {
+                back_prefix.push_str(&rendered);
+                back_prefix.push('\n');
+            }
+        }
+        back_prefix.push_str("\t\t\t</div>\n");
+    }
+
     let references = grobid_engine::tei::to_tei_references(&reference_items);
+    let back = format!("{back_prefix}{references}");
+    for note in &mut notes {
+        note.rendered = grobid_engine::tei::render_note(note, &reference_targets);
+    }
     let body = grobid_engine::tei::to_tei_body_full(
         &sections,
         &reference_targets,
-        &references,
+        &back,
         &figures,
         &tables,
+        &notes,
     );
     let tei = grobid_engine::tei::to_tei_document(&biblio, Some("en"), &doc, &body);
 
@@ -3183,3 +3819,4 @@ fn cmd_namelabels(args: &[String]) -> Result<(), String> {
     std::fs::write(out_path, json!({ "labels": labelled }).to_string()).map_err(|e| format!("{out_path}: {e}"))?;
     Ok(())
 }
+

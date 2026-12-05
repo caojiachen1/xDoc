@@ -105,7 +105,7 @@ fn dehyphenize_tokens<'a>(tokens: &[&'a LayoutToken]) -> Vec<&'a LayoutToken> {
             }
             output.push(current);
             let mut j = i + 1;
-            while j < tokens.len() && tokens[j].text == "\n" {
+            while j < tokens.len() && (tokens[j].text == "\n" || tokens[j].text == " ") {
                 j += 1;
             }
             i = j;
@@ -198,6 +198,20 @@ pub fn assemble(
     tokens: &[LayoutToken],
     equations: &[grobid_core::data::Equation],
 ) -> Vec<Section> {
+    assemble_with_notes(
+        labelled,
+        tokens,
+        equations,
+        &std::collections::HashMap::new(),
+    )
+}
+
+pub fn assemble_with_notes(
+    labelled: &str,
+    tokens: &[LayoutToken],
+    equations: &[grobid_core::data::Equation],
+    note_ids: &std::collections::HashMap<String, String>,
+) -> Vec<Section> {
     let clusters = crate::tokenization::cluster_with_features(labelled, tokens);
     if std::env::var_os("GROBID_TRACE_CLUSTERS").is_some() {
         for (index, cluster) in clusters.iter().enumerate() {
@@ -217,6 +231,8 @@ pub fn assemble(
     let mut paragraph_owner: Option<Vec<usize>> = None;
     let mut last_label = "";
     let mut equation_index = 0usize;
+    let mut note_ids_used: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     fn open_section<'a>(roots: &'a mut Vec<Section>, path: &[usize]) -> &'a mut Section {
         let mut current = &mut roots[path[0]];
@@ -294,6 +310,8 @@ pub fn assemble(
                         | "<table_marker>"
                         | "<equation_marker>"
                         | "<footnote_marker>"
+                        | "<figure>"
+                        | "<table>"
                 );
                 if paragraph_owner.as_deref() != Some(path.as_slice())
                     || paragraph.is_none()
@@ -305,7 +323,52 @@ pub fn assemble(
                 }
                 let text = cluster_text(cluster);
                 if !text.is_empty() {
-                    paragraph.get_or_insert_with(Paragraph::default).inlines.push(Inline::Text(text));
+                    let tokens: Vec<&LayoutToken> = cluster
+                        .containers
+                        .iter()
+                        .flat_map(|container| container.tokens.iter())
+                        .collect();
+                    let tokens = dehyphenize_tokens(&tokens);
+                    let mut segment = String::new();
+                    let mut had_note = false;
+                    for token in &tokens {
+                        if token.superscript {
+                            if let Some(identifier) = note_ids.get(token.text.trim()) {
+                                if note_ids_used.insert(identifier.clone()) {
+                                    let normalized =
+                                        grobid_core::unicode::normalize_space(&segment);
+                                    if !normalized.is_empty() {
+                                        paragraph
+                                            .get_or_insert_with(Paragraph::default)
+                                            .inlines
+                                            .push(Inline::Text(normalized));
+                                    }
+                                    segment = String::new();
+                                    paragraph
+                                        .get_or_insert_with(Paragraph::default)
+                                        .inlines
+                                        .push(Inline::Footnote(identifier.clone()));
+                                    had_note = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        segment.push_str(&token.text);
+                    }
+                    let segment = grobid_core::unicode::normalize_space(&segment);
+                    if !segment.is_empty() {
+                        paragraph
+                            .get_or_insert_with(Paragraph::default)
+                            .inlines
+                            .push(Inline::Text(segment));
+                    } else if had_note {
+                        // nothing left after the note marker
+                    } else {
+                        paragraph
+                            .get_or_insert_with(Paragraph::default)
+                            .inlines
+                            .push(Inline::Text(text));
+                    }
                 }
             }
             "<citation_marker>" => {

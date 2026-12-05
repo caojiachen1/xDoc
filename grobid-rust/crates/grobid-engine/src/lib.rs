@@ -34,7 +34,11 @@ pub mod vectors;
 pub mod visualization;
 
 pub use features::{FeatureFactory, FeaturesVectorHeader};
-pub use fulltext::get_body_text_featured;
+pub use fulltext::{
+    get_body_text_featured, get_body_text_featured_with_callout,
+    get_body_text_featured_with_callout_info, infer_bib_ref_callout_info,
+    infer_bib_ref_callout_type,
+};
 pub use header::{section_header_featured, HeaderSection};
 pub use references::{get_extraction_result, get_references_section_featured, ReferenceEntry};
 pub use segmentation::get_all_lines_featured;

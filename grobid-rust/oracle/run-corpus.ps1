@@ -30,7 +30,7 @@ $PdfDir = (Resolve-Path -LiteralPath $PdfDir).Path
 
 $work = Join-Path $here "work\corpus"
 $headerDir = Join-Path $here "work\headercorpus"
-$fullteiDir = Join-Path $here "work\fulltei"
+$fullteiDir = Join-Path $here "work\fulltei_alto"
 $altoDir = Join-Path $work "alto"
 New-Item -ItemType Directory -Force -Path $headerDir, $fullteiDir, $altoDir | Out-Null
 
@@ -40,7 +40,7 @@ if ($pdfs.Count -eq 0) {
 }
 
 if (-not $SkipJava -and (Get-ChildItem -LiteralPath $fullteiDir -Filter *.tei.xml | Measure-Object).Count -eq 0) {
-    & $Java -jar $Jar -gH $GrobidHome -dIn $PdfDir -dOut $fullteiDir -exe processFullText | Out-Null
+    Write-Output "Java ALTO goldens are generated per document below."
 }
 
 $rows = @()
@@ -66,6 +66,9 @@ foreach ($pdf in $pdfs) {
 
     $fulltextResult = "skip"
     $javaTei = Join-Path $fullteiDir "$base.tei.xml"
+    if (-not $SkipJava -and -not (Test-Path -LiteralPath $javaTei)) {
+        & $Java -cp "$here\classes;$here\src;$Jar" JavaOracle -gH $GrobidHome -pdf $pdf.FullName -alto $alto -out $javaTei -mode fullteitei | Out-Null
+    }
     if (Test-Path -LiteralPath $javaTei) {
         $line = (& cargo run -q --release -p grobid-cli -- processfulltext --alto $alto --grobid-home $GrobidHome --compare $javaTei 2>&1 | Select-String "tei:" | Select-Object -Last 1).ToString()
         $fulltextResult = if ($line -match "equal=true") { "OK" } else { "DIFF" }

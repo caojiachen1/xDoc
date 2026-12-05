@@ -72,38 +72,6 @@ none of them reimplement the reference logic.
 
 Use `-SkipJava` on `run-corpus.ps1` to reuse the existing goldens.
 
-## Current parity
-
-TEI comparison is normalised XML, not byte comparison.
-
-| chain | status |
-| --- | --- |
-| `processHeader` | 13/13 documents equal |
-| `processFulltext` | 3/13 documents equal (`submission_161`, `submission_355`, `two_pages`) |
-| `processReferences` | 49/49 and 22/22 reference entries equal on the two reference fixtures |
-| `processCitation` | 1,447 and 891 feature rows, labels and records equal |
-
-Every lower lane (header, segmentation, zones, body features/labels, references,
-citations, funding, dates, names, affiliations, monograph features, figure and
-table extraction, label post-processing) is green on its fixture corpus.
-
-Known fulltext gaps, in order of impact:
-
-1. Figure/table objects derived from PDF graphics by
-   `Document.assignGraphicObjectsToFigures` are not reconstructed. Documents
-   whose figure captions are not labelled `<figure>` by the fulltext model
-   therefore lose those figures, and bad-figure fallback can absorb body text.
-2. Page-level `<note>` zones (footnotes) are not emitted, and footnote
-   callouts are left as body text.
-3. Author-year citation callouts (`(Dagan et al., 2006)`) are not resolved.
-4. Equation-number sugar split across clusters (`(`, label, `)`) is only
-   partially folded.
-5. Paragraph boundaries produced by consecutive `I-<paragraph>` clusters can
-   differ from the Java formatter by one or two `<p>` elements.
-
-These are recorded in `MIGRATION.md` and are the remaining blockers for
-fulltext 13/13.
-
 ## Scope
 
 Ported: `features`, `layout`, `utilities` string/date/IO helpers, `sax`,
