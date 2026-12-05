@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/grobid-core",
+    "crates/grobid-alto",
+    "crates/grobid-crf",
+    "crates/grobid-engine",
+    "crates/grobid-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/kermitt2/grobid"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+roxmltree = "0.20"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

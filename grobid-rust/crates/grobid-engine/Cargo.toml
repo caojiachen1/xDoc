@@ -1,0 +1,14 @@
+[package]
+name = "grobid-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Port of org.grobid.core.features and org.grobid.core.engines (header cascade)"
+
+[dependencies]
+regex = "1"
+grobid-core = { path = "../grobid-core" }
+grobid-crf = { path = "../grobid-crf" }
+grobid-alto = { path = "../grobid-alto" }
+serde = { workspace = true }
+serde_json = { workspace = true }

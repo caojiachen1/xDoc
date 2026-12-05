@@ -1,0 +1,18 @@
+[package]
+name = "grobid-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rustgrobid: a pure Rust GROBID-compatible CLI"
+
+[[bin]]
+name = "rustgrobid"
+path = "src/main.rs"
+
+[dependencies]
+grobid-core = { path = "../grobid-core" }
+grobid-alto = { path = "../grobid-alto" }
+grobid-crf = { path = "../grobid-crf" }
+grobid-engine = { path = "../grobid-engine" }
+serde = { workspace = true }
+serde_json = { workspace = true }

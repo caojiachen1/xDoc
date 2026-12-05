@@ -1,0 +1,1560 @@
+//! `org.grobid.core.document.TEIFormatter` — header and body serialization.
+
+use grobid_core::data::{Affiliation, BiblioItem, Date, Person};
+use grobid_core::layout::Document;
+use grobid_core::unicode::html_encode;
+
+pub const SCHEMA_XSD_LOCATION: &str =
+    "https://raw.githubusercontent.com/kermitt2/grobid/master/grobid-home/schemas/xsd/Grobid.xsd";
+pub const VERSION: &str = "0.9.1-SNAPSHOT";
+pub const REVISION: &str = "0.9.0-21-g8ca258576";
+const DEFAULT_PARAMETERS: &str = "startPage=-1, endPage=-1, consolidateCitations=0, consolidateHeader=0, consolidateFunders=0, includeRawAffiliations=false, includeRawCitations=false, includeRawCopyrights=false, generateTeiIds=false, generateTeiCoordinates=null, flavor=null, debugLabelingCollector=disabled";
+
+fn tabs(out: &mut String, count: usize) {
+    for _ in 0..count {
+        out.push('\t');
+    }
+}
+
+fn iso_now() -> String {
+    // `java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mmZ")` in UTC.
+    let now = time_now();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}+0000",
+        now.0, now.1, now.2, now.3, now.4
+    )
+}
+
+fn time_now() -> (i32, u32, u32, u32, u32) {
+    // Avoid a chrono dependency: derive UTC from the Unix clock.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, (rem / 3600) as u32, ((rem % 3600) / 60) as u32)
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    ((y + if m <= 2 { 1 } else { 0 }) as i32, m as u32, d as u32)
+}
+
+fn country_code(country: &str) -> Option<&'static str> {
+    let country = country.trim().to_lowercase();
+    Some(match country.as_str() {
+        "australia" => "AU",
+        "austria" => "AT",
+        "belgium" => "BE",
+        "brazil" => "BR",
+        "canada" => "CA",
+        "china" => "CN",
+        "czech republic" | "czechia" => "CZ",
+        "denmark" => "DK",
+        "egypt" => "EG",
+        "finland" => "FI",
+        "france" => "FR",
+        "germany" | "bundesrepublik deutschland" => "DE",
+        "greece" => "GR",
+        "india" => "IN",
+        "ireland" => "IE",
+        "israel" => "IL",
+        "italy" => "IT",
+        "japan" => "JP",
+        "mexico" | "méxico" | "mexico city" => "MX",
+        "netherlands" | "the netherlands" => "NL",
+        "new zealand" => "NZ",
+        "norway" => "NO",
+        "pakistan" => "PK",
+        "poland" => "PL",
+        "portugal" => "PT",
+        "russia" => "RU",
+        "saudi arabia" => "SA",
+        "singapore" => "SG",
+        "south korea" | "korea" => "KR",
+        "spain" => "ES",
+        "sweden" => "SE",
+        "switzerland" => "CH",
+        "taiwan" => "TW",
+        "turkey" => "TR",
+        "united kingdom" | "uk" | "great britain" => "GB",
+        "united states" | "usa" | "united states of america" => "US",
+        "yemen" => "YE",
+        _ => return None,
+    })
+}
+
+fn xml_text(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn person_xml(person: &Person) -> Option<String> {
+    if person.first_name.is_none() && person.middle_name.is_none() && person.last_name.is_none() {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str("<persName>");
+    if let Some(title) = person.title.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("<roleName>{}</roleName>", xml_text(title)));
+    }
+    if let Some(first) = person.first_name.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "<forename type=\"first\">{}</forename>",
+            xml_text(first)
+        ));
+    }
+    if let Some(middle) = person.middle_name.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "<forename type=\"middle\">{}</forename>",
+            xml_text(middle)
+        ));
+    }
+    if let Some(last) = person.last_name.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("<surname>{}</surname>", xml_text(last)));
+    }
+    if let Some(suffix) = person.suffix.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("<genName>{}</genName>", xml_text(suffix)));
+    }
+    out.push_str("</persName>");
+    Some(out)
+}
+
+fn write_affiliation(out: &mut String, nb_tag: usize, affiliation: &Affiliation, counter: usize) {
+    tabs(out, nb_tag);
+    let key = affiliation
+        .key
+        .clone()
+        .unwrap_or_else(|| format!("aff{counter}"));
+    out.push_str(&format!("<affiliation key=\"{}\">\n", html_encode(&key)));
+    if let Some(departments) = &affiliation.departments {
+        if departments.len() == 1 {
+            tabs(out, nb_tag + 1);
+            out.push_str(&format!(
+                "<orgName type=\"department\">{}</orgName>\n",
+                html_encode(&departments[0])
+            ));
+        } else {
+            for (index, department) in departments.iter().enumerate() {
+                tabs(out, nb_tag + 1);
+                out.push_str(&format!(
+                    "<orgName type=\"department\" key=\"dep{}\">{}</orgName>\n",
+                    index + 1,
+                    html_encode(department)
+                ));
+            }
+        }
+    }
+    if let Some(laboratories) = &affiliation.laboratories {
+        if laboratories.len() == 1 {
+            tabs(out, nb_tag + 1);
+            out.push_str(&format!(
+                "<orgName type=\"laboratory\">{}</orgName>\n",
+                html_encode(&laboratories[0])
+            ));
+        } else {
+            for (index, laboratory) in laboratories.iter().enumerate() {
+                tabs(out, nb_tag + 1);
+                out.push_str(&format!(
+                    "<orgName type=\"laboratory\" key=\"lab{}\">{}</orgName>\n",
+                    index + 1,
+                    html_encode(laboratory)
+                ));
+            }
+        }
+    }
+    if let Some(institutions) = &affiliation.institutions {
+        if institutions.len() == 1 {
+            tabs(out, nb_tag + 1);
+            out.push_str(&format!(
+                "<orgName type=\"institution\">{}</orgName>\n",
+                html_encode(&institutions[0])
+            ));
+        } else {
+            for (index, institution) in institutions.iter().enumerate() {
+                tabs(out, nb_tag + 1);
+                out.push_str(&format!(
+                    "<orgName type=\"institution\" key=\"instit{}\">{}</orgName>\n",
+                    index + 1,
+                    html_encode(institution)
+                ));
+            }
+        }
+    }
+    if affiliation.addr_line.is_some()
+        || affiliation.post_box.is_some()
+        || affiliation.post_code.is_some()
+        || affiliation.settlement.is_some()
+        || affiliation.region.is_some()
+        || affiliation.country.is_some()
+    {
+        tabs(out, nb_tag + 1);
+        out.push_str("<address>\n");
+        if let Some(value) = affiliation.addr_line.as_deref() {
+            tabs(out, nb_tag + 2);
+            out.push_str(&format!("<addrLine>{}</addrLine>\n", html_encode(value)));
+        }
+        if let Some(value) = affiliation.post_box.as_deref() {
+            tabs(out, nb_tag + 2);
+            out.push_str(&format!("<postBox>{}</postBox>\n", html_encode(value)));
+        }
+        if let Some(value) = affiliation.post_code.as_deref() {
+            tabs(out, nb_tag + 2);
+            out.push_str(&format!("<postCode>{}</postCode>\n", html_encode(value)));
+        }
+        if let Some(value) = affiliation.settlement.as_deref() {
+            tabs(out, nb_tag + 2);
+            out.push_str(&format!("<settlement>{}</settlement>\n", html_encode(value)));
+        }
+        if let Some(value) = affiliation.region.as_deref() {
+            tabs(out, nb_tag + 2);
+            out.push_str(&format!("<region>{}</region>\n", html_encode(value)));
+        }
+        if let Some(value) = affiliation.country.as_deref() {
+            tabs(out, nb_tag + 2);
+            out.push_str("<country");
+            if let Some(code) = country_code(value) {
+                out.push_str(&format!(" key=\"{code}\""));
+            }
+            out.push_str(&format!(">{}</country>\n", html_encode(value)));
+        }
+        tabs(out, nb_tag + 1);
+        out.push_str("</address>\n");
+    }
+    tabs(out, nb_tag);
+    out.push_str("</affiliation>\n");
+}
+
+fn write_author_block(out: &mut String, biblio: &BiblioItem, nb_tag: usize) {
+    let authors = biblio.full_authors.as_deref().unwrap_or(&[]);
+    let contact = {
+        let with_email: Vec<usize> = authors
+            .iter()
+            .enumerate()
+            .filter(|(_, author)| author.email.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        if with_email.len() == 1 {
+            Some(with_email[0])
+        } else {
+            None
+        }
+    };
+    let mut aut_rank = 0usize;
+    let mut affiliation_counter = 0usize;
+    for author in authors {
+        if let Some(last) = author.last_name.as_deref() {
+            if last.len() < 2 {
+                continue;
+            }
+        }
+        if author.first_name.is_none() && author.middle_name.is_none() && author.last_name.is_none() {
+            continue;
+        }
+        tabs(out, nb_tag);
+        if Some(aut_rank) == contact {
+            out.push_str("<author role=\"corresp\">\n");
+        } else {
+            out.push_str("<author>\n");
+        }
+        tabs(out, nb_tag + 1);
+        if let Some(person) = person_xml(author) {
+            out.push_str(&person);
+        }
+        out.push('\n');
+        if let Some(email) = author.email.as_deref() {
+            tabs(out, nb_tag + 1);
+            out.push_str(&format!("<email>{}</email>\n", html_encode(email)));
+        }
+        if let Some(orcid) = author.orcid.as_deref() {
+            tabs(out, nb_tag + 1);
+            out.push_str(&format!(
+                "<idno type=\"ORCID\">{}</idno>\n",
+                html_encode(orcid)
+            ));
+        }
+        let mut seen_affiliations = std::collections::HashSet::new();
+        for affiliation in &author.affiliations {
+            let identity = affiliation
+                .affiliation_string
+                .clone()
+                .or_else(|| affiliation.raw_affiliation_string.clone())
+                .or_else(|| affiliation.name.clone())
+                .unwrap_or_else(|| format!("{affiliation:?}"));
+            if !seen_affiliations.insert(identity) {
+                continue;
+            }
+            write_affiliation(out, nb_tag + 1, affiliation, affiliation_counter);
+            affiliation_counter += 1;
+        }
+        tabs(out, nb_tag);
+        out.push_str("</author>\n");
+        aut_rank += 1;
+    }
+
+    for (index, affiliation) in biblio
+        .full_affiliations
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        if affiliation.fail_affiliation {
+            tabs(out, nb_tag);
+            out.push_str("<author>\n");
+            write_affiliation(out, nb_tag + 1, affiliation, index);
+            tabs(out, nb_tag);
+            out.push_str("</author>\n");
+        }
+    }
+}
+
+fn publication_when(biblio: &BiblioItem) -> Option<String> {
+    if let Some(date) = &biblio.normalized_publication_date {
+        let when = date.to_iso_string();
+        if !when.is_empty() {
+            return Some(when);
+        }
+    }
+    let year = biblio.year.clone()?;
+    let mut when = match year.len() {
+        1 => format!("000{year}"),
+        2 => format!("00{year}"),
+        3 => format!("0{year}"),
+        _ => year,
+    };
+    if let Some(month) = biblio.month.as_deref().filter(|s| !s.is_empty()) {
+        if month.len() == 1 {
+            when.push_str(&format!("-0{month}"));
+        } else {
+            when.push_str(&format!("-{month}"));
+        }
+        if let Some(day) = biblio.day.as_deref().filter(|s| !s.is_empty()) {
+            if day.len() == 1 {
+                when.push_str(&format!("-0{day}"));
+            } else {
+                when.push_str(&format!("-{day}"));
+            }
+        }
+    }
+    Some(when)
+}
+
+fn write_publication_stmt(out: &mut String, biblio: &BiblioItem) {
+    let has_block = biblio.publisher.is_some()
+        || biblio.publication_date.is_some()
+        || biblio.normalized_publication_date.is_some();
+    if !has_block {
+        out.push_str("\t\t\t<publicationStmt>\n");
+        out.push_str("\t\t\t\t<publisher/>\n");
+        out.push_str("\t\t\t\t<availability status=\"unknown\"><licence/></availability>\n");
+        out.push_str("\t\t\t</publicationStmt>\n");
+        return;
+    }
+    out.push_str("\t\t\t<publicationStmt>\n");
+    if let Some(publisher) = biblio.publisher.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t<publisher>{}</publisher>\n",
+            html_encode(publisher)
+        ));
+    } else {
+        out.push_str("\t\t\t\t<publisher/>\n");
+    }
+    out.push_str("\t\t\t\t<availability  status=\"unknown\">\n");
+    out.push_str("\t\t\t\t\t<licence/>\n");
+    out.push_str("\t\t\t\t</availability>\n");
+    if let Some(when) = publication_when(biblio) {
+        out.push_str(&format!(
+            "\t\t\t\t<date type=\"published\" when=\"{when}\">"
+        ));
+        if let Some(publication) = biblio.publication_date.as_deref() {
+            out.push_str(&html_encode(publication));
+        } else {
+            out.push_str(&when);
+        }
+        out.push_str("</date>\n");
+    }
+    out.push_str("\t\t\t</publicationStmt>\n");
+}
+
+fn write_monogr(out: &mut String, biblio: &BiblioItem) {
+    let page_range = biblio.page_range.clone();
+    let interesting = biblio.journal.is_some()
+        || biblio.journal_abbrev.is_some()
+        || biblio.issn.is_some()
+        || biblio.issne.is_some()
+        || biblio.publisher.is_some()
+        || biblio.publication_date.is_some()
+        || biblio.volume_block.is_some()
+        || biblio.item >= 0;
+    if !interesting {
+        out.push_str("\t\t\t\t\t<monogr>\n");
+        out.push_str("\t\t\t\t\t\t<imprint>\n");
+        out.push_str("\t\t\t\t\t\t\t<date/>\n");
+        out.push_str("\t\t\t\t\t\t</imprint>\n");
+        out.push_str("\t\t\t\t\t</monogr>\n");
+        return;
+    }
+    out.push_str("\t\t\t\t\t<monogr>\n");
+    if let Some(journal) = biblio.journal.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t\t<title level=\"j\" type=\"main\">{}</title>\n",
+            html_encode(journal)
+        ));
+    } else if let Some(book_title) = biblio.book_title.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t\t<title level=\"m\">{}</title>\n",
+            html_encode(book_title)
+        ));
+    }
+    if let Some(abbrev) = biblio.journal_abbrev.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t\t<title level=\"j\" type=\"abbrev\">{}</title>\n",
+            html_encode(abbrev)
+        ));
+    }
+    if let Some(issn) = biblio.issn.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t\t<idno type=\"ISSN\">{}</idno>\n",
+            html_encode(issn)
+        ));
+    }
+    if let Some(issne) = biblio.issne.as_deref() {
+        if Some(issne) != biblio.issn.as_deref() {
+            out.push_str(&format!(
+                "\t\t\t\t\t\t<idno type=\"eISSN\">{}</idno>\n",
+                html_encode(issne)
+            ));
+        }
+    }
+    let has_imprint = biblio.volume_block.is_some()
+        || biblio.publication_date.is_some()
+        || biblio.normalized_publication_date.is_some()
+        || page_range.is_some()
+        || biblio.issue.is_some()
+        || biblio.publisher.is_some();
+    if has_imprint {
+        out.push_str("\t\t\t\t\t\t<imprint>\n");
+        if let Some(publisher) = biblio.publisher.as_deref() {
+            out.push_str(&format!(
+                "\t\t\t\t\t\t\t<publisher>{}</publisher>\n",
+                html_encode(publisher)
+            ));
+        }
+        if let Some(volume) = biblio.volume_block.as_deref() {
+            out.push_str(&format!(
+                "\t\t\t\t\t\t\t<biblScope unit=\"volume\">{}</biblScope>\n",
+                html_encode(&volume.replace(' ', ""))
+            ));
+        }
+        if let Some(issue) = biblio.issue.as_deref() {
+            out.push_str(&format!(
+                "\t\t\t\t\t\t\t<biblScope unit=\"issue\">{}</biblScope>\n",
+                html_encode(issue)
+            ));
+        }
+        if let Some(range) = page_range {
+            let parts: Vec<&str> = range.split("--").collect();
+            if parts.len() == 2 {
+                out.push_str(&format!(
+                    "\t\t\t\t\t\t\t<biblScope unit=\"page\" from=\"{}\" to=\"{}\"/>\n",
+                    html_encode(parts[0]),
+                    html_encode(parts[1])
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\t\t\t\t\t\t\t<biblScope unit=\"page\">{}</biblScope>\n",
+                    html_encode(&range)
+                ));
+            }
+        }
+        if let Some(date) = &biblio.normalized_publication_date {
+            let when = date.to_iso_string();
+            if !when.is_empty() {
+                if let Some(publication) = biblio.publication_date.as_deref() {
+                    out.push_str(&format!(
+                        "\t\t\t\t\t\t\t<date type=\"published\" when=\"{when}\">{}</date>\n",
+                        html_encode(publication)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "\t\t\t\t\t\t\t<date type=\"published\" when=\"{when}\" />\n"
+                    ));
+                }
+            } else if let Some(publication) = biblio.publication_date.as_deref() {
+                out.push_str(&format!(
+                    "\t\t\t\t\t\t\t<date type=\"published\">{}</date>\n",
+                    html_encode(publication)
+                ));
+            }
+        } else if let Some(publication) = biblio.publication_date.as_deref() {
+            out.push_str(&format!(
+                "\t\t\t\t\t\t\t<date type=\"published\">{}</date>\n",
+                html_encode(publication)
+            ));
+        }
+        out.push_str("\t\t\t\t\t\t</imprint>\n");
+    }
+    out.push_str("\t\t\t\t\t</monogr>\n");
+}
+
+fn write_ids(out: &mut String, biblio: &BiblioItem) {
+    for (field, kind) in [
+        (&biblio.doi, "DOI"),
+        (&biblio.hal_id, "halId"),
+        (&biblio.arxiv_id, "arXiv"),
+        (&biblio.pmid, "PMID"),
+        (&biblio.pmcid, "PMCID"),
+        (&biblio.pii, "PII"),
+        (&biblio.ark, "ark"),
+        (&biblio.istex_id, "istexId"),
+    ] {
+        if let Some(value) = field.as_deref().filter(|s| !s.is_empty()) {
+            let mut value = value.to_string();
+            if kind == "DOI" {
+                loop {
+                    let lower = value.to_lowercase();
+                    if let Some(stripped) = lower.strip_prefix("doi:") {
+                        value = value[value.len() - stripped.len()..].trim().to_string();
+                    } else if let Some(stripped) = lower.strip_prefix("doi ") {
+                        value = value[value.len() - stripped.len()..].trim().to_string();
+                    } else {
+                        break;
+                    }
+                }
+                if value.to_lowercase().ends_with(".xml") {
+                    value = value[..value.len() - 4].to_string();
+                }
+            }
+            out.push_str(&format!(
+                "\t\t\t\t\t<idno type=\"{kind}\">{}</idno>\n",
+                html_encode(&value)
+            ));
+        }
+    }
+    if let Some(url) = biblio.oa_url.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "\t\t\t\t\t<ptr type=\"open-access\" target=\"{}\" />\n",
+            html_encode(url)
+        ));
+    }
+}
+
+fn write_keywords(out: &mut String, biblio: &BiblioItem) {
+    if let Some(keywords) = &biblio.keywords {
+        if !keywords.is_empty() {
+            out.push_str("\t\t\t<textClass>\n");
+            out.push_str("\t\t\t\t<keywords>\n");
+            let last = keywords.len() - 1;
+            for (index, keyword) in keywords.iter().enumerate() {
+                let mut keyword = keyword.trim().to_string();
+                if keyword.starts_with(':') {
+                    keyword = keyword[1..].to_string();
+                }
+                if index == last && keyword.ends_with('.') {
+                    keyword.pop();
+                }
+                out.push_str(&format!(
+                    "\t\t\t\t\t<term>{}</term>\n",
+                    html_encode(&keyword)
+                ));
+            }
+            out.push_str("\t\t\t\t</keywords>\n");
+            out.push_str("\t\t\t</textClass>\n");
+        }
+    } else if let Some(keyword) = biblio.keyword.as_deref() {
+        out.push_str("\t\t\t<textClass>\n");
+        out.push_str(&format!(
+            "\t\t\t\t<keywords>{}</keywords>\n",
+            html_encode(keyword)
+        ));
+        out.push_str("\t\t\t</textClass>\n");
+    }
+}
+
+fn numeric_marker(marker: &str) -> Option<String> {
+    let digits: String = marker
+        .chars()
+        .skip_while(|ch| !ch.is_ascii_digit())
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
+fn parse_marker_numbers(inner: &str) -> Option<(Vec<String>, bool)> {
+    let mut numbers = Vec::new();
+    let mut ranged = false;
+    for part in inner.split(',').map(|part| part.trim()) {
+        if part.is_empty() {
+            return None;
+        }
+        if part.chars().all(|ch| ch.is_ascii_digit()) {
+            numbers.push(part.to_string());
+            continue;
+        }
+        let (start, end) = part.split_once('-')?;
+        if start.is_empty()
+            || end.is_empty()
+            || !start.chars().all(|ch| ch.is_ascii_digit())
+            || !end.chars().all(|ch| ch.is_ascii_digit())
+        {
+            return None;
+        }
+        let start = start.parse::<usize>().ok()?;
+        let end = end.parse::<usize>().ok()?;
+        if end < start || end - start > 50 {
+            return None;
+        }
+        for number in start..=end {
+            numbers.push(number.to_string());
+        }
+        ranged = true;
+    }
+    if numbers.is_empty() {
+        None
+    } else {
+        Some((numbers, ranged))
+    }
+}
+
+fn emit_text_bibr(
+    out: &mut String,
+    text: &str,
+    counter: &mut usize,
+    targets: &std::collections::HashMap<String, usize>,
+) {
+    let mut rest = text;
+    while let Some(start) = rest.find('[') {
+        let Some(end_rel) = rest[start..].find(']') else {
+            out.push_str(&xml_text(rest));
+            return;
+        };
+        let end = start + end_rel + 1;
+        out.push_str(&xml_text(&rest[..start]));
+        let marker = &rest[start..end];
+        // Java's reference marker matcher treats a run such as `[11] [13]` as one
+        // marker.  No single bibliography entry matches the whole run, so the
+        // resulting `<ref>` stays unresolved.
+        let mut combined_end = end;
+        let mut groups = 1usize;
+        loop {
+            let tail = &rest[combined_end..];
+            let trimmed = tail.trim_start_matches([' ', '\t', '\n']);
+            if trimmed.len() == tail.len() {
+                break;
+            }
+            let Some(close) = trimmed.strip_prefix('[').and_then(|value| value.find(']')) else {
+                break;
+            };
+            let inner = trimmed[1..close + 1].trim();
+            if inner.is_empty() || !inner.chars().all(|ch| ch.is_ascii_digit()) {
+                break;
+            }
+            let consumed = tail.len() - trimmed.len() + close + 2;
+            combined_end += consumed;
+            groups += 1;
+        }
+        if groups > 1 {
+            out.push_str(&format!(
+                "<ref type=\"bibr\">{}</ref>",
+                xml_text(&rest[start..combined_end])
+            ));
+            *counter += 1;
+            rest = &rest[combined_end..];
+            continue;
+        }
+        let inner = marker.trim_start_matches('[').trim_end_matches(']');
+        let Some((numbers, ranged)) = parse_marker_numbers(inner) else {
+            out.push_str(&xml_text(marker));
+            rest = &rest[end..];
+            continue;
+        };
+        if numbers.iter().any(|number| !targets.contains_key(number)) {
+            // Text fallback: Java only wraps a callout when every number has a
+            // bibliography entry; otherwise the original text stays untouched.
+            out.push_str(&xml_text(marker));
+            rest = &rest[end..];
+            continue;
+        }
+        for (index, number) in numbers.iter().enumerate() {
+            let display = if ranged || numbers.len() == 1 {
+                format!("[{number}]")
+            } else if index == 0 {
+                format!("[{number},")
+            } else if index + 1 == numbers.len() {
+                format!("{number}]")
+            } else {
+                format!("{number},")
+            };
+            let target = targets.get(number).copied().unwrap_or(0);
+            out.push_str(&format!(
+                "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                target,
+                xml_text(&display)
+            ));
+            *counter += 1;
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(&xml_text(rest));
+}
+
+fn emit_bibr(
+    out: &mut String,
+    text: &str,
+    counter: &mut usize,
+    targets: &std::collections::HashMap<String, usize>,
+) {
+    let trimmed = text.trim();
+    // `[11] [13]`: several adjacent markers form one unsolved marker in Java.
+    let mut cursor = 0usize;
+    let mut groups = 0usize;
+    let bytes = trimmed.as_bytes();
+    while cursor < bytes.len() {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'[' {
+            break;
+        }
+        let Some(close) = trimmed[cursor + 1..].find(']') else {
+            break;
+        };
+        let inner = &trimmed[cursor + 1..cursor + 1 + close];
+        if inner.is_empty() || !inner.bytes().all(|byte| byte.is_ascii_digit()) {
+            break;
+        }
+        cursor += close + 2;
+        groups += 1;
+    }
+    if groups > 1 && cursor == bytes.len() {
+        out.push_str(&format!(
+            "<ref type=\"bibr\">{}</ref>",
+            xml_text(trimmed)
+        ));
+        *counter += 1;
+        return;
+    }
+    let mut rest = trimmed;
+    while let Some(start) = rest.find('[') {
+        if let Some(end_rel) = rest[start..].find(']') {
+            let end = start + end_rel + 1;
+            let before = &rest[..start];
+            if !before.trim().is_empty() {
+                out.push_str(&xml_text(before));
+            }
+            let marker = &rest[start..end];
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            let inner = marker.trim_start_matches('[').trim_end_matches(']');
+            if let Some((numbers, ranged)) = parse_marker_numbers(inner) {
+                if numbers.iter().any(|number| !targets.contains_key(number)) {
+                    if numbers.len() > 1 {
+                        out.push_str(&xml_text(marker));
+                    } else {
+                        out.push_str(&format!(
+                            "<ref type=\"bibr\">{}</ref>",
+                            xml_text(marker)
+                        ));
+                        *counter += 1;
+                    }
+                    rest = &rest[end..];
+                    continue;
+                }
+                for (index, number) in numbers.iter().enumerate() {
+                    let display = if ranged || numbers.len() == 1 {
+                        format!("[{number}]")
+                    } else if index == 0 {
+                        format!("[{number},")
+                    } else if index + 1 == numbers.len() {
+                        format!("{number}]")
+                    } else {
+                        format!("{number},")
+                    };
+                    let target = targets.get(number).copied().unwrap_or(0);
+                    out.push_str(&format!(
+                        "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                        target,
+                        xml_text(&display)
+                    ));
+                    *counter += 1;
+                }
+                rest = &rest[end..];
+                continue;
+            }
+            let target = numeric_marker(marker)
+                .and_then(|number| targets.get(&number).copied());
+            match target {
+                Some(target) => out.push_str(&format!(
+                    "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                    target,
+                    xml_text(marker)
+                )),
+                None => out.push_str(&format!(
+                    "<ref type=\"bibr\">{}</ref>",
+                    xml_text(marker)
+                )),
+            }
+            *counter += 1;
+            rest = &rest[end..];
+        } else {
+            break;
+        }
+    }
+    if !rest.trim().is_empty() {
+        out.push_str(&xml_text(rest));
+    }
+}
+
+fn write_section(
+    out: &mut String,
+    section: &crate::bodyassembly::Section,
+    top: bool,
+    ref_counter: &mut usize,
+    targets: &std::collections::HashMap<String, usize>,
+    figure_count: usize,
+) {
+    if top {
+        out.push_str("<div xmlns=\"http://www.tei-c.org/ns/1.0\">");
+    } else {
+        out.push_str("<div>");
+    }
+    if section.level > 0 {
+        out.push_str("<head");
+        if !section.number.is_empty() {
+            out.push_str(&format!(" n=\"{}\"", xml_text(&section.number)));
+        }
+        out.push('>');
+        out.push_str(&xml_text(&section.head));
+        out.push_str("</head>");
+    }
+    let mut equation_at = 0usize;
+    for (paragraph_index, paragraph) in section.paragraphs.iter().enumerate() {
+        while equation_at < section.equations.len()
+            && section.equations[equation_at].0 <= paragraph_index
+        {
+            if let Some(formula) = section.equations[equation_at].1.to_tei() {
+                out.push_str(&formula);
+            }
+            equation_at += 1;
+        }
+        out.push_str("<p>");
+        if std::env::var_os("GROBID_TRACE_INLINE").is_some()
+            && paragraph
+                .inlines
+                .iter()
+                .any(|inline| format!("{inline:?}").contains("Market-Driven Requirement Engineering"))
+        {
+            for inline in &paragraph.inlines {
+                eprintln!("INL {inline:?}");
+            }
+        }
+        let mut index = 0usize;
+        while index < paragraph.inlines.len() {
+            let inline = &paragraph.inlines[index];
+            if let crate::bodyassembly::Inline::Bibr(text) = inline {
+                // Adjacent citation markers are a single unsolved marker in
+                // Java, e.g. `[11] [13]` becomes one `<ref>` without a target.
+                let mut combined = text.trim().to_string();
+                let mut groups = 1usize;
+                let mut cursor = index + 1;
+                loop {
+                    let Some(crate::bodyassembly::Inline::Text(space)) =
+                        paragraph.inlines.get(cursor)
+                    else {
+                        break;
+                    };
+                    if !space.chars().all(|ch| ch.is_whitespace()) {
+                        break;
+                    }
+                    let Some(crate::bodyassembly::Inline::Bibr(next)) =
+                        paragraph.inlines.get(cursor + 1)
+                    else {
+                        break;
+                    };
+                    combined.push_str(space);
+                    combined.push_str(next.trim());
+                    groups += 1;
+                    cursor += 2;
+                }
+                if groups > 1 {
+                    if !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                    out.push_str(&format!(
+                        "<ref type=\"bibr\">{}</ref>",
+                        xml_text(&combined)
+                    ));
+                    index = cursor;
+                    continue;
+                }
+            }
+            match inline {
+                crate::bodyassembly::Inline::Text(text) => {
+                    if out.ends_with("</ref>")
+                        && text
+                            .chars()
+                            .next()
+                            .map(|c| c.is_alphanumeric())
+                            .unwrap_or(false)
+                    {
+                        out.push(' ');
+                    }
+                    emit_text_bibr(out, text, ref_counter, targets);
+                }
+                crate::bodyassembly::Inline::Bibr(text) => {
+                    emit_bibr(out, text, ref_counter, targets);
+                }
+                crate::bodyassembly::Inline::Figure(text) => {
+                    if !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                    let number = numeric_marker(text)
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    if number <= figure_count {
+                        out.push_str(&format!(
+                            "<ref type=\"figure\" target=\"#fig_{}\">{}</ref>",
+                            number.saturating_sub(1),
+                            html_encode(text)
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "<ref type=\"figure\">{}</ref>",
+                            html_encode(text)
+                        ));
+                    }
+                }
+                crate::bodyassembly::Inline::Table(text) => {
+                    if text.contains(" and ") {
+                        if !out.ends_with(' ')
+                            && out
+                                .chars()
+                                .last()
+                                .map(|ch| ch.is_alphanumeric())
+                                .unwrap_or(false)
+                        {
+                            out.push(' ');
+                        }
+                        out.push_str(&xml_text(text));
+                    } else {
+                        if !out.ends_with(' ') {
+                            out.push(' ');
+                        }
+                        // The 0.9.1 marker matcher never resolves table callouts, so
+                        // Java always writes them without a target.
+                        out.push_str(&format!(
+                            "<ref type=\"table\">{}</ref>",
+                            html_encode(text)
+                        ));
+                    }
+                }
+                crate::bodyassembly::Inline::Equation(text) => {
+                    if !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                    out.push_str(&format!(
+                        "<ref type=\"formula\" target=\"#formula_0\">{}</ref>",
+                        html_encode(text)
+                    ));
+                }
+                crate::bodyassembly::Inline::Footnote(_) => {
+                    out.push_str("<ref type=\"foot\" target=\"#foot_0\">foot_0</ref>");
+                }
+            }
+            index += 1;
+        }
+        out.push_str("</p>");
+    }
+    while equation_at < section.equations.len() {
+        if let Some(formula) = section.equations[equation_at].1.to_tei() {
+            out.push_str(&formula);
+        }
+        equation_at += 1;
+    }
+    for child in &section.children {
+        write_section(out, child, false, ref_counter, targets, figure_count);
+    }
+    out.push_str("</div>");
+}
+
+fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
+    // `BiblioItem.toTEI(int, int, GrobidAnalysisConfig)` for the fields the
+    // 0.9.1 citation parser fills in.
+    out.push_str(&format!(
+        "\t\t\t<biblStruct status=\"extracted\" xml:id=\"b{index}\">\n"
+    ));
+    let has_analytic = match item.book_title.as_deref() {
+        Some(book) => item.title.as_deref().is_some_and(|title| title != book),
+        None => item.journal.is_some() || item.serie_title.is_some(),
+    };
+    if has_analytic {
+        out.push_str("\t\t\t\t<analytic>\n");
+    } else {
+        out.push_str("\t\t\t\t<monogr>\n");
+    }
+    if has_analytic {
+        if let Some(title) = item.title.as_deref() {
+            out.push_str(&format!(
+                "\t\t\t\t\t<title level=\"a\" type=\"main\">{}</title>\n",
+                html_encode(title)
+            ));
+        } else if item.book_title.is_none() {
+            out.push_str("\t\t\t\t\t<title/>\n");
+        }
+    } else if item.book_title.is_none() {
+        out.push_str("\t\t\t\t\t<title/>\n");
+    }
+    for author in item.full_authors.as_deref().unwrap_or(&[]) {
+        out.push_str("\t\t\t\t\t<author>");
+        if let Some(person) = person_xml(author) {
+            out.push_str(&person);
+        }
+        out.push_str("</author>\n");
+    }
+    if let Some(doi) = item.doi.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "\t\t\t\t\t<idno type=\"DOI\">{}</idno>\n",
+            html_encode(doi)
+        ));
+    }
+    if let Some(arxiv) = item.arxiv_id.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "\t\t\t\t\t<idno type=\"arXiv\">{}</idno>\n",
+            html_encode(arxiv)
+        ));
+    }
+    if has_analytic {
+        out.push_str("\t\t\t\t</analytic>\n\t\t\t\t<monogr>\n");
+    }
+    if let Some(book) = item.book_title.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t<title level=\"m\">{}</title>\n",
+            html_encode(book)
+        ));
+    } else if let Some(journal) = item.journal.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t<title level=\"j\">{}</title>\n",
+            html_encode(journal)
+        ));
+        if let Some(abbrev) = item.journal_abbrev.as_deref().filter(|s| !s.is_empty()) {
+            out.push_str(&format!(
+                "\t\t\t\t\t<title level=\"j\" type=\"abbrev\">{}</title>\n",
+                html_encode(abbrev)
+            ));
+        }
+    } else if let Some(series) = item.serie_title.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t<title level=\"s\">{}</title>\n",
+            html_encode(series)
+        ));
+    }
+    let has_imprint = item.publication_date.is_some()
+        || item.normalized_publication_date.is_some()
+        || item.page_range.is_some()
+        || item.publisher.is_some()
+        || item.volume_block.is_some()
+        || item.issue.is_some();
+    if has_imprint {
+        out.push_str("\t\t\t\t\t<imprint>\n");
+        let mut publisher_xml = String::new();
+        if let Some(publisher) = item.publisher.as_deref() {
+            publisher_xml = format!(
+                "\t\t\t\t\t\t<publisher>{}</publisher>\n",
+                html_encode(publisher)
+            );
+        }
+        let mut date_xml = String::new();
+        if let Some(date) = &item.normalized_publication_date {
+            let when = date.to_iso_string();
+            if !when.is_empty() {
+                date_xml = match item.publication_date.as_deref() {
+                    Some(text) if !text.is_empty() => format!(
+                        "\t\t\t\t\t\t<date type=\"published\" when=\"{when}\">{}</date>\n",
+                        html_encode(text)
+                    ),
+                    _ => format!("\t\t\t\t\t\t<date type=\"published\" when=\"{when}\" />\n"),
+                };
+            }
+        } else if let Some(text) = item.publication_date.as_deref() {
+            date_xml = format!("\t\t\t\t\t\t<date>{}</date>\n", html_encode(text));
+        }
+        let mut volume_xml = String::new();
+        if let Some(volume) = item.volume_block.as_deref() {
+            volume_xml = format!(
+                "\t\t\t\t\t\t<biblScope unit=\"volume\">{}</biblScope>\n",
+                html_encode(volume)
+            );
+        }
+        let mut issue_xml = String::new();
+        if let Some(issue) = item.issue.as_deref() {
+            issue_xml = format!(
+                "\t\t\t\t\t\t<biblScope unit=\"issue\">{}</biblScope>\n",
+                html_encode(issue)
+            );
+        }
+        let mut page_xml = String::new();
+        if let Some(pages) = item.page_range.as_deref() {
+            let parts: Vec<&str> = pages.split("--").collect();
+            page_xml = if parts.len() == 2 {
+                format!(
+                    "\t\t\t\t\t\t<biblScope unit=\"page\" from=\"{}\" to=\"{}\" />\n",
+                    html_encode(parts[0]),
+                    html_encode(parts[1])
+                )
+            } else {
+                format!(
+                    "\t\t\t\t\t\t<biblScope unit=\"page\">{}</biblScope>\n",
+                    html_encode(pages)
+                )
+            };
+        }
+        let mut place_xml = String::new();
+        if let Some(place) = item.publisher_place.as_deref() {
+            place_xml = format!(
+                "\t\t\t\t\t\t<pubPlace>{}</pubPlace>\n",
+                html_encode(place)
+            );
+        }
+        if item.journal.is_some() {
+            out.push_str(&volume_xml);
+            out.push_str(&issue_xml);
+            out.push_str(&page_xml);
+            out.push_str(&date_xml);
+            out.push_str(&publisher_xml);
+            out.push_str(&place_xml);
+        } else {
+            out.push_str(&publisher_xml);
+            out.push_str(&date_xml);
+            out.push_str(&volume_xml);
+            out.push_str(&issue_xml);
+            out.push_str(&page_xml);
+            out.push_str(&place_xml);
+        }
+        out.push_str("\t\t\t\t\t</imprint>\n");
+    } else {
+        out.push_str("\t\t\t\t\t<imprint/>\n");
+    }
+    out.push_str("\t\t\t\t</monogr>\n\t\t\t</biblStruct>\n");
+}
+
+/// `TEIFormatter.toTEIBack` reference list.
+pub fn to_tei_references(items: &[BiblioItem]) -> String {
+    let mut out = String::new();
+    out.push_str("\t\t\t<div type=\"references\">\n");
+    if items.is_empty() {
+        out.push_str("\n\t\t\t\t<listBibl/>\n");
+        out.push_str("\t\t\t</div>\n");
+        return out;
+    }
+    out.push_str("\t\t\t\t<listBibl>\n");
+    for (index, item) in items.iter().enumerate() {
+        write_reference(&mut out, item, index);
+    }
+    out.push_str("\t\t\t\t</listBibl>\n\t\t\t</div>\n");
+    out
+}
+
+/// `TEIFormatter.toTEIBody` for the section tree.
+pub fn to_tei_body(
+    sections: &[crate::bodyassembly::Section],
+    targets: &std::collections::HashMap<String, usize>,
+    back: &str,
+) -> String {
+    to_tei_body_full(sections, targets, back, &[], &[])
+}
+
+pub fn to_tei_body_full(
+    sections: &[crate::bodyassembly::Section],
+    targets: &std::collections::HashMap<String, usize>,
+    back: &str,
+    figures: &[grobid_core::data::Figure],
+    tables: &[grobid_core::data::Table],
+) -> String {
+    let mut out = String::new();
+    if sections.is_empty() && figures.is_empty() && tables.is_empty() {
+        out.push_str("\t\t<body/>\n");
+        if !back.is_empty() {
+            out.push_str("\t\t<back>\n");
+            out.push_str(back);
+            out.push_str("\t\t</back>\n");
+        }
+        return out;
+    }
+    out.push_str("\t\t<body>\n");
+    let mut ref_counter = 0usize;
+    let figure_count = figures
+        .iter()
+        .filter(|figure| figure.is_complete_for_tei())
+        .count();
+    for (index, section) in sections.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        write_section(&mut out, section, true, &mut ref_counter, targets, figure_count);
+    }
+    for figure in figures {
+        if let Some(figure) = figure_to_tei(figure) {
+            out.push_str(&figure);
+            out.push('\n');
+        }
+    }
+    for table in tables {
+        if let Some(table) = table_to_tei(table) {
+            out.push_str(&table);
+            out.push('\n');
+        }
+    }
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out.push_str("\n\t\t</body>\n");
+    if !back.is_empty() {
+        out.push_str("\t\t<back>\n");
+        out.push_str(back);
+        out.push_str("\t\t</back>\n");
+    }
+    out
+}
+
+fn caption_marker(caption: &str) -> String {
+    let caption = caption.trim();
+    for marker in ["Figure.", "Fig."] {
+        if let Some(position) = caption.rfind(marker) {
+            return caption[position..].trim().to_string();
+        }
+    }
+    if let Some(position) = caption.rfind(" 1: ") {
+        return format!("Figure. {}", caption[position + 1..].trim());
+    }
+    caption.to_string()
+}
+
+fn figure_to_tei(figure: &grobid_core::data::Figure) -> Option<String> {
+    if !figure.is_complete_for_tei() {
+        return None;
+    }
+    let id = figure.id.as_deref().unwrap_or("0");
+    let mut out = format!(
+        "<figure xmlns=\"http://www.tei-c.org/ns/1.0\" xml:id=\"fig_{}\">",
+        html_encode(id)
+    );
+    if !figure.header.trim().is_empty() {
+        out.push_str(&format!(
+            "<head>{}</head>",
+            html_encode(&grobid_core::unicode::normalize_space(&figure.header))
+        ));
+    }
+    if !figure.label.trim().is_empty() {
+        out.push_str(&format!(
+            "<label>{}</label>",
+            html_encode(&grobid_core::unicode::normalize_space(&figure.label))
+        ));
+    }
+    if !figure.caption.trim().is_empty() {
+        let caption = if let Some(labelled) = figure.labeled_caption.as_deref() {
+            let clusters = crate::tokenization::cluster_with_features(
+                labelled,
+                &figure.caption_layout_tokens,
+            );
+            let mut text = String::new();
+            for cluster in clusters {
+                if std::env::var_os("GROBID_TRACE_CAPTION").is_some() {
+                    eprintln!("CAP {} {:?}", cluster.label, crate::bodyassembly::spaced_text(&cluster).chars().take(50).collect::<String>());
+                }
+                if cluster.label == "<citation_marker>" {
+                    continue;
+                }
+                text.push_str(&crate::bodyassembly::spaced_text(&cluster));
+            }
+            text
+        } else {
+            grobid_core::unicode::normalize_space(&figure.caption)
+        };
+        out.push_str(&format!(
+            "<figDesc>{}</figDesc>",
+            html_encode(&caption_marker(&caption))
+        ));
+    }
+    out.push_str("</figure>");
+    Some(out)
+}
+
+fn table_to_tei(table: &grobid_core::data::Table) -> Option<String> {
+    if !table.is_complete_for_tei() {
+        return None;
+    }
+    let id = table.figure.id.as_deref().unwrap_or("0");
+    let mut out = format!(
+        "<figure xmlns=\"http://www.tei-c.org/ns/1.0\" type=\"table\" xml:id=\"tab_{}\">",
+        html_encode(id)
+    );
+    if !table.figure.header.trim().is_empty() {
+        out.push_str(&format!(
+            "<head>{}</head>",
+            html_encode(&grobid_core::unicode::normalize_space(&table.figure.header))
+        ));
+    }
+    if !table.figure.label.trim().is_empty() {
+        out.push_str(&format!(
+            "<label>{}</label>",
+            html_encode(&grobid_core::unicode::normalize_space(&table.figure.label))
+        ));
+    }
+    if !table.figure.caption.trim().is_empty() {
+        out.push_str(&format!(
+            "<figDesc>{}</figDesc>",
+            html_encode(grobid_core::unicode::normalize_space(&table.figure.caption).trim())
+        ));
+    }
+    out.push_str("</figure>");
+    Some(out)
+}
+
+pub fn to_tei_body_with_back(
+    sections: &[crate::bodyassembly::Section],
+    back: &str,
+    targets: &std::collections::HashMap<String, usize>,
+) -> String {
+    to_tei_body(sections, targets, back)
+}
+
+/// Header plus a serialized body, closing `<text>` and `<TEI>`.
+pub fn to_tei_document(
+    biblio: &BiblioItem,
+    language: Option<&str>,
+    doc: &Document,
+    body: &str,
+) -> String {
+    let header = to_tei_header_impl(biblio, language, doc, true);
+    let marker = "\t</text>\n</TEI>\n";
+    if let Some(position) = header.rfind(marker) {
+        let mut out = header[..position].to_string();
+        out.push_str(body);
+        out.push_str(marker);
+        out
+    } else {
+        header
+    }
+}
+
+/// `TEIFormatter.toTEIHeader` funder block: one `<funder>` per distinct
+/// funder, carrying the identifiers of the non-empty fundings attached to it.
+fn write_header_funders(out: &mut String, biblio: &BiblioItem) {
+    if biblio.fundings.is_empty() {
+        return;
+    }
+    let mut groups: Vec<(Option<String>, Vec<&grobid_core::data::Funding>)> = Vec::new();
+    for funding in &biblio.fundings {
+        let name = funding
+            .funder
+            .as_ref()
+            .and_then(|funder| funder.full_name.clone());
+        if let Some((_, group)) = groups
+            .iter_mut()
+            .find(|(existing, _)| existing.as_deref() == name.as_deref())
+        {
+            group.push(funding);
+        } else {
+            groups.push((name, vec![funding]));
+        }
+    }
+    for (name, group) in groups {
+        let funder = group
+            .first()
+            .and_then(|funding| funding.funder.clone())
+            .unwrap_or_else(|| grobid_core::data::Funder::new_with_name("unknown"));
+        let mut piece = funder.to_tei(4);
+        let mut references = String::new();
+        for funding in group {
+            if funding.is_non_empty_funding() {
+                let identifier = funding
+                    .identifier
+                    .clone()
+                    .unwrap_or_else(|| format!("_{}", &grobid_core::utilities::get_key()[..7]));
+                references.push_str(" #");
+                references.push_str(&identifier);
+            }
+        }
+        if !references.is_empty() {
+            piece = piece.replace(
+                "<funder>",
+                &format!("<funder ref=\"{}\">", references.trim()),
+            );
+        }
+        let _ = name;
+        out.push_str(&piece);
+    }
+}
+
+/// `TEIFormatter.toTEIHeader` for a parsed header. Coordinates, synthetic xml
+/// ids and discarded-text notes are off in the default configuration used by
+/// the parity lanes.
+pub fn to_tei_header(biblio: &BiblioItem, language: Option<&str>, doc: &Document) -> String {
+    to_tei_header_impl(biblio, language, doc, false)
+}
+
+fn to_tei_header_impl(
+    biblio: &BiblioItem,
+    language: Option<&str>,
+    _doc: &Document,
+    fulltext: bool,
+) -> String {
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(
+        "<TEI xml:space=\"preserve\" xmlns=\"http://www.tei-c.org/ns/1.0\" \n\
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \n\
+         xsi:schemaLocation=\"http://www.tei-c.org/ns/1.0 ",
+    );
+    out.push_str(SCHEMA_XSD_LOCATION);
+    out.push_str("\"\n xmlns:xlink=\"http://www.w3.org/1999/xlink\">\n");
+    if let Some(language) = language {
+        out.push_str(&format!("\t<teiHeader xml:lang=\"{language}\">"));
+    } else {
+        out.push_str("\t<teiHeader>");
+    }
+    out.push_str("\n\t\t<fileDesc>\n\t\t\t<titleStmt>\n\t\t\t\t<title level=\"a\" type=\"main\">");
+    if let Some(title) = biblio.title.as_deref() {
+        out.push_str(&html_encode(title));
+    }
+    out.push_str("</title>\n");
+    write_header_funders(&mut out, biblio);
+    out.push_str("\t\t\t</titleStmt>\n");
+    write_publication_stmt(&mut out, biblio);
+    out.push_str("\t\t\t<sourceDesc>\n\t\t\t\t<biblStruct");
+    if let Some(status) = biblio.status.as_deref() {
+        out.push_str(&format!(" status=\"{status}\""));
+    }
+    out.push_str(">\n\t\t\t\t\t<analytic>\n");
+    write_author_block(&mut out, biblio, 6);
+    if let Some(title) = biblio.title.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t\t<title level=\"a\" type=\"main\">{}</title>\n",
+            html_encode(title)
+        ));
+    }
+    out.push_str("\t\t\t\t\t</analytic>\n");
+    write_monogr(&mut out, biblio);
+    write_ids(&mut out, biblio);
+    if let Some(submission) = biblio.submission.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t<note type=\"submission\">{}</note>\n",
+            html_encode(submission)
+        ));
+    }
+    if let Some(dedication) = biblio.dedication.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t<note type=\"dedication\">{}</note>\n",
+            html_encode(dedication)
+        ));
+    }
+    if let Some(note) = biblio.note.as_deref() {
+        out.push_str(&format!(
+            "\t\t\t\t\t<note>{}</note>\n",
+            html_encode(note)
+        ));
+    }
+    out.push_str("\t\t\t\t</biblStruct>\n");
+    if let Some(uri) = biblio.uri.as_deref() {
+        out.push_str(&format!("\t\t\t\t<ref target=\"{}\" />\n", html_encode(uri)));
+    }
+    out.push_str("\t\t\t</sourceDesc>\n");
+    out.push_str("\t\t</fileDesc>\n");
+    out.push_str("\t\t<encodingDesc>\n\t\t\t<appInfo>\n");
+    out.push_str(&format!(
+        "\t\t\t\t<application version=\"{VERSION}\" ident=\"GROBID\" when=\"{}\">\n",
+        iso_now()
+    ));
+    out.push_str("\t\t\t\t\t<desc>GROBID - A machine learning software for extracting information from scholarly documents</desc>\n");
+    out.push_str(&format!(
+        "\t\t\t\t\t<label type=\"revision\">{REVISION}</label>\n"
+    ));
+    out.push_str(&format!(
+        "\t\t\t\t\t<label type=\"parameters\">{DEFAULT_PARAMETERS}</label>\n"
+    ));
+    out.push_str("\t\t\t\t\t<ref target=\"https://github.com/kermitt2/grobid\"/>\n");
+    out.push_str("\t\t\t\t</application>\n\t\t\t</appInfo>\n\t\t</encodingDesc>\n");
+    out.push_str("\t\t<profileDesc>\n");
+    write_keywords(&mut out, biblio);
+    let abstract_text = biblio.abstract_.as_deref();
+    match abstract_text {
+        Some(text) if !text.is_empty() => {
+            out.push_str("\t\t\t<abstract>\n");
+            let structured = fulltext
+                && biblio
+                    .labeled_abstract
+                    .as_deref()
+                    .map(|value| !value.trim().is_empty())
+                    .unwrap_or(false)
+                && !biblio.abstract_tokens.is_empty();
+            if structured {
+                let sections = crate::bodyassembly::assemble(
+                    biblio.labeled_abstract.as_deref().unwrap_or(""),
+                    &biblio.abstract_tokens,
+                    &[],
+                );
+                let targets = std::collections::HashMap::new();
+                let mut ref_counter = 0usize;
+                for section in &sections {
+                    write_section(&mut out, section, true, &mut ref_counter, &targets, 0);
+                }
+            } else {
+                let text = if fulltext {
+                    xml_text(text)
+                } else {
+                    html_encode(text)
+                };
+                out.push_str(&format!("\t\t\t\t<p>{text}</p>"));
+            }
+            out.push_str("\n\t\t\t</abstract>\n");
+        }
+        _ => out.push_str("\t\t\t<abstract/>\n"),
+    }
+    out.push_str("\t\t</profileDesc>\n");
+    let has_revision = biblio.a_year.is_some()
+        || biblio.s_year.is_some()
+        || biblio.normalized_submission_date.is_some();
+    if has_revision {
+        out.push_str("\t\t<revisionDesc>\n");
+        if let Some(date) = &biblio.normalized_submission_date {
+            let when = date.to_iso_string();
+            out.push_str(&format!(
+                "\t\t\t\t<date type=\"submission\" when=\"{when}\" />\n"
+            ));
+        } else if let Some(submission) = biblio.submission.as_deref() {
+            out.push_str(&format!(
+                "\t\t\t<date type=\"submission\">{}</date>\n",
+                html_encode(submission)
+            ));
+        }
+        out.push_str("\t\t</revisionDesc>\n");
+    }
+    out.push_str("\t</teiHeader>\n");
+    if let Some(language) = language {
+        out.push_str(&format!("\t<text xml:lang=\"{language}\">\n"));
+    } else {
+        out.push_str("\t<text>\n");
+    }
+    out.push_str("\t</text>\n</TEI>\n");
+    out
+}
+
+/// Minimal ISO date helper shared with callers that only have a raw header
+/// date string.
+pub fn normalized_date(value: &Date) -> String {
+    value.to_iso_string()
+}

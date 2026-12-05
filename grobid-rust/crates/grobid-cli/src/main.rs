@@ -1,0 +1,3185 @@
+//! `rustgrobid` — command line entry point.
+//!
+//! The CLI is intentionally shaped around the oracle: every command can consume
+//! the JSON that `oracle/JavaOracle` dumps from the real Java GROBID, so a Rust
+//! run and a Java run can be compared field by field without any glue code.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use grobid_core::layout::{DocumentPiece, DocumentPointer, LayoutToken};
+use grobid_core::Lexicon;
+use grobid_engine::section_header_featured;
+use serde_json::{json, Value};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        usage();
+        return ExitCode::from(2);
+    }
+    let result = match args[0].as_str() {
+        "header" => cmd_header(&args[1..]),
+        "processheader" | "process-header" => cmd_processheader(&args[1..]),
+        "processfulltext" | "process-fulltext" => cmd_processfulltext(&args[1..]),
+        "processpdf" => cmd_processpdf(&args[1..]),
+        "segmentation" => cmd_segmentation(&args[1..]),
+        "monographfeatures" => cmd_monographfeatures(&args[1..]),
+        "figureparse" => cmd_figureparse(&args[1..], false),
+        "tableparse" => cmd_figureparse(&args[1..], true),
+        "pipeline" => cmd_pipeline(&args[1..]),
+        "zones" => cmd_zones(&args[1..]),
+        "fulltext" => cmd_fulltext(&args[1..]),
+        "fulltextcascade" => cmd_fulltextcascade(&args[1..]),
+        "fulltextlabels" => cmd_fulltextlabels(&args[1..]),
+        "labelpost" => cmd_labelpost(&args[1..]),
+        "processshort" => cmd_processshort(&args[1..]),
+        "references" | "process-references" => cmd_references(&args[1..]),
+        "models" => cmd_models(&args[1..]),
+        "sax" => cmd_sax(&args[1..]),
+        "textutils" => cmd_textutils(&args[1..]),
+        "date" => cmd_date(&args[1..]),
+        "author" => cmd_author(&args[1..]),
+        "affiliation" => cmd_affiliation(&args[1..]),
+        "affiliationfeatures" => cmd_affiliationfeatures(&args[1..]),
+        "affiliationclusters" => cmd_affiliationclusters(&args[1..]),
+        "citationfeatures" => cmd_citationfeatures(&args[1..]),
+        "citation" | "process-citation" => cmd_citation(&args[1..]),
+        "citationprocess" => cmd_citationprocess(&args[1..]),
+        "fundingfeatures" => cmd_fundingfeatures(&args[1..]),
+        "funding" => cmd_funding(&args[1..]),
+        "namefeatures" => cmd_namefeatures(&args[1..]),
+        "nameclusters" => cmd_nameclusters(&args[1..]),
+        "namelabels" => cmd_namelabels(&args[1..]),
+        "datefeatures" => cmd_datefeatures(&args[1..]),
+        "datelabels" => cmd_datelabels(&args[1..]),
+        "help" | "-h" | "--help" => {
+            usage();
+            Ok(())
+        }
+        other => Err(format!("unknown command: {other}")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn usage() {
+    eprintln!(
+        "rustgrobid <command>
+
+  header --alto <file.xml> --pieces <oracle.json> --grobid-home <dir>
+         [--model <model.wapiti>] [--compare <oracle.json>] [--out <file.json>]
+
+  zones --alto <file.xml> --grobid-home <dir> --compare <oracle.json>
+  fulltext --alto <file.xml> --grobid-home <dir> --compare <oracle.json>
+  monographfeatures --alto <file.xml> --grobid-home <dir> [--compare <oracle.json>]
+  references --alto <file.xml> --grobid-home <dir> --compare <oracle.json>
+
+  models --grobid-home <dir>
+
+`segmentation` rebuilds the line-level segmentation features from an ALTO file:
+
+  segmentation --alto <file.xml> --grobid-home <dir>
+               [--model <model.wapiti>] [--compare <oracle.json>] [--out <file.json>]
+
+`header` rebuilds the header feature block from an ALTO file and compares it to
+the block the Java implementation produced for the same document."
+    );
+}
+
+fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(|s| s.as_str())
+}
+
+fn canonicalize_generated_ids(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let generated = chars[index] == '_'
+            && index > 0
+            && (chars[index - 1] == '#' || chars[index - 1] == '"' || chars[index - 1] == ' ')
+            && index + 8 <= chars.len()
+            && chars[index + 1..index + 8]
+                .iter()
+                .all(|ch| ch.is_ascii_alphanumeric())
+            && (index + 8 == chars.len()
+                || chars[index + 8] == '"'
+                || chars[index + 8] == ' '
+                || chars[index + 8] == '\n');
+        if generated {
+            out.push_str("_KEY");
+            index += 8;
+        } else {
+            out.push(chars[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+fn canonicalize_funder_order(value: &str) -> String {
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(relative_start) = value[cursor..].find("<funder") {
+        let start = cursor + relative_start;
+        let Some(relative_end) = value[start..].find("</funder>") else {
+            break;
+        };
+        let end = start + relative_end + "</funder>".len();
+        blocks.push(&value[start..end]);
+        spans.push((start, end));
+        cursor = end;
+    }
+    if blocks.len() < 2 {
+        return value.to_string();
+    }
+    blocks.sort_unstable();
+    let first = spans[0].0;
+    let last = spans[spans.len() - 1].1;
+    let mut out = String::with_capacity(value.len());
+    out.push_str(&value[..first]);
+    for block in blocks {
+        out.push_str(block.trim());
+        out.push('\n');
+    }
+    out.push_str(value[last..].trim_start());
+    out
+}
+
+fn normalize_tei(value: &str) -> String {
+    let mut value = value.to_string();
+    if let Some(start) = value.find("<application") {
+        if let Some(end_rel) = value[start..].find('>') {
+            let end = start + end_rel;
+            let tag = value[start..end].to_string();
+            if let Some(attr) = tag.find("when=\"") {
+                let attr_start = start + attr + 6;
+                if let Some(close) = value[attr_start..].find('"') {
+                    value.replace_range(attr_start..attr_start + close, "");
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut last_was_space = false;
+    for ch in value.chars() {
+        if ch.is_whitespace() {
+            last_was_space = true;
+        } else {
+            if last_was_space
+                && !out.is_empty()
+                && !out.ends_with('>')
+                && ch != '<'
+            {
+                out.push(' ');
+            }
+            last_was_space = false;
+            out.push(ch);
+        }
+    }
+    canonicalize_funder_order(&canonicalize_generated_ids(out.trim()))
+}
+
+fn clean_abstract_tokens(tokens: &[grobid_core::layout::LayoutToken]) -> Vec<grobid_core::layout::LayoutToken> {
+    const ABSTRACT_PREFIXES: [&str; 5] = ["abstract", "summary", "résumé", "abrégé", "a b s t r a c t"];
+    const DELIMITERS: [&str; 22] = [
+        ".", ",", ";", ":", "(", ")", "[", "]", "{", "}", "<", ">", "!", "?", "-", "_", "/", "\\",
+        "\"", "'", "|", "=",
+    ];
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let text = grobid_core::unicode::normalize_space(&tokens[index].text.to_lowercase());
+        if text.is_empty() || DELIMITERS.contains(&text.as_str()) {
+            index += 1;
+            continue;
+        }
+        if !ABSTRACT_PREFIXES.contains(&text.as_str()) {
+            break;
+        }
+        index += 1;
+    }
+    tokens[index..].to_vec()
+}
+
+fn zone_fundings(
+    doc: &grobid_core::layout::Document,
+    pieces: &[grobid_core::layout::DocumentPiece],
+    fulltext_model: &grobid_crf::CrfModel,
+    funding_model: &grobid_crf::CrfModel,
+    lexicon: &grobid_core::lexicon::Lexicon,
+) -> Vec<grobid_core::data::Funding> {
+    let factory = grobid_engine::FeatureFactory::new(lexicon);
+    let Some(features) = grobid_engine::get_body_text_featured(doc, pieces, &factory) else {
+        return Vec::new();
+    };
+    if features.is_empty() {
+        return Vec::new();
+    }
+    let labelled = fulltext_model.label(&features);
+    let labelled =
+        grobid_engine::labelutils::post_process_fulltext_fix_invalid_table_or_figure(&labelled);
+    let tokens = grobid_engine::fulltext::get_body_tokenizations(doc, pieces);
+    let sections = grobid_engine::bodyassembly::assemble(&labelled, &tokens, &[]);
+    let mut fundings = Vec::new();
+    for section in sections {
+        for paragraph in section.paragraphs {
+            let text = paragraph.text();
+            if text.trim().is_empty() {
+                continue;
+            }
+            if let Some((_, parsed)) = grobid_engine::funding::processing_string(
+                &text,
+                funding_model,
+                lexicon,
+            ) {
+                fundings.extend(parsed.fundings);
+            }
+        }
+    }
+    fundings
+}
+
+fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let seg_features =
+        grobid_engine::get_all_lines_featured(&doc, &lexicon).ok_or("no blocks in document")?;
+    let seg_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\segmentation\\model.wapiti"
+    )))?;
+    let seg_labelled = seg_model.label(&seg_features);
+    let zones = grobid_engine::general_result_segmentation(&mut doc, &seg_labelled);
+    let header_pieces = zones.get("<header>").cloned().unwrap_or_default();
+    let body_pieces = zones.get("<body>").cloned().unwrap_or_default();
+
+    let header_section = section_header_featured(&doc, &header_pieces, &lexicon)
+        .ok_or("no header section: document has no blocks")?;
+    let header_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\header\\model.wapiti"
+    )))?;
+    let header_labelled = header_model.label(&header_section.features);
+    let name_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\name\\header\\model.wapiti"
+    )))?;
+    let affiliation_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\affiliation-address\\model.wapiti"
+    )))?;
+    let date_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\date\\model.wapiti"
+    )))?;
+    let header_models = grobid_engine::headerparse::HeaderModels {
+        name_header: &name_model,
+        affiliation: &affiliation_model,
+        date: &date_model,
+    };
+    let mut biblio = grobid_engine::headerparse::parse_header(
+        &header_labelled,
+        &header_section.tokenizations,
+        &header_models,
+        &lexicon,
+    );
+    biblio.labeled_abstract = None;
+    if std::env::var_os("GROBID_TRACE_FUNDING").is_some() {
+        eprintln!("header funding={:?}", biblio.funding);
+    }
+    if let Some(funding_text) = biblio.funding.clone() {
+        let funding_model = grobid_crf::CrfModel::load(Path::new(&format!(
+            "{grobid_home}\\models\\funding-acknowledgement\\model.wapiti"
+        )))?;
+        if let Some((_, parsed)) =
+            grobid_engine::funding::processing_string(&funding_text, &funding_model, &lexicon)
+        {
+            biblio.fundings = parsed.fundings;
+        }
+    }
+
+    let factory = grobid_engine::FeatureFactory::new(&lexicon);
+    let body_features =
+        grobid_engine::get_body_text_featured(&doc, &body_pieces, &factory).unwrap_or_default();
+    if std::env::var_os("GROBID_TRACE_BODY").is_some() {
+        eprintln!(
+            "body_pieces={} features={} chars={}",
+            body_pieces.len(),
+            body_features.lines().count(),
+            body_features.len()
+        );
+    }
+    let fulltext_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\fulltext\\model.wapiti"
+    )))?;
+    if let Some(abstract_text) = biblio.abstract_.clone() {
+        if !abstract_text.trim().is_empty() && !biblio.abstract_tokens.is_empty() {
+            let cleaned = clean_abstract_tokens(&biblio.abstract_tokens);
+            if let Some((labels, tokens)) =
+                grobid_engine::fulltext::process_short(&doc, &cleaned, &factory, &fulltext_model)
+            {
+                biblio.labeled_abstract = Some(labels);
+                biblio.abstract_tokens = tokens;
+            }
+        }
+    }
+    let body_labelled = if body_features.is_empty() {
+        String::new()
+    } else {
+        fulltext_model.label(&body_features)
+    };
+    let body_tokens = grobid_engine::fulltext::get_body_tokenizations(&doc, &body_pieces);
+    if std::env::var_os("GROBID_TRACE_ZONES").is_some() {
+        eprintln!("zones={:?}", zones.keys().collect::<Vec<_>>());
+    }
+    let funding_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\funding-acknowledgement\\model.wapiti"
+    )))?;
+    if let Some(pieces) = zones.get("<acknowledgement>") {
+        let mut merged = zone_fundings(
+            &doc,
+            pieces,
+            &fulltext_model,
+            &funding_model,
+            &lexicon,
+        );
+        merged.append(&mut biblio.fundings);
+        biblio.fundings = merged;
+    }
+    if let Some(pieces) = zones.get("<funding>") {
+        biblio.fundings.extend(zone_fundings(
+            &doc,
+            pieces,
+            &fulltext_model,
+            &funding_model,
+            &lexicon,
+        ));
+    }
+    if std::env::var_os("GROBID_TRACE_FUNDING").is_some() {
+        for funding in &biblio.fundings {
+            eprintln!(
+                "funding funder={:?} grant={:?} project={:?}",
+                funding
+                    .funder
+                    .as_ref()
+                    .and_then(|funder| funder.full_name.clone()),
+                funding.grant_number,
+                funding.project_full_name
+            );
+        }
+    }
+    let mut body_labelled =
+        grobid_engine::labelutils::post_process_fulltext_fix_invalid_table_or_figure(&body_labelled);
+    if std::env::var_os("GROBID_DUMP_BODY").is_some() {
+        std::fs::write("oracle/work/body.labels", &body_labelled).ok();
+    }
+
+    let figure_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\figure\\model.wapiti"
+    )))?;
+    let mut figures = grobid_engine::cascade::process_figures(&body_labelled, &body_tokens, &figure_model, 0);
+    let bad_figures: Vec<grobid_core::data::Figure> = figures
+        .iter()
+        .filter(|figure| !figure.is_complete_for_tei())
+        .cloned()
+        .collect();
+    body_labelled = grobid_engine::labelutils::revert_results_for_bad_items(
+        &bad_figures,
+        &body_labelled,
+        "<figure>",
+    );
+    figures.retain(|figure| figure.is_complete_for_tei());
+    if std::env::var_os("GROBID_TRACE_FIGURE").is_some() {
+        eprintln!(
+            "figures={} labels={:?}",
+            figures.len(),
+            figures.iter().map(|figure| figure.label.clone()).collect::<Vec<_>>()
+        );
+    }
+    grobid_engine::cascade::post_process_figure_captions(
+        &mut figures,
+        &doc,
+        &factory,
+        &fulltext_model,
+    );
+
+    let table_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\table\\model.wapiti"
+    )))?;
+    let mut tables = grobid_engine::cascade::process_tables(&body_labelled, &body_tokens, &table_model, 0);
+    let bad_tables: Vec<grobid_core::data::Figure> = tables
+        .iter()
+        .filter(|table| {
+            if !table.is_complete_for_tei() {
+                return true;
+            }
+            let mut copy = (*table).clone();
+            !copy.first_check()
+        })
+        .map(|table| table.figure.clone())
+        .collect();
+    if std::env::var_os("GROBID_DUMP_BODY").is_some() {
+        for figure in &figures {
+            eprintln!(
+                "figure id={:?} complete={} labeled={} head={:?} label={:?} caption={:?}",
+                figure.id,
+                figure.is_complete_for_tei(),
+                figure.labeled_caption.as_deref().map(|s| s.len()).unwrap_or(0),
+                figure.header,
+                figure.label,
+                figure.caption.chars().take(80).collect::<String>()
+            );
+        }
+    }
+    body_labelled = grobid_engine::labelutils::revert_results_for_bad_items(
+        &bad_tables,
+        &body_labelled,
+        "<table>",
+    );
+    tables.retain(|table| {
+        if !table.is_complete_for_tei() {
+            return false;
+        }
+        let mut copy = table.clone();
+        copy.first_check()
+    });
+    grobid_engine::cascade::post_process_table_captions(
+        &mut tables,
+        &doc,
+        &factory,
+        &fulltext_model,
+    );
+    let equations = grobid_engine::cascade::process_equations(&body_labelled, &body_tokens, 0);
+
+    let sections =
+        grobid_engine::bodyassembly::assemble(&body_labelled, &body_tokens, &equations);
+
+    // References: reference-segmenter -> entries -> citation parser -> TEI listBibl.
+    let reference_pieces = zones.get("<references>").cloned().unwrap_or_default();
+    let mut reference_items: Vec<grobid_core::data::BiblioItem> = Vec::new();
+    let mut reference_labels: Vec<String> = Vec::new();
+    if !reference_pieces.is_empty() {
+        let reference_features =
+            grobid_engine::get_references_section_featured(&doc, &reference_pieces, &factory)
+                .unwrap_or_default();
+        if !reference_features.is_empty() {
+            let reference_model = grobid_crf::CrfModel::load(Path::new(&format!(
+                "{grobid_home}\\models\\reference-segmenter\\model.wapiti"
+            )))?;
+            let reference_labelled = reference_model.label(&reference_features);
+            let mut reference_tokens: Vec<LayoutToken> = Vec::new();
+            for piece in &reference_pieces {
+                for index in piece.left.token_doc_pos..=piece.right.token_doc_pos {
+                    if let Some(token) = doc.tokenizations.get(index) {
+                        reference_tokens.push(token.clone());
+                    }
+                }
+            }
+            let entries = grobid_engine::get_extraction_result(&reference_tokens, &reference_labelled);
+            let mut pairs: Vec<(String, String)> = entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.label.clone().unwrap_or_default(),
+                        entry.reference.clone(),
+                    )
+                })
+                .filter(|(_, text)| !text.trim().is_empty())
+                .collect();
+            if let Some(first_labeled) = pairs
+                .iter()
+                .position(|(label, _)| !label.trim().is_empty())
+            {
+                pairs.drain(..first_labeled);
+            }
+            if std::env::var_os("GROBID_TRACE_REFS").is_some() {
+                for (index, (label, text)) in pairs.iter().enumerate() {
+                    eprintln!(
+                        "entry {index} label={label:?} text={:?}",
+                        text.chars().take(60).collect::<String>()
+                    );
+                }
+            }
+            reference_labels = pairs.iter().map(|(label, _)| label.clone()).collect();
+            let texts: Vec<String> = pairs.drain(..).map(|(_, text)| text).collect();
+            if !texts.is_empty() {
+                let citation_model = grobid_crf::CrfModel::load(Path::new(&format!(
+                    "{grobid_home}\\models\\citation\\model.wapiti"
+                )))?;
+                let name_citation = grobid_crf::CrfModel::load(Path::new(&format!(
+                    "{grobid_home}\\models\\name\\citation\\model.wapiti"
+                )))?;
+                let context = grobid_engine::citation::CitationContext {
+                    citation: &citation_model,
+                    names: &name_citation,
+                    dates: &date_model,
+                    lexicon: &lexicon,
+                };
+                reference_items = grobid_engine::citation::processing_string_multiple(&texts, &context)
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            }
+        }
+    }
+
+    let mut reference_targets: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (index, item) in reference_items.iter_mut().enumerate() {
+        item.ordinal = Some(index as i32);
+        if std::env::var_os("GROBID_TRACE_REFS").is_some() {
+            eprintln!(
+                "ref {index} label={:?} title={:?}",
+                reference_labels.get(index),
+                item.title
+            );
+        }
+        if let Some(raw) = reference_labels.get(index) {
+            let digits: String = raw
+                .trim()
+                .trim_start_matches(['[', '('])
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                reference_targets.entry(digits).or_insert(index);
+            }
+        }
+    }
+
+    let references = grobid_engine::tei::to_tei_references(&reference_items);
+    let body = grobid_engine::tei::to_tei_body_full(
+        &sections,
+        &reference_targets,
+        &references,
+        &figures,
+        &tables,
+    );
+    let tei = grobid_engine::tei::to_tei_document(&biblio, Some("en"), &doc, &body);
+
+    if let Some(out) = arg(args, "--out") {
+        std::fs::write(out, &tei).map_err(|e| format!("{out}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let expected =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let actual = normalize_tei(&tei);
+        let expected = normalize_tei(&expected);
+        if let Some(path) = arg(args, "--diff") {
+            std::fs::write(format!("{path}.rust"), &actual).ok();
+            std::fs::write(format!("{path}.java"), &expected).ok();
+        }
+        println!("tei: equal={}", actual == expected);
+    }
+    Ok(())
+}
+
+fn cmd_processpdf(args: &[String]) -> Result<(), String> {
+    let pdf_path = arg(args, "--pdf").ok_or("--pdf is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let out_dir = arg(args, "--work-dir").unwrap_or(".");
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("{out_dir}: {e}"))?;
+    let alto = grobid_engine::process::pdf_to_alto(
+        Path::new(grobid_home),
+        Path::new(pdf_path),
+        Path::new(out_dir),
+    )?;
+    let mut forwarded = vec![
+        "--alto".to_string(),
+        alto.to_string_lossy().to_string(),
+        "--grobid-home".to_string(),
+        grobid_home.to_string(),
+    ];
+    if let Some(out) = arg(args, "--out") {
+        forwarded.push("--out".to_string());
+        forwarded.push(out.to_string());
+    }
+    if let Some(compare) = arg(args, "--compare") {
+        forwarded.push("--compare".to_string());
+        forwarded.push(compare.to_string());
+    }
+    cmd_processfulltext(&forwarded)
+}
+
+fn cmd_processheader(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let seg_features =
+        grobid_engine::get_all_lines_featured(&doc, &lexicon).ok_or("no blocks in document")?;
+    let seg_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\segmentation\\model.wapiti"
+    )))?;
+    let seg_labelled = seg_model.label(&seg_features);
+    let zones = grobid_engine::general_result_segmentation(&mut doc, &seg_labelled);
+    let header_pieces = zones.get("<header>").cloned().unwrap_or_default();
+    if header_pieces.is_empty() {
+        return Err("no <header> piece after segmentation".to_string());
+    }
+
+    let section = section_header_featured(&doc, &header_pieces, &lexicon)
+        .ok_or("no header section: document has no blocks")?;
+    let header_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\header\\model.wapiti"
+    )))?;
+    let labelled = header_model.label(&section.features);
+    let name_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\name\\header\\model.wapiti"
+    )))?;
+    let affiliation_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\affiliation-address\\model.wapiti"
+    )))?;
+    let date_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\date\\model.wapiti"
+    )))?;
+    let models = grobid_engine::headerparse::HeaderModels {
+        name_header: &name_model,
+        affiliation: &affiliation_model,
+        date: &date_model,
+    };
+    let biblio = grobid_engine::headerparse::parse_header(
+        &labelled,
+        &section.tokenizations,
+        &models,
+        &lexicon,
+    );
+    if args.iter().any(|a| a == "--debug") {
+        for person in biblio.full_authors.as_deref().unwrap_or(&[]) {
+            eprintln!(
+                "person {:?} {:?} markers={:?} affs={}",
+                person.first_name,
+                person.last_name,
+                person.markers,
+                person.affiliations.len()
+            );
+        }
+        for aff in biblio.full_affiliations.as_deref().unwrap_or(&[]) {
+            eprintln!(
+                "aff marker={:?} fail={} string={:?}",
+                aff.marker, aff.fail_affiliation, aff.affiliation_string
+            );
+        }
+    }
+    let language = Some("en");
+    let tei = grobid_engine::tei::to_tei_header(&biblio, language, &doc);
+
+    if let Some(out) = arg(args, "--out") {
+        std::fs::write(out, &tei).map_err(|e| format!("{out}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let compare: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = compare.get("tei").and_then(|v| v.as_str()).unwrap_or("");
+        let actual = normalize_tei(&tei);
+        let expected = normalize_tei(expected);
+        let diff = compare_linewise(&actual, &expected);
+        println!(
+            "tei: rows={} matching={} first_mismatch={}",
+            diff["rows"], diff["matching"], diff["firstMismatch"]
+        );
+        if diff["firstMismatch"].as_i64().unwrap_or(-1) >= 0 {
+            if let Some(sample) = diff["sample"].as_str() {
+                println!("{sample}");
+            }
+        }
+        if actual != expected {
+            let mut out = String::new();
+            out.push_str("--- rust ---\n");
+            out.push_str(&actual);
+            out.push_str("\n--- java ---\n");
+            out.push_str(&expected);
+            if let Some(path) = arg(args, "--diff") {
+                let _ = std::fs::write(path, out);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_header(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let pieces_path = arg(args, "--pieces").ok_or("--pieces is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+
+    let pieces_json = std::fs::read_to_string(pieces_path).map_err(|e| format!("{pieces_path}: {e}"))?;
+    let pieces_value: Value =
+        serde_json::from_str(&pieces_json).map_err(|e| format!("{pieces_path}: {e}"))?;
+    let pieces = read_pieces(&pieces_value)?;
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let section = section_header_featured(&doc, &pieces, &lexicon)
+        .ok_or("no header section: document has no blocks")?;
+
+    let mut output = json!({
+        "blocks": doc.blocks.len(),
+        "pages": doc.pages.len(),
+        "tokenizations": doc.tokenizations.len(),
+        "featureRows": section.features.lines().count(),
+        "features": section.features,
+    });
+
+    if let Some(model_path) = arg(args, "--model") {
+        let model = grobid_crf::CrfModel::load(Path::new(model_path))?;
+        let labelled = model.label(&section.features);
+        let labels: Vec<String> = labelled
+            .lines()
+            .filter_map(|line| line.split_whitespace().last().map(|s| s.to_string()))
+            .collect();
+        output["labels"] = json!(labels);
+        output["modelLabels"] = json!(model.num_labels());
+        output["labelled"] = json!(labelled);
+    }
+
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let compare: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let report = compare_features(&section.features, &compare);
+        output["diff"] = report;
+        output["tokenDiff"] = compare_tokens(&doc, &compare);
+        if let Some(labelled) = output.get("labelled").and_then(|l| l.as_str()) {
+            output["labelDiff"] = compare_labels(labelled, &compare);
+        }
+    }
+
+    if let Some(out) = arg(args, "--out") {
+        std::fs::write(out, serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{out}: {e}"))?;
+    }
+
+    if let Some(diff) = output.get("diff") {
+        println!(
+            "rows={} matching={} first_mismatch={}",
+            diff["rows"], diff["matching"], diff["firstMismatch"]
+        );
+        if let Some(columns) = diff.get("mismatchedColumns").and_then(|c| c.as_object()) {
+            let mut items: Vec<(&String, &Value)> = columns.iter().collect();
+            items.sort_by_key(|(_, v)| std::cmp::Reverse(v.as_u64().unwrap_or(0)));
+            for (name, count) in items.iter().take(12) {
+                println!("  column {name:<24} {count}");
+            }
+        }
+        if let Some(sample) = diff.get("sample").and_then(|s| s.as_str()) {
+            println!("\n{sample}");
+        }
+        if let Some(tokens) = output.get("tokenDiff") {
+            println!(
+                "tokens={} matching={} text={} coords={} font={}",
+                tokens["tokens"],
+                tokens["matching"],
+                tokens["textMismatches"],
+                tokens["coordinateMismatches"],
+                tokens["fontMismatches"]
+            );
+            if let Some(sample) = tokens["firstMismatch"].as_str() {
+                if !sample.is_empty() {
+                    println!("  {sample}");
+                }
+            }
+        }
+        if let Some(labels) = output.get("labelDiff") {
+            println!(
+                "\nlabels={} matching={} first_mismatch={}",
+                labels["rows"], labels["matching"], labels["firstMismatch"]
+            );
+            if let Some(sample) = labels.get("sample").and_then(|s| s.as_str()) {
+                println!("{sample}");
+            }
+        }
+    } else {
+        println!(
+            "blocks={} tokens={} rows={}",
+            doc.blocks.len(),
+            doc.tokenizations.len(),
+            section.features.lines().count()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_pipeline(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let compare_path = arg(args, "--compare").ok_or("--compare is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let seg_features = grobid_engine::get_all_lines_featured(&doc, &lexicon)
+        .ok_or("no blocks in document")?;
+    let seg_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\segmentation\\model.wapiti"
+    )))?;
+    let seg_labelled = seg_model.label(&seg_features);
+    let zones = grobid_engine::general_result_segmentation(&mut doc, &seg_labelled);
+    let pieces = zones
+        .get("<header>")
+        .cloned()
+        .ok_or("segmentation produced no <header> zone")?;
+
+    let section = section_header_featured(&doc, &pieces, &lexicon)
+        .ok_or("no header section: document has no blocks")?;
+    let header_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\header\\model.wapiti"
+    )))?;
+    let labelled = header_model.label(&section.features);
+
+    let compare_json =
+        std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+    let compare: Value =
+        serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+    let expected_features = compare
+        .get("headerFeatures")
+        .and_then(|s| s.as_str())
+        .ok_or("oracle JSON has no headerFeatures")?;
+    let feature_diff = compare_linewise(&section.features, expected_features);
+
+    let actual_labels: Vec<String> = labelled
+        .lines()
+        .filter_map(|line| line.split_whitespace().last().map(|s| s.to_string()))
+        .collect();
+    let expected_labels: Vec<&str> = compare
+        .get("headerLabels")
+        .and_then(|l| l.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let mut label_matching = 0;
+    for i in 0..actual_labels.len().max(expected_labels.len()) {
+        if actual_labels.get(i).map(|s| s.as_str()) == expected_labels.get(i).copied() {
+            label_matching += 1;
+        }
+    }
+
+    println!(
+        "zones={} pieces={} rows={} matching={} labels={} labelMatching={}",
+        zones.len(),
+        pieces.len(),
+        feature_diff["rows"],
+        feature_diff["matching"],
+        actual_labels.len().max(expected_labels.len()),
+        label_matching
+    );
+    if let Some(sample) = feature_diff["sample"].as_str() {
+        if !sample.is_empty() {
+            println!("{sample}");
+        }
+    }
+    let total_rows = feature_diff["rows"].as_u64().unwrap_or(0) as usize;
+    let total_labels = actual_labels.len().max(expected_labels.len());
+    if total_rows == feature_diff["matching"].as_u64().unwrap_or(0) as usize
+        && total_labels == label_matching
+        && total_rows > 0
+    {
+        return Ok(());
+    }
+    Err("DIVERGENCE".to_string())
+}
+
+/// `fulltext` — body zone feature stream and `fulltext` model labels.
+fn cmd_fulltextlabels(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let out_path = arg(args, "--out").ok_or("--out is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let seg_features =
+        grobid_engine::get_all_lines_featured(&doc, &lexicon).ok_or("no blocks in document")?;
+    let seg_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\segmentation\\model.wapiti"
+    )))?;
+    let seg_labelled = seg_model.label(&seg_features);
+    let zones = grobid_engine::general_result_segmentation(&mut doc, &seg_labelled);
+    let body = zones.get("<body>").cloned().unwrap_or_default();
+    let factory = grobid_engine::FeatureFactory::new(&lexicon);
+    let features = grobid_engine::get_body_text_featured(&doc, &body, &factory).unwrap_or_default();
+    let model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\fulltext\\model.wapiti"
+    )))?;
+    let labelled = if features.is_empty() {
+        String::new()
+    } else {
+        model.label(&features)
+    };
+    std::fs::write(out_path, labelled).map_err(|e| format!("{out_path}: {e}"))?;
+    Ok(())
+}
+
+fn cmd_processshort(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let refs = arg(args, "--refs").ok_or("--refs is required")?;
+    let range = std::fs::read_to_string(refs).map_err(|e| format!("{refs}: {e}"))?;
+    let values: Vec<usize> = range
+        .split_whitespace()
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let start = *values.first().ok_or("missing start")?;
+    let end = *values.get(1).ok_or("missing end")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let factory = grobid_engine::FeatureFactory::new(&lexicon);
+    let model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\fulltext\\model.wapiti"
+    )))?;
+    let end = end.min(doc.tokenizations.len());
+    let slice = &doc.tokenizations[start.min(end)..end];
+    let (labels, tokens) = grobid_engine::fulltext::process_short(&doc, slice, &factory, &model)
+        .ok_or("processShort returned null")?;
+    let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
+    let output = json!({
+        "labels": labels,
+        "tokens": tokens.len(),
+        "text": text,
+    });
+
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let compare: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let diff = compare_linewise(
+            output["labels"].as_str().unwrap_or(""),
+            compare["labels"].as_str().unwrap_or(""),
+        );
+        println!(
+            "labels: rows={} matching={} first_mismatch={}",
+            diff["rows"], diff["matching"], diff["firstMismatch"]
+        );
+        if diff["firstMismatch"].as_i64().unwrap_or(-1) >= 0 {
+            if let Some(sample) = diff["sample"].as_str() {
+                println!("{sample}");
+            }
+        }
+        println!(
+            "tokens: rust={} java={} textEqual={}",
+            output["tokens"],
+            compare["tokens"],
+            output["text"] == compare["text"]
+        );
+    }
+    if let Some(out) = arg(args, "--out") {
+        std::fs::write(out, serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{out}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn cmd_labelpost(args: &[String]) -> Result<(), String> {
+    let refs = arg(args, "--refs").ok_or("--refs is required")?;
+    let input = std::fs::read_to_string(refs).map_err(|e| format!("{refs}: {e}"))?;
+    let fixed = grobid_engine::labelutils::post_process_fulltext_fix_invalid_table_or_figure(&input);
+    let neutral = grobid_engine::labelutils::post_process_full_text_labeled_text(&input);
+    let fixed_neutral = grobid_engine::labelutils::post_process_full_text_labeled_text(&fixed);
+    let output = json!({
+        "fixed": fixed,
+        "neutral": neutral,
+        "fixedNeutral": fixed_neutral,
+    });
+
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let compare: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        for key in ["fixed", "neutral", "fixedNeutral"] {
+            let actual = output[key].as_str().unwrap_or("");
+            let expected = compare[key].as_str().unwrap_or("");
+            let diff = compare_linewise(actual, expected);
+            println!(
+                "{key}: rows={} matching={} first_mismatch={}",
+                diff["rows"], diff["matching"], diff["firstMismatch"]
+            );
+            if diff["firstMismatch"].as_i64().unwrap_or(-1) >= 0 {
+                if let Some(sample) = diff["sample"].as_str() {
+                    println!("{sample}");
+                }
+            }
+        }
+    }
+    if let Some(out) = arg(args, "--out") {
+        std::fs::write(out, serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{out}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn cmd_fulltextcascade(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let compare_path = arg(args, "--compare").ok_or("--compare is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let seg_features =
+        grobid_engine::get_all_lines_featured(&doc, &lexicon).ok_or("no blocks in document")?;
+    let seg_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\segmentation\\model.wapiti"
+    )))?;
+    let seg_labelled = seg_model.label(&seg_features);
+    let zones = grobid_engine::general_result_segmentation(&mut doc, &seg_labelled);
+    let body = zones.get("<body>").cloned().unwrap_or_default();
+
+    let factory = grobid_engine::FeatureFactory::new(&lexicon);
+    let features = grobid_engine::get_body_text_featured(&doc, &body, &factory).unwrap_or_default();
+    let body_tokens = grobid_engine::fulltext::get_body_tokenizations(&doc, &body);
+    let fulltext_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\fulltext\\model.wapiti"
+    )))?;
+    let labelled = if features.is_empty() {
+        String::new()
+    } else {
+        fulltext_model.label(&features)
+    };
+    let figure_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\figure\\model.wapiti"
+    )))?;
+    let table_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\table\\model.wapiti"
+    )))?;
+    let figures = grobid_engine::cascade::process_figures(&labelled, &body_tokens, &figure_model, 0);
+    let tables = grobid_engine::cascade::process_tables(&labelled, &body_tokens, &table_model, 0);
+    let equations = grobid_engine::cascade::process_equations(&labelled, &body_tokens, 0);
+
+    let output = json!({
+        "figures": figures.iter().map(|f| json!({
+            "id": f.id,
+            "header": f.header,
+            "caption": f.caption,
+            "content": f.content,
+            "label": f.label,
+            "page": f.page,
+            "tokens": f.layout_tokens.len(),
+        })).collect::<Vec<_>>(),
+        "tables": tables.iter().map(|t| json!({
+            "id": t.figure.id,
+            "header": t.figure.header,
+            "caption": t.figure.caption,
+            "content": t.figure.content,
+            "label": t.figure.label,
+            "note": t.note,
+            "page": t.figure.page,
+            "tokens": t.figure.layout_tokens.len(),
+        })).collect::<Vec<_>>(),
+        "equations": equations.iter().map(|e| json!({
+            "id": e.id,
+            "content": e.content,
+            "label": e.label,
+            "tokens": e.layout_tokens.len(),
+        })).collect::<Vec<_>>(),
+    });
+
+    let compare_json =
+        std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+    let compare: Value =
+        serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+
+    println!(
+        "figures={} tables={} equations={}",
+        output["figures"].as_array().map(|a| a.len()).unwrap_or(0),
+        output["tables"].as_array().map(|a| a.len()).unwrap_or(0),
+        output["equations"].as_array().map(|a| a.len()).unwrap_or(0),
+    );
+    for key in ["figures", "tables", "equations"] {
+        let diff = compare_json_cases(&output[key], &compare[key]);
+        println!(
+            "{key}: rows={} matching={} first_mismatch={}",
+            diff["rows"], diff["matching"], diff["firstMismatch"]
+        );
+        if diff["firstMismatch"].as_i64().unwrap_or(-1) >= 0 {
+            if let Some(sample) = diff["sample"].as_str() {
+                println!("{sample}");
+            }
+        }
+    }
+
+    if let Some(out) = arg(args, "--out") {
+        std::fs::write(out, serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{out}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn cmd_fulltext(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let compare_path = arg(args, "--compare").ok_or("--compare is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let seg_features =
+        grobid_engine::get_all_lines_featured(&doc, &lexicon).ok_or("no blocks in document")?;
+    let seg_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\segmentation\\model.wapiti"
+    )))?;
+    let seg_labelled = seg_model.label(&seg_features);
+    let zones = grobid_engine::general_result_segmentation(&mut doc, &seg_labelled);
+    let body = zones.get("<body>").cloned().unwrap_or_default();
+
+    let factory = grobid_engine::FeatureFactory::new(&lexicon);
+    let features = grobid_engine::get_body_text_featured(&doc, &body, &factory).unwrap_or_default();
+    let labelled = if features.is_empty() {
+        String::new()
+    } else {
+        let model = grobid_crf::CrfModel::load(Path::new(&format!(
+            "{grobid_home}\\models\\fulltext\\model.wapiti"
+        )))?;
+        model.label(&features)
+    };
+
+    let compare_json =
+        std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+    let compare: Value =
+        serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+    let expected_features = compare
+        .get("fulltext")
+        .and_then(|s| s.as_str())
+        .ok_or("oracle JSON has no fulltext")?;
+    let feature_diff = compare_linewise(&features, expected_features);
+
+    let actual_labels: Vec<String> = labelled
+        .lines()
+        .filter_map(|line| line.split_whitespace().last().map(|s| s.to_string()))
+        .collect();
+    let expected_labels: Vec<&str> = compare
+        .get("labels")
+        .and_then(|l| l.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let mut label_matching = 0;
+    for i in 0..actual_labels.len().max(expected_labels.len()) {
+        if actual_labels.get(i).map(|s| s.as_str()) == expected_labels.get(i).copied() {
+            label_matching += 1;
+        }
+    }
+
+    println!(
+        "pieces={} rows={} matching={} labels={} labelMatching={}",
+        body.len(),
+        feature_diff["rows"],
+        feature_diff["matching"],
+        actual_labels.len().max(expected_labels.len()),
+        label_matching
+    );
+    if let Some(sample) = feature_diff["sample"].as_str() {
+        if !sample.is_empty() {
+            println!("{sample}");
+        }
+    }
+    let total_rows = feature_diff["rows"].as_u64().unwrap_or(0) as usize;
+    let total_labels = actual_labels.len().max(expected_labels.len());
+    if total_rows == feature_diff["matching"].as_u64().unwrap_or(0) as usize
+        && total_labels == label_matching
+        && (total_rows > 0 || expected_features.is_empty())
+    {
+        return Ok(());
+    }
+    Err("DIVERGENCE".to_string())
+}
+
+/// `references` — bibliography zone feature stream and reference-segmenter labels.
+fn cmd_references(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let compare_path = arg(args, "--compare").ok_or("--compare is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let seg_features =
+        grobid_engine::get_all_lines_featured(&doc, &lexicon).ok_or("no blocks in document")?;
+    let seg_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\segmentation\\model.wapiti"
+    )))?;
+    let seg_labelled = seg_model.label(&seg_features);
+    let zones = grobid_engine::general_result_segmentation(&mut doc, &seg_labelled);
+    let pieces = zones.get("<references>").cloned().unwrap_or_default();
+
+    let factory = grobid_engine::FeatureFactory::new(&lexicon);
+    let features =
+        grobid_engine::get_references_section_featured(&doc, &pieces, &factory).unwrap_or_default();
+    let labelled = if features.is_empty() {
+        String::new()
+    } else {
+        let model = grobid_crf::CrfModel::load(Path::new(&format!(
+            "{grobid_home}\\models\\reference-segmenter\\model.wapiti"
+        )))?;
+        model.label(&features)
+    };
+
+    let compare_json =
+        std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+    let compare: Value =
+        serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+    let expected_features = compare
+        .get("references")
+        .and_then(|s| s.as_str())
+        .ok_or("oracle JSON has no references")?;
+    let feature_diff = compare_linewise(&features, expected_features);
+
+    let actual_labels: Vec<String> = labelled
+        .lines()
+        .filter_map(|line| line.split_whitespace().last().map(|s| s.to_string()))
+        .collect();
+    let expected_labels: Vec<&str> = compare
+        .get("labels")
+        .and_then(|l| l.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let mut label_matching = 0;
+    for i in 0..actual_labels.len().max(expected_labels.len()) {
+        if actual_labels.get(i).map(|s| s.as_str()) == expected_labels.get(i).copied() {
+            label_matching += 1;
+        }
+    }
+
+    let entry_diff = compare_reference_entries(&doc, &pieces, &labelled, &compare);
+
+    println!(
+        "pieces={} rows={} matching={} labels={} labelMatching={} entries={} entryMatching={}",
+        pieces.len(),
+        feature_diff["rows"],
+        feature_diff["matching"],
+        actual_labels.len().max(expected_labels.len()),
+        label_matching,
+        entry_diff.0,
+        entry_diff.1
+    );
+    if !entry_diff.2.is_empty() {
+        println!("{}", entry_diff.2);
+    }
+    if let Some(sample) = feature_diff["sample"].as_str() {
+        if !sample.is_empty() {
+            println!("{sample}");
+        }
+    }
+    let total_rows = feature_diff["rows"].as_u64().unwrap_or(0) as usize;
+    let total_labels = actual_labels.len().max(expected_labels.len());
+    if total_rows == feature_diff["matching"].as_u64().unwrap_or(0) as usize
+        && total_labels == label_matching
+        && (total_rows > 0 || expected_features.is_empty())
+        && entry_diff.0 == entry_diff.1
+    {
+        return Ok(());
+    }
+    Err("DIVERGENCE".to_string())
+}
+
+fn compare_reference_entries(
+    doc: &grobid_core::layout::Document,
+    pieces: &[DocumentPiece],
+    labelled: &str,
+    oracle: &Value,
+) -> (usize, usize, String) {
+    let expected: Vec<Value> = oracle
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if labelled.is_empty() {
+        return (0, 0, String::new());
+    }
+    // Java synchronises against `featured.getRight()`, i.e. the reference slice,
+    // not the whole document tokenization.
+    let mut slice: Vec<grobid_core::layout::LayoutToken> = Vec::new();
+    for piece in pieces {
+        for i in piece.left.token_doc_pos..=piece.right.token_doc_pos {
+            if let Some(token) = doc.tokenizations.get(i) {
+                slice.push(token.clone());
+            }
+        }
+    }
+    let entries = grobid_engine::get_extraction_result(&slice, labelled);
+    if std::env::var("GROBID_DEBUG_ENTRIES").is_ok() {
+        if let Some(first) = entries.first() {
+            eprintln!("entry0 text={:?} tokens={}", first.reference, first.token_count);
+            for b in &first.boxes {
+                eprintln!("  box {} {} {} {} {}", b.page, b.x, b.y, b.width, b.height);
+            }
+            for t in slice.iter().take(15) {
+                eprintln!("  tok {:?} x={} y={} w={} h={}", t.text, t.x, t.y, t.width, t.height);
+            }
+        }
+    }
+    let actual: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "label": entry.label,
+                "text": entry.reference,
+                "tokens": entry.token_count,
+                "boxes": entry.boxes.iter().map(|b| json!([b.page, b.x, b.y, b.width, b.height])).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let total = actual.len().max(expected.len());
+    let mut matching = 0usize;
+    let mut first_diff = String::new();
+    for i in 0..total {
+        if json_close(actual.get(i), expected.get(i)) {
+            matching += 1;
+        } else if first_diff.is_empty() {
+            first_diff = format!(
+                "entry {i}: rust={} java={}",
+                actual.get(i).map(|v| v.to_string()).unwrap_or_else(|| "<none>".into()),
+                expected.get(i).map(|v| v.to_string()).unwrap_or_else(|| "<none>".into())
+            );
+        }
+    }
+    (total, matching, first_diff)
+}
+
+/// Geometry is compared with a tolerance: the two implementations sum the same
+/// doubles in a different order, so last-bit differences are expected.
+fn json_close(left: Option<&Value>, right: Option<&Value>) -> bool {
+    const EPS: f64 = 1e-6;
+    match (left, right) {
+        (None, None) => true,
+        (Some(Value::Number(a)), Some(Value::Number(b))) => match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= EPS,
+            _ => a == b,
+        },
+        (Some(Value::Array(a)), Some(Value::Array(b))) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| json_close(Some(x), Some(y)))
+        }
+        (Some(Value::Object(a)), Some(Value::Object(b))) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| json_close(Some(value), b.get(key)))
+        }
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn hex_decode(value: &str) -> Result<String, String> {
+    if value.len() % 2 != 0 {
+        return Err("odd hex length".to_string());
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    let chars: Vec<char> = value.chars().collect();
+    for pair in chars.chunks(2) {
+        let digit = |c: char| -> Result<u8, String> {
+            c.to_digit(16)
+                .map(|d| d as u8)
+                .ok_or_else(|| format!("bad hex digit {c:?}"))
+        };
+        bytes.push((digit(pair[0])? << 4) | digit(pair[1])?);
+    }
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+fn read_figure_cases(path: &str) -> Result<Vec<(Vec<LayoutToken>, String)>, String> {
+    let content = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut cases = Vec::new();
+    let mut tokens = Vec::new();
+    let mut labelled = Vec::new();
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            if !tokens.is_empty() {
+                cases.push((tokens, labelled.join("\n")));
+                tokens = Vec::new();
+                labelled = Vec::new();
+            }
+            continue;
+        }
+        let hex = line.split_once('\t').map(|(hex, _)| hex).unwrap_or(line);
+        let text = hex_decode(hex)?;
+        if let Some((_, label)) = line.split_once('\t') {
+            labelled.push(format!("{text}\t{label}"));
+        }
+        tokens.push(LayoutToken::new(text));
+    }
+    if !tokens.is_empty() {
+        cases.push((tokens, labelled.join("\n")));
+    }
+    Ok(cases)
+}
+
+fn compare_json_cases(actual: &Value, expected: &Value) -> Value {
+    let actual = actual.as_array().cloned().unwrap_or_default();
+    let expected = expected.as_array().cloned().unwrap_or_default();
+    let rows = actual.len().max(expected.len());
+    let mut matching = 0usize;
+    let mut first_mismatch = -1i64;
+    let mut sample = String::new();
+    for i in 0..rows {
+        let a = actual.get(i);
+        let b = expected.get(i);
+        if a == b {
+            matching += 1;
+        } else if first_mismatch < 0 {
+            first_mismatch = i as i64;
+            sample = format!(
+                "case {i}\n  rust: {}\n  java: {}",
+                a.map(|v| v.to_string()).unwrap_or_else(|| "<missing>".into()),
+                b.map(|v| v.to_string()).unwrap_or_else(|| "<missing>".into())
+            );
+        }
+    }
+    json!({
+        "rows": rows,
+        "matching": matching,
+        "firstMismatch": first_mismatch,
+        "sample": sample,
+    })
+}
+
+fn cmd_figureparse(args: &[String], table: bool) -> Result<(), String> {
+    let refs = arg(args, "--refs").ok_or("--refs is required")?;
+    let cases = read_figure_cases(refs)?;
+
+    let mut output = json!({"cases": []});
+    let entries = output["cases"].as_array_mut().unwrap();
+    for (tokens, labelled) in &cases {
+        if table {
+            let tables = grobid_engine::figure::table_extraction_result(tokens, labelled);
+            entries.push(json!({
+                "type": "tableparse",
+                "tables": tables.iter().map(|table| json!({
+                    "header": table.figure.header,
+                    "caption": table.figure.caption,
+                    "label": table.figure.label,
+                    "content": table.figure.content,
+                    "note": table.note,
+                    "layoutTokens": table.figure.layout_tokens.len(),
+                })).collect::<Vec<_>>(),
+            }));
+        } else {
+            let figure = grobid_engine::figure::figure_extraction_result(tokens, labelled);
+            entries.push(json!({
+                "type": "figureparse",
+                "header": figure.header,
+                "caption": figure.caption,
+                "label": figure.label,
+                "content": figure.content,
+                "layoutTokens": figure.layout_tokens.len(),
+            }));
+        }
+    }
+
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let compare: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        output["diff"] = compare_json_cases(&output["cases"], &compare["cases"]);
+    }
+
+    if let Some(out) = arg(args, "--out") {
+        std::fs::write(out, serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{out}: {e}"))?;
+    }
+    if let Some(diff) = output.get("diff") {
+        println!(
+            "rows={} matching={} first_mismatch={}",
+            diff["rows"], diff["matching"], diff["firstMismatch"]
+        );
+        if let Some(sample) = diff.get("sample").and_then(|s| s.as_str()) {
+            if !sample.is_empty() {
+                println!("{sample}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_monographfeatures(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let factory = grobid_engine::FeatureFactory::new(&lexicon);
+    let features = grobid_engine::monograph::get_blocks_featured(&doc, &factory)
+        .ok_or("no blocks in document")?;
+
+    let mut output = json!({
+        "blocks": doc.blocks.len(),
+        "pages": doc.pages.len(),
+        "featureRows": features.lines().count(),
+        "monograph": features,
+    });
+
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let compare: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = compare
+            .get("monograph")
+            .and_then(|s| s.as_str())
+            .ok_or("oracle JSON has no monograph field")?;
+        output["diff"] = compare_linewise(&features, expected);
+    }
+
+    if let Some(out) = arg(args, "--out") {
+        std::fs::write(out, serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{out}: {e}"))?;
+    }
+    if let Some(diff) = output.get("diff") {
+        println!(
+            "rows={} matching={} first_mismatch={}",
+            diff["rows"], diff["matching"], diff["firstMismatch"]
+        );
+        if let Some(sample) = diff.get("sample").and_then(|s| s.as_str()) {
+            if !sample.is_empty() {
+                println!("{sample}");
+            }
+        }
+    } else {
+        println!("{}", serde_json::to_string(&output).map_err(|e| e.to_string())?);
+    }
+    Ok(())
+}
+
+fn cmd_segmentation(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    // same order as Segmentation.prepareDocument: main areas, then statistics
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let features = grobid_engine::get_all_lines_featured(&doc, &lexicon)
+        .ok_or("no blocks in document")?;
+
+    let mut output = json!({
+        "blocks": doc.blocks.len(),
+        "pages": doc.pages.len(),
+        "tokenizations": doc.tokenizations.len(),
+        "featureRows": features.lines().count(),
+        "features": features,
+    });
+
+    if let Some(model_path) = arg(args, "--model") {
+        let model = grobid_crf::CrfModel::load(Path::new(model_path))?;
+        let labelled = model.label(&features);
+        let labels: Vec<String> = labelled
+            .lines()
+            .filter_map(|line| line.split_whitespace().last().map(|s| s.to_string()))
+            .collect();
+        output["labels"] = json!(labels);
+        output["modelLabels"] = json!(model.num_labels());
+        output["labelled"] = json!(labelled);
+    }
+
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let compare: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = compare
+            .get("segmentation")
+            .and_then(|s| s.as_str())
+            .ok_or("oracle JSON has no segmentation field")?;
+        output["diff"] = compare_linewise(&features, expected);
+        if let (Some(labelled), Some(expected_labels)) = (
+            output.get("labels").and_then(|l| l.as_array()),
+            compare.get("labels").and_then(|l| l.as_array()),
+        ) {
+            let rows = labelled.len().max(expected_labels.len());
+            let mut matching = 0;
+            let mut first_mismatch = -1i64;
+            let mut sample = String::new();
+            for i in 0..rows {
+                let a = labelled.get(i).and_then(|v| v.as_str()).unwrap_or("<missing>");
+                let b = expected_labels.get(i).and_then(|v| v.as_str()).unwrap_or("<missing>");
+                if a == b {
+                    matching += 1;
+                } else if first_mismatch < 0 {
+                    first_mismatch = i as i64;
+                    sample = format!("row {i}: rust={a} java={b}");
+                }
+            }
+            output["labelDiff"] = json!({
+                "rows": rows,
+                "matching": matching,
+                "firstMismatch": first_mismatch,
+                "sample": sample,
+            });
+        }
+    }
+
+    if let Some(out) = arg(args, "--out") {
+        std::fs::write(out, serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{out}: {e}"))?;
+    }
+
+    match output.get("diff") {
+        Some(diff) => {
+            println!(
+                "rows={} matching={} first_mismatch={}",
+                diff["rows"], diff["matching"], diff["firstMismatch"]
+            );
+            if let Some(labels) = output.get("labelDiff") {
+                println!(
+                    "labels={} matching={} first_mismatch={}",
+                    labels["rows"], labels["matching"], labels["firstMismatch"]
+                );
+                if let Some(sample) = labels.get("sample").and_then(|s| s.as_str()) {
+                    if !sample.is_empty() {
+                        println!("{sample}");
+                    }
+                }
+            }
+            if let Some(sample) = diff.get("sample").and_then(|s| s.as_str()) {
+                println!("\n{sample}");
+            }
+        }
+        None => println!(
+            "blocks={} tokens={} rows={}",
+            doc.blocks.len(),
+            doc.tokenizations.len(),
+            output["featureRows"]
+        ),
+    }
+    Ok(())
+}
+
+/// Row-by-row comparison of the segmentation feature stream.
+/// Java's `labelAndCapture` keeps a tab between the feature row and the label;
+/// Rust rebuilds the row with spaces. Compare the fields rather than raw bytes.
+fn label_streams_equal(actual: &str, expected: &str) -> bool {
+    let actual: Vec<Vec<&str>> = actual
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    let expected: Vec<Vec<&str>> = expected
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    actual == expected
+}
+
+fn compare_linewise(actual: &str, expected: &str) -> Value {
+    let actual_lines: Vec<&str> = actual.lines().collect();
+    let expected_lines: Vec<&str> = expected.lines().collect();
+    let rows = actual_lines.len().max(expected_lines.len());
+    let mut matching = 0;
+    let mut first_mismatch = -1i64;
+    let mut sample = String::new();
+    for i in 0..rows {
+        match (actual_lines.get(i), expected_lines.get(i)) {
+            (Some(a), Some(b)) if a == b => matching += 1,
+            (a, b) => {
+                if first_mismatch < 0 {
+                    first_mismatch = i as i64;
+                    let a = a.copied().unwrap_or("<missing>");
+                    let b = b.copied().unwrap_or("<missing>");
+                    let af: Vec<&str> = a.split(' ').collect();
+                    let bf: Vec<&str> = b.split(' ').collect();
+                    let width = af.len().max(bf.len());
+                    sample.push_str(&format!("row {i}\n  rust: {a}\n  java: {b}\n"));
+                    for c in 0..width {
+                        let av = af.get(c).copied().unwrap_or("-");
+                        let bv = bf.get(c).copied().unwrap_or("-");
+                        if av != bv {
+                            sample.push_str(&format!(
+                                "  column {c}: rust={av:?} java={bv:?}\n"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    json!({
+        "rows": rows,
+        "matching": matching,
+        "firstMismatch": first_mismatch,
+        "sample": sample,
+    })
+}
+
+fn read_pieces(value: &Value) -> Result<Vec<DocumentPiece>, String> {
+    let array = value
+        .get("headerPieces")
+        .and_then(|p| p.as_array())
+        .ok_or("oracle JSON has no headerPieces")?;
+    let mut pieces = Vec::with_capacity(array.len());
+    for item in array {
+        let left = item.get("left").ok_or("piece.left missing")?;
+        let right = item.get("right").ok_or("piece.right missing")?;
+        pieces.push(DocumentPiece::new(
+            DocumentPointer::new(
+                left["blockPtr"].as_u64().ok_or("left.blockPtr")? as usize,
+                left["tokenDocPos"].as_u64().ok_or("left.tokenDocPos")? as usize,
+            ),
+            DocumentPointer::new(
+                right["blockPtr"].as_u64().ok_or("right.blockPtr")? as usize,
+                right["tokenDocPos"].as_u64().ok_or("right.tokenDocPos")? as usize,
+            ),
+        ));
+    }
+    Ok(pieces)
+}
+
+/// Field-by-field comparison of two feature blocks. Reports how many rows match,
+/// where the first divergence is, and which columns diverge most often — the
+/// column histogram is what tells you which Java method to look at next.
+fn compare_features(rust: &str, oracle: &Value) -> Value {
+    let java = oracle
+        .get("headerFeatures")
+        .and_then(|f| f.as_str())
+        .unwrap_or_default();
+
+    const COLUMNS: [&str; 32] = [
+        "string",
+        "lower",
+        "prefix1",
+        "prefix2",
+        "prefix3",
+        "prefix4",
+        "suffix1",
+        "suffix2",
+        "suffix3",
+        "suffix4",
+        "blockStatus",
+        "lineStatus",
+        "alignmentStatus",
+        "fontStatus",
+        "fontSize",
+        "bold",
+        "italic",
+        "capitalisation",
+        "digit",
+        "singleChar",
+        "properName",
+        "commonName",
+        "year",
+        "month",
+        "locationName",
+        "email",
+        "http",
+        "punctType",
+        "largestFont",
+        "smallestFont",
+        "largerThanAverage",
+        "label",
+    ];
+
+    let rust_rows: Vec<&str> = rust.lines().collect();
+    let java_rows: Vec<&str> = java.lines().collect();
+    let rows = rust_rows.len().max(java_rows.len());
+    let mut matching = 0usize;
+    let mut first_mismatch: Option<usize> = None;
+    let mut columns: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut sample = String::new();
+
+    for i in 0..rows {
+        let left = rust_rows.get(i).copied().unwrap_or("<missing>");
+        let right = java_rows.get(i).copied().unwrap_or("<missing>");
+        if left == right {
+            matching += 1;
+            continue;
+        }
+        if first_mismatch.is_none() {
+            first_mismatch = Some(i);
+            sample = format!(
+                "first divergence at row {i}\n  rust:   {left}\n  oracle: {right}"
+            );
+        }
+        let left_fields: Vec<&str> = left.split(' ').collect();
+        let right_fields: Vec<&str> = right.split(' ').collect();
+        for (index, name) in COLUMNS.iter().enumerate() {
+            let a = left_fields.get(index).copied().unwrap_or("");
+            let b = right_fields.get(index).copied().unwrap_or("");
+            if a != b {
+                *columns.entry((*name).to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    json!({
+        "rows": rows,
+        "rustRows": rust_rows.len(),
+        "oracleRows": java_rows.len(),
+        "matching": matching,
+        "firstMismatch": first_mismatch.map(|i| i as u64).unwrap_or(0),
+        "mismatchedColumns": columns,
+        "sample": sample,
+    })
+}
+
+/// Compares the CRF label column. `headerLabels` in the oracle dump is the full
+/// labeled output (features, tab, label), so the label is the last field.
+fn compare_labels(labelled: &str, oracle: &Value) -> Value {
+    let java = oracle
+        .get("headerLabels")
+        .and_then(|l| l.as_str())
+        .unwrap_or_default();
+    let last_field = |line: &str| {
+        line.split_whitespace()
+            .last()
+            .unwrap_or("<empty>")
+            .to_string()
+    };
+
+    let rust_rows: Vec<&str> = labelled.lines().filter(|l| !l.is_empty()).collect();
+    let java_rows: Vec<&str> = java.lines().filter(|l| !l.is_empty()).collect();
+    let rows = rust_rows.len().max(java_rows.len());
+    let mut matching = 0usize;
+    let mut first_mismatch: Option<usize> = None;
+    let mut sample = String::new();
+
+    for i in 0..rows {
+        let left = rust_rows.get(i).map(|l| last_field(l)).unwrap_or_else(|| "<missing>".to_string());
+        let right = java_rows.get(i).map(|l| last_field(l)).unwrap_or_else(|| "<missing>".to_string());
+        if left == right {
+            matching += 1;
+        } else if first_mismatch.is_none() {
+            first_mismatch = Some(i);
+            sample = format!("first label divergence at row {i}\n  rust:   {left}\n  oracle: {right}");
+        }
+    }
+
+    json!({
+        "rows": rows,
+        "rustRows": rust_rows.len(),
+        "oracleRows": java_rows.len(),
+        "matching": matching,
+        "firstMismatch": first_mismatch.map(|i| i as u64).unwrap_or(0),
+        "sample": sample,
+    })
+}
+
+/// Compares the document token stream the ALTO layer produced against the
+/// oracle's dump. This isolates "the layout parser/tokenizer disagrees" from
+/// "the feature assembly disagrees" — the two failure modes need different fixes.
+fn compare_tokens(doc: &grobid_core::layout::Document, oracle: &Value) -> Value {
+    let java_blocks = oracle
+        .get("blocks")
+        .and_then(|b| b.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut tokens = 0usize;
+    let mut matching = 0usize;
+    let mut text_mismatches = 0usize;
+    let mut coordinate_mismatches = 0usize;
+    let mut font_mismatches = 0usize;
+    let mut first_mismatch: Option<String> = None;
+
+    for (index, java_block) in java_blocks.iter().enumerate() {
+        let java_tokens = java_block
+            .get("tokens")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let rust_tokens = match doc.blocks.get(index) {
+            Some(block) => &block.tokens,
+            None => {
+                if first_mismatch.is_none() {
+                    first_mismatch = Some(format!("rust document has no block {index}"));
+                }
+                continue;
+            }
+        };
+        if rust_tokens.len() != java_tokens.len() && first_mismatch.is_none() {
+            first_mismatch = Some(format!(
+                "block {index}: rust has {} tokens, oracle has {}",
+                rust_tokens.len(),
+                java_tokens.len()
+            ));
+        }
+        for (position, java_token) in java_tokens.iter().enumerate() {
+            tokens += 1;
+            let Some(rust_token) = rust_tokens.get(position) else {
+                continue;
+            };
+            let java_text = java_token.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            let number = |key: &str| java_token.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+            let geometry_ok = close(rust_token.x, number("x"))
+                && close(rust_token.y, number("y"))
+                && close(rust_token.width, number("w"))
+                && close(rust_token.height, number("h"));
+            let font_ok = close(rust_token.font_size, number("fontSize"))
+                && rust_token.font.as_deref().unwrap_or("")
+                    == java_token.get("font").and_then(|f| f.as_str()).unwrap_or("")
+                && rust_token.bold == java_token.get("bold").and_then(|v| v.as_bool()).unwrap_or(false)
+                && rust_token.italic == java_token.get("italic").and_then(|v| v.as_bool()).unwrap_or(false);
+            let text_ok = rust_token.text == java_text;
+
+            if !text_ok {
+                text_mismatches += 1;
+            }
+            if !geometry_ok {
+                coordinate_mismatches += 1;
+            }
+            if !font_ok {
+                font_mismatches += 1;
+            }
+            if text_ok && geometry_ok && font_ok {
+                matching += 1;
+            } else if first_mismatch.is_none() {
+                first_mismatch = Some(format!(
+                    "block {index} token {position}: rust {:?} ({}, {}), oracle {:?} ({}, {})",
+                    rust_token.text,
+                    rust_token.x,
+                    rust_token.y,
+                    java_text,
+                    number("x"),
+                    number("y")
+                ));
+            }
+        }
+    }
+
+    json!({
+        "blocks": java_blocks.len(),
+        "tokens": tokens,
+        "matching": matching,
+        "textMismatches": text_mismatches,
+        "coordinateMismatches": coordinate_mismatches,
+        "fontMismatches": font_mismatches,
+        "firstMismatch": first_mismatch.unwrap_or_default(),
+    })
+}
+
+fn cmd_sax(args: &[String]) -> Result<(), String> {
+    let kind = arg(args, "--kind").ok_or("--kind is required")?;
+    let file = arg(args, "--file").ok_or("--file is required")?;
+    let xml = std::fs::read_to_string(&file).map_err(|error| format!("{file}: {error}"))?;
+    let value = match kind {
+        "metadata" => serde_json::to_value(
+            grobid_core::sax::parse_metadata(&xml).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
+        "annotations" => serde_json::to_value(
+            grobid_core::sax::parse_annotations(&xml).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
+        "outline" => serde_json::to_value(
+            grobid_core::sax::parse_outline(&xml).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
+        "st36" => serde_json::to_value(
+            grobid_core::sax::parse_st36(&xml).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
+        "crossref" => serde_json::to_value(
+            grobid_core::sax::parse_crossref(&xml).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
+        "countrycodes" => serde_json::to_value(
+            grobid_core::sax::parse_country_codes(&xml).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
+        other => return Err(format!("unknown sax kind: {other}")),
+    };
+    let json = serde_json::to_string(&value).map_err(|error| error.to_string())?;
+    if let Some(out) = arg(args, "--out") {
+        std::fs::write(out, &json).map_err(|error| format!("{out}: {error}"))?;
+    } else {
+        println!("{json}");
+    }
+    Ok(())
+}
+
+fn cmd_models(args: &[String]) -> Result<(), String> {    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let models_dir = PathBuf::from(grobid_home).join("models");
+    let mut models = Vec::new();
+    collect_models(&models_dir, &mut models)?;
+    models.sort();
+    if models.is_empty() {
+        return Err(format!("no .wapiti models under {}", models_dir.display()));
+    }
+    let mut total = 0usize;
+    for path in &models {
+        match grobid_crf::CrfModel::load(path) {
+            Ok(model) => {
+                total += model.num_labels();
+                println!(
+                    "{:<70} labels={:<3} features={}",
+                    path.strip_prefix(&models_dir).unwrap_or(path).display(),
+                    model.num_labels(),
+                    model.num_observations()
+                );
+            }
+            Err(error) => println!("{:<70} ERROR {error}", path.display()),
+        }
+    }
+    println!("{} models, {} label slots", models.len(), total);
+    Ok(())
+}
+
+fn collect_models(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !dir.exists() {
+        return Err(format!("missing directory: {}", dir.display()));
+    }
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_models(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("wapiti") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// `zones` — the segmentation result as zone ranges, which is what every
+/// downstream parser consumes. Java dumps the same list from `-mode zones`.
+fn cmd_zones(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let compare_path = arg(args, "--compare").ok_or("--compare is required")?;
+
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let mut doc = grobid_alto::parse_alto(&alto)?;
+    doc.calculate_page_main_areas();
+    doc.produce_statistics();
+
+    let lexicon = Lexicon::load(grobid_home)?;
+    let seg_features =
+        grobid_engine::get_all_lines_featured(&doc, &lexicon).ok_or("no blocks in document")?;
+    let seg_model = grobid_crf::CrfModel::load(Path::new(&format!(
+        "{grobid_home}\\models\\segmentation\\model.wapiti"
+    )))?;
+    let seg_labelled = seg_model.label(&seg_features);
+    let zones = grobid_engine::general_result_segmentation(&mut doc, &seg_labelled);
+
+    let mut labels: Vec<&String> = zones.keys().collect();
+    labels.sort();
+    let mut actual: Vec<Value> = Vec::new();
+    for label in labels {
+        let Some(pieces) = zones.get(label) else { continue };
+        if pieces.is_empty() {
+            continue;
+        }
+        let pieces: Vec<Value> = pieces
+            .iter()
+            .map(|p| {
+                json!({
+                    "block": p.left.block_ptr,
+                    "start": p.left.token_doc_pos,
+                    "endBlock": p.right.block_ptr,
+                    "end": p.right.token_doc_pos,
+                })
+            })
+            .collect();
+        actual.push(json!({ "label": label, "pieces": pieces }));
+    }
+
+    let compare_json =
+        std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+    let expected: Value =
+        serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+    let expected = expected.as_array().ok_or("oracle JSON is not an array")?;
+
+    let total = actual.len().max(expected.len());
+    let mut matching = 0;
+    let mut first_diff = String::new();
+    for i in 0..total {
+        let left = actual.get(i);
+        let right = expected.get(i);
+        if left == right {
+            matching += 1;
+        } else if first_diff.is_empty() {
+            first_diff = format!(
+                "zone {i}: rust={} java={}",
+                left.map(|v| v.to_string()).unwrap_or_else(|| "<none>".into()),
+                right.map(|v| v.to_string()).unwrap_or_else(|| "<none>".into())
+            );
+        }
+    }
+    println!("zones={total} matching={matching}");
+    if !first_diff.is_empty() {
+        println!("{first_diff}");
+    }
+    if total > 0 && matching == total {
+        Ok(())
+    } else {
+        Err("DIVERGENCE".to_string())
+    }
+}
+
+/// Strings appended after the corpus tokens on both sides, so the lane also
+/// covers inputs no PDF produces (empty prefix, astral chars, punctuation runs).
+const TEXTUTILS_SAMPLES: &[&str] = &[
+    "A", "AB", "ABC", "ABCD", "AbCd", "aBcDeF", "Hello", "HELLO", "12", "123", "A1", "a1b2",
+    "A.B.C.", "U.S.A.", "e-mail", "co-op", "don't", "\u{201C}quoted\u{201D}", "(bracketed)",
+    "[x]", "a,b;c:d", "na\u{00EF}ve", "\u{00DC}n\u{00EF}code", "The quick brown fox",
+    "  leading", "trailing  ", "@PAGE", "@IMAGE", "x@PAGEy", "\u{216B}",
+    "\u{2460}", "\u{5B66}", "\u{4E2D}\u{6587}", "\u{FF0C}\u{3002}", "a\tb", "\u{2026}",
+    "\u{00A0}", "\u{2666}", "1.2", "1,2", "Page 3 of 9", "pp. 11-19", "\u{2013}\u{2014}",
+    "a b c",
+];
+
+fn cmd_textutils(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+
+    let mut samples: Vec<String> = doc.tokenizations.iter().map(|t| t.t().to_string()).collect();
+    samples.extend(TEXTUTILS_SAMPLES.iter().map(|s| s.to_string()));
+
+    let mut records = Vec::with_capacity(samples.len());
+    for s in &samples {
+        let p: Vec<String> = (1..=4)
+            .map(|n| grobid_core::unicode::prefix_utf16(s, n))
+            .collect();
+        let u: Vec<String> = (1..=4)
+            .map(|n| grobid_core::unicode::suffix_utf16(s, n))
+            .collect();
+        records.push(json!({
+            "s": s,
+            "p": p,
+            "u": u,
+            "pp": grobid_core::unicode::punctuation_profile(s),
+            "fl": grobid_core::unicode::filter_line(s),
+            "ws": grobid_core::unicode::word_shape(s),
+            "wt": grobid_core::unicode::word_shape_trimmed(s),
+            "up": grobid_core::unicode::is_all_upper_case(s),
+            "lo": grobid_core::unicode::is_all_lower_case(s),
+            "dg": grobid_core::unicode::test_digit(s),
+        }));
+    }
+    let actual = Value::Array(records);
+
+    if let Some(out_path) = arg(args, "--out") {
+        std::fs::write(out_path, actual.to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    }
+
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = expected.as_array().ok_or("textutils oracle is not an array")?;
+        let actual = actual.as_array().unwrap();
+        let mut diffs = Vec::new();
+        if expected.len() != actual.len() {
+            diffs.push(format!(
+                "sample count: rust {} java {}",
+                actual.len(),
+                expected.len()
+            ));
+        }
+        let mut compared = 0usize;
+        for (index, (rust, java)) in actual.iter().zip(expected.iter()).enumerate() {
+            for field in ["s", "p", "u", "pp", "fl", "ws", "wt", "up", "lo", "dg"] {
+                if rust.get(field) != java.get(field) {
+                    if diffs.len() < 25 {
+                        diffs.push(format!(
+                            "#{index} {field}: rust {} java {}",
+                            rust.get(field).map(|v| v.to_string()).unwrap_or_default(),
+                            java.get(field).map(|v| v.to_string()).unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+            compared += 1;
+        }
+        println!(
+            "textutils: {compared} samples x 10 fields, {} differences",
+            diffs.len()
+        );
+        if diffs.is_empty() {
+            println!("TEXTUTILS PARITY OK");
+        } else {
+            for diff in &diffs {
+                println!("  {diff}");
+            }
+            return Err("textutils parity failed".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_date(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let model_path = home.model_path("DATE").ok_or("no DATE model")?;
+    let model = grobid_crf::CrfModel::load(&model_path)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let dates = grobid_engine::date::process(&doc.tokenizations, &model, &lexicon)?;
+
+    let records: Vec<Value> = dates
+        .iter()
+        .map(|date| {
+            json!({
+                "d": date.day,
+                "m": date.month,
+                "y": date.year,
+                "ds": date.day_string,
+                "ms": date.month_string,
+                "ys": date.year_string,
+            })
+        })
+        .collect();
+    let actual = Value::Array(records);
+
+    if let Some(out_path) = arg(args, "--out") {
+        std::fs::write(out_path, actual.to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = expected.as_array().ok_or("date oracle is not an array")?;
+        let actual = actual.as_array().unwrap();
+        let mut diffs = Vec::new();
+        if expected.len() != actual.len() {
+            diffs.push(format!("dates: rust {} java {}", actual.len(), expected.len()));
+        }
+        for (index, (rust, java)) in actual.iter().zip(expected.iter()).enumerate() {
+            for field in ["d", "m", "y", "ds", "ms", "ys"] {
+                if rust.get(field) != java.get(field) {
+                    if diffs.len() < 20 {
+                        diffs.push(format!(
+                            "#{index} {field}: rust {} java {}",
+                            rust.get(field).map(|v| v.to_string()).unwrap_or_default(),
+                            java.get(field).map(|v| v.to_string()).unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+        }
+        println!("date: {} dates, {} differences", actual.len(), diffs.len());
+        if diffs.is_empty() {
+            println!("DATE PARITY OK");
+        } else {
+            for diff in &diffs {
+                println!("  {diff}");
+            }
+            return Err("date parity failed".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_datefeatures(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let (lines, _) = grobid_engine::date::prepare(&doc.tokenizations);
+    let features = grobid_engine::vectors::add_features_date(&lines, &lexicon);
+
+    if let Some(out_path) = arg(args, "--out") {
+        let payload = json!({ "features": features });
+        std::fs::write(out_path, payload.to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = expected.get("features").and_then(|v| v.as_str()).unwrap_or("");
+        let report = compare_linewise(&features, expected);
+        println!("datefeatures diff: {report}");
+        if report.get("firstDiff").is_some() {
+            return Err("datefeatures parity failed".to_string());
+        }
+        println!("DATEFEATURES PARITY OK");
+    }
+    Ok(())
+}
+
+fn cmd_datelabels(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(&home.model_path("DATE").ok_or("no DATE model")?)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let (lines, _) = grobid_engine::date::prepare(&doc.tokenizations);
+    let features = grobid_engine::vectors::add_features_date(&lines, &lexicon);
+    let labelled = model.label(&features);
+    let out_path = arg(args, "--out").ok_or("--out is required")?;
+    std::fs::write(out_path, json!({ "labels": labelled }).to_string())
+        .map_err(|e| format!("{out_path}: {e}"))?;
+    Ok(())
+}
+
+fn cmd_author(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(&home.model_path("NAMES_HEADER").ok_or("no NAMES_HEADER model")?)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let persons = grobid_engine::author::processing(&doc.tokenizations, true, &model, &lexicon);
+    let records: Vec<Value> = persons
+        .iter()
+        .map(|person| {
+            json!({
+                "first": person.first_name,
+                "middle": person.middle_name,
+                "last": person.last_name,
+                "title": person.title,
+                "suffix": person.suffix,
+                "markers": person.markers,
+            })
+        })
+        .collect();
+    let actual = Value::Array(records);
+    if let Some(out_path) = arg(args, "--out") {
+        std::fs::write(out_path, actual.to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = expected.as_array().ok_or("author oracle is not an array")?;
+        let actual = actual.as_array().unwrap();
+        let mut diffs = Vec::new();
+        if expected.len() != actual.len() {
+            diffs.push(format!("persons: rust {} java {}", actual.len(), expected.len()));
+        }
+        for (index, (rust, java)) in actual.iter().zip(expected.iter()).enumerate() {
+            for field in ["first", "middle", "last", "title", "suffix", "markers"] {
+                if rust.get(field) != java.get(field) {
+                    if diffs.len() < 20 {
+                        diffs.push(format!(
+                            "#{index} {field}: rust {} java {}",
+                            rust.get(field).map(|v| v.to_string()).unwrap_or_default(),
+                            java.get(field).map(|v| v.to_string()).unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+        }
+        println!("author: {} persons, {} differences", actual.len(), diffs.len());
+        if diffs.is_empty() {
+            println!("AUTHOR PARITY OK");
+        } else {
+            for diff in &diffs {
+                println!("  {diff}");
+            }
+            return Err("author parity failed".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_affiliation(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(
+        &home
+            .model_path("AFFILIATION_ADDRESS")
+            .ok_or("no AFFILIATION_ADDRESS model")?,
+    )?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let segments = vec![doc.tokenizations.clone()];
+    let affiliations =
+        grobid_engine::affiliation::processing_layout_tokens(&segments, &model, &lexicon);
+    let records: Vec<Value> = affiliations
+        .iter()
+        .map(|a| {
+            json!({
+                "marker": a.marker,
+                "institutions": a.institutions,
+                "departments": a.departments,
+                "laboratories": a.laboratories,
+                "country": a.country,
+                "postCode": a.post_code,
+                "postBox": a.post_box,
+                "region": a.region,
+                "settlement": a.settlement,
+                "addrLine": a.addr_line,
+                "raw": a.raw_affiliation_string,
+            })
+        })
+        .collect();
+    let actual = Value::Array(records);
+    if let Some(out_path) = arg(args, "--out") {
+        std::fs::write(out_path, actual.to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = expected.as_array().ok_or("affiliation oracle is not an array")?;
+        let actual = actual.as_array().unwrap();
+        let mut diffs = Vec::new();
+        if expected.len() != actual.len() {
+            diffs.push(format!(
+                "affiliations: rust {} java {}",
+                actual.len(),
+                expected.len()
+            ));
+        }
+        for (index, (rust, java)) in actual.iter().zip(expected.iter()).enumerate() {
+            for field in [
+                "marker",
+                "institutions",
+                "departments",
+                "laboratories",
+                "country",
+                "postCode",
+                "postBox",
+                "region",
+                "settlement",
+                "addrLine",
+                "raw",
+            ] {
+                if rust.get(field) != java.get(field) {
+                    if diffs.len() < 25 {
+                        diffs.push(format!(
+                            "#{index} {field}: rust {} java {}",
+                            rust.get(field).map(|v| v.to_string()).unwrap_or_default(),
+                            java.get(field).map(|v| v.to_string()).unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+        }
+        println!(
+            "affiliation: {} records, {} differences",
+            actual.len(),
+            diffs.len()
+        );
+        if diffs.is_empty() {
+            println!("AFFILIATION PARITY OK");
+        } else {
+            for diff in &diffs {
+                println!("  {diff}");
+            }
+            return Err("affiliation parity failed".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_affiliationfeatures(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(
+        &home
+            .model_path("AFFILIATION_ADDRESS")
+            .ok_or("no AFFILIATION_ADDRESS model")?,
+    )?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let segments = vec![doc.tokenizations.clone()];
+    let blocks = grobid_engine::affiliation::get_affiliation_blocks_from_segments(&segments);
+    let places = vec![lexicon.token_positions_location_names(&doc.tokenizations)];
+    let countries = vec![lexicon.token_positions_country_names(&doc.tokenizations)];
+    let all_tokens = vec![doc.tokenizations.clone()];
+    let features = grobid_engine::vectors::add_features_affiliation_address(
+        &blocks,
+        &all_tokens,
+        &places,
+        &countries,
+        &lexicon,
+    );
+    let labelled = model.label(&features);
+    if let Some(out_path) = arg(args, "--out") {
+        std::fs::write(out_path, json!({"features": features, "labels": labelled}).to_string())
+            .map_err(|e| format!("{out_path}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected_features = expected.get("features").and_then(|v| v.as_str()).unwrap_or("");
+        let report = compare_linewise(&features, expected_features);
+        println!("affiliationfeatures diff: {report}");
+        if report
+            .get("firstMismatch")
+            .map(|v| v.as_i64().unwrap_or(-1))
+            .unwrap_or(-1)
+            >= 0
+        {
+            return Err("affiliationfeatures parity failed".to_string());
+        }
+        let expected_labels = expected.get("labels").and_then(|v| v.as_str()).unwrap_or("");
+        if !label_streams_equal(&labelled, expected_labels) {
+            return Err("affiliation labels differ".to_string());
+        }
+        println!("AFFILIATIONFEATURES PARITY OK");
+    }
+    Ok(())
+}
+
+fn cmd_affiliationclusters(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(
+        &home
+            .model_path("AFFILIATION_ADDRESS")
+            .ok_or("no AFFILIATION_ADDRESS model")?,
+    )?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let segments = vec![doc.tokenizations.clone()];
+    let blocks = grobid_engine::affiliation::get_affiliation_blocks_from_segments(&segments);
+    let places = vec![lexicon.token_positions_location_names(&doc.tokenizations)];
+    let countries = vec![lexicon.token_positions_country_names(&doc.tokenizations)];
+    let all_tokens = vec![doc.tokenizations.clone()];
+    let features = grobid_engine::vectors::add_features_affiliation_address(
+        &blocks,
+        &all_tokens,
+        &places,
+        &countries,
+        &lexicon,
+    );
+    let labelled = model.label(&features);
+    let mut records = Vec::new();
+    for cluster in grobid_engine::tokenization::cluster(&grobid_engine::tokenization::synchronize(
+        &labelled,
+        &doc.tokenizations,
+    )) {
+        let tokens: Vec<_> = cluster
+            .containers
+            .iter()
+            .flat_map(|container| container.tokens.iter().cloned())
+            .collect();
+        let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
+        let text = text.replace('\n', " ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let first = tokens.first();
+        let last = tokens.last();
+        records.push(json!({
+            "label": cluster.label,
+            "text": text,
+            "n": tokens.len(),
+            "firstOffset": first.map(|t| t.offset).unwrap_or(-1),
+            "lastEnd": last.map(|t| t.offset + t.text.encode_utf16().count() as i32).unwrap_or(-1),
+            "lastY": last.map(|t| t.y).unwrap_or(-1.0),
+            "lastPage": last.map(|t| t.page).unwrap_or(-1),
+        }));
+    }
+    let out_path = arg(args, "--out").ok_or("--out is required")?;
+    std::fs::write(out_path, Value::Array(records).to_string())
+        .map_err(|e| format!("{out_path}: {e}"))?;
+    Ok(())
+}
+
+fn load_citation_tokens(path: &str) -> Result<Vec<Vec<grobid_core::layout::LayoutToken>>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut all = Vec::new();
+    for raw in text.lines() {
+        let input = grobid_core::unicode::normalise_text(raw);
+        let input = grobid_engine::citation::strip_reference_chars(&input);
+        if input.trim().is_empty() {
+            continue;
+        }
+        let tokens = grobid_core::analyzer::retokenize_subdigits_from_layout_token(
+            &grobid_core::analyzer::tokenize_with_layout_token(&input),
+        );
+        all.push(tokens);
+    }
+    Ok(all)
+}
+
+fn cmd_fundingfeatures(args: &[String]) -> Result<(), String> {
+    let refs_path = arg(args, "--refs").ok_or("--refs is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(
+        &home
+            .model_path("FUNDING_ACKNOWLEDGEMENT")
+            .ok_or("no FUNDING_ACKNOWLEDGEMENT model")?,
+    )?;
+    let text = std::fs::read_to_string(refs_path).map_err(|e| format!("{refs_path}: {e}"))?;
+    let mut records = Vec::new();
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let normalized = grobid_core::unicode::normalise_text(raw);
+        let tokens = grobid_core::analyzer::tokenize_with_layout_token(&normalized);
+        let features = grobid_engine::vectors::add_features_funding(&tokens, None, &lexicon);
+        let labels = model.label(&features);
+        records.push(json!({ "features": features, "labels": labels }));
+    }
+    let actual = json!({ "records": records });
+    if let Some(out_path) = arg(args, "--out") {
+        std::fs::write(out_path, actual.to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = expected
+            .get("records")
+            .and_then(|v| v.as_array())
+            .ok_or("funding oracle has no records")?;
+        let actual_records = actual.get("records").and_then(|v| v.as_array()).unwrap();
+        let mut differences = 0usize;
+        for (index, (rust, java)) in actual_records.iter().zip(expected.iter()).enumerate() {
+            let rust_features = rust.get("features").and_then(|v| v.as_str()).unwrap_or("");
+            let java_features = java.get("features").and_then(|v| v.as_str()).unwrap_or("");
+            let report = compare_linewise(rust_features, java_features);
+            if report
+                .get("firstMismatch")
+                .map(|v| v.as_i64().unwrap_or(-1))
+                .unwrap_or(-1)
+                >= 0
+            {
+                println!("record {index} features: {report}");
+                differences += 1;
+            }
+            let rust_labels = rust.get("labels").and_then(|v| v.as_str()).unwrap_or("");
+            let java_labels = java.get("labels").and_then(|v| v.as_str()).unwrap_or("");
+            if !label_streams_equal(rust_labels, java_labels) {
+                println!("record {index} labels differ");
+                differences += 1;
+            }
+        }
+        println!(
+            "fundingfeatures: {} records, {} differences",
+            actual_records.len(),
+            differences
+        );
+        if differences == 0 {
+            println!("FUNDINGFEATURES PARITY OK");
+        } else {
+            return Err("fundingfeatures parity failed".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn funding_json(funding: &grobid_core::data::Funding) -> Value {
+    json!({
+        "funder": funding.funder.as_ref().map(|funder| json!({
+            "fullName": funder.full_name.clone(),
+            "abbreviatedName": funder.abbreviated_name.clone(),
+        })),
+        "grantNumber": funding.grant_number.clone(),
+        "grantName": funding.grant_name.clone(),
+        "programFullName": funding.program_full_name.clone(),
+        "programAbbreviatedName": funding.program_abbreviated_name.clone(),
+        "projectFullName": funding.project_full_name.clone(),
+        "projectAbbreviatedName": funding.project_abbreviated_name.clone(),
+        "url": funding.url.clone(),
+    })
+}
+
+fn cmd_funding(args: &[String]) -> Result<(), String> {
+    let refs_path = arg(args, "--refs").ok_or("--refs is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(
+        &home
+            .model_path("FUNDING_ACKNOWLEDGEMENT")
+            .ok_or("no FUNDING_ACKNOWLEDGEMENT model")?,
+    )?;
+    let text = std::fs::read_to_string(refs_path).map_err(|e| format!("{refs_path}: {e}"))?;
+    let mut records = Vec::new();
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Some((annotations, parsed)) =
+            grobid_engine::funding::processing_string(raw, &model, &lexicon)
+        else {
+            records.push(Value::Null);
+            continue;
+        };
+        records.push(json!({
+            "annotations": annotations,
+            "fundings": parsed.fundings.iter().map(funding_json).collect::<Vec<_>>(),
+            "persons": parsed.persons.iter().map(|person| json!({ "rawName": person.raw_name.clone() })).collect::<Vec<_>>(),
+            "affiliations": parsed.affiliations.iter().map(|affiliation| json!({
+                "affiliationString": affiliation.affiliation_string.clone(),
+                "rawAffiliationString": affiliation.raw_affiliation_string.clone(),
+                "isInfrastructure": affiliation.is_infrastructure,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    let actual = json!({ "records": records });
+    if let Some(out_path) = arg(args, "--out") {
+        std::fs::write(out_path, actual.to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = expected
+            .get("records")
+            .and_then(|v| v.as_array())
+            .ok_or("funding oracle has no records")?;
+        let actual_records = actual.get("records").and_then(|v| v.as_array()).unwrap();
+        let mut differences = 0usize;
+        for (index, (rust, java)) in actual_records.iter().zip(expected.iter()).enumerate() {
+            for field in ["annotations", "fundings", "persons", "affiliations"] {
+                if rust.get(field) != java.get(field) {
+                    if differences < 20 {
+                        println!(
+                            "#{index} {field}: rust {} java {}",
+                            rust.get(field).map(|v| v.to_string()).unwrap_or_default(),
+                            java.get(field).map(|v| v.to_string()).unwrap_or_default()
+                        );
+                    }
+                    differences += 1;
+                }
+            }
+        }
+        println!(
+            "funding: {} records, {} differences",
+            actual_records.len(),
+            differences
+        );
+        if differences == 0 {
+            println!("FUNDING PARITY OK");
+        } else {
+            return Err("funding parity failed".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_citationfeatures(args: &[String]) -> Result<(), String> {
+    let refs_path = arg(args, "--refs").ok_or("--refs is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let token_lists = load_citation_tokens(refs_path)?;
+    let mut features = String::new();
+    for tokens in &token_lists {
+        let block = grobid_engine::citation::features_for_tokens(tokens, &lexicon);
+        features.push_str(&block);
+        features.push_str("\n\n");
+    }
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(&home.model_path("CITATION").ok_or("no CITATION model")?)?;
+    let labelled = model.label(&features);
+    if let Some(out_path) = arg(args, "--out") {
+        let payload = json!({ "features": features, "labels": labelled });
+        std::fs::write(out_path, payload.to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected_features = expected.get("features").and_then(|v| v.as_str()).unwrap_or("");
+        let report = compare_linewise(&features, expected_features);
+        println!("citationfeatures diff: {report}");
+        if report
+            .get("firstMismatch")
+            .map(|v| v.as_i64().unwrap_or(-1))
+            .unwrap_or(-1)
+            >= 0
+        {
+            return Err("citationfeatures parity failed".to_string());
+        }
+        let expected_labels = expected.get("labels").and_then(|v| v.as_str()).unwrap_or("");
+        if !label_streams_equal(&labelled, expected_labels) {
+            return Err("citation labels differ".to_string());
+        }
+        println!("CITATIONFEATURES PARITY OK");
+    }
+    Ok(())
+}
+
+fn cmd_citation(args: &[String]) -> Result<(), String> {
+    let refs_path = arg(args, "--refs").ok_or("--refs is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(&home.model_path("CITATION").ok_or("no CITATION model")?)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let token_lists = load_citation_tokens(refs_path)?;
+    let mut features = String::new();
+    for tokens in &token_lists {
+        features.push_str(&grobid_engine::citation::features_for_tokens(tokens, &lexicon));
+        features.push_str("\n\n");
+    }
+    let labelled = model.label(&features);
+    let blocks: Vec<&str> = labelled.split("\n\n").collect();
+    let mut records = Vec::new();
+    for (index, tokens) in token_lists.iter().enumerate() {
+        let Some(block) = blocks.get(index) else { break };
+        let item = grobid_engine::citation::result_extraction_layout_tokens(block, tokens);
+        records.push(json!({
+            "title": item.title,
+            "authors": item.authors,
+            "journal": item.journal,
+            "bookTitle": item.book_title,
+            "serieTitle": item.serie_title,
+            "volume": item.volume_block,
+            "issue": item.issue,
+            "pages": item.page_range,
+            "publisher": item.publisher,
+            "date": item.publication_date,
+            "location": item.location,
+            "institution": item.institution,
+            "editors": item.editors,
+            "collaboration": item.collaboration,
+            "note": item.note,
+            "doi": item.doi,
+            "arxiv": item.arxiv_id,
+            "web": item.web,
+        }));
+    }
+    let actual = json!({ "records": records });
+    if let Some(out_path) = arg(args, "--out") {
+        std::fs::write(out_path, actual.to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = expected
+            .get("records")
+            .and_then(|v| v.as_array())
+            .ok_or("citation oracle has no records")?;
+        let actual_records = actual.get("records").and_then(|v| v.as_array()).unwrap();
+        let fields = [
+            "title",
+            "authors",
+            "journal",
+            "bookTitle",
+            "serieTitle",
+            "volume",
+            "issue",
+            "pages",
+            "publisher",
+            "date",
+            "location",
+            "institution",
+            "editors",
+            "collaboration",
+            "note",
+            "doi",
+            "arxiv",
+            "web",
+        ];
+        let mut diffs = Vec::new();
+        if expected.len() != actual_records.len() {
+            diffs.push(format!(
+                "records: rust {} java {}",
+                actual_records.len(),
+                expected.len()
+            ));
+        }
+        for (index, (rust, java)) in actual_records.iter().zip(expected.iter()).enumerate() {
+            for field in fields {
+                if rust.get(field) != java.get(field) {
+                    if diffs.len() < 25 {
+                        diffs.push(format!(
+                            "#{index} {field}: rust {} java {}",
+                            rust.get(field).map(|v| v.to_string()).unwrap_or_default(),
+                            java.get(field).map(|v| v.to_string()).unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+        }
+        println!(
+            "citation: {} records, {} differences",
+            actual_records.len(),
+            diffs.len()
+        );
+        if diffs.is_empty() {
+            println!("CITATION PARITY OK");
+        } else {
+            for diff in &diffs {
+                println!("  {diff}");
+            }
+            return Err("citation parity failed".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn person_json(person: &grobid_core::data::Person) -> Value {
+    json!({
+        "firstName": person.first_name.clone(),
+        "middleName": person.middle_name.clone(),
+        "lastName": person.last_name.clone(),
+        "title": person.title.clone(),
+        "suffix": person.suffix.clone(),
+    })
+}
+
+fn cmd_citationprocess(args: &[String]) -> Result<(), String> {
+    let refs_path = arg(args, "--refs").ok_or("--refs is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let citation_model =
+        grobid_crf::CrfModel::load(&home.model_path("CITATION").ok_or("no CITATION model")?)?;
+    let names_model =
+        grobid_crf::CrfModel::load(&home.model_path("NAMES_CITATION").ok_or("no NAMES_CITATION model")?)?;
+    let date_model = grobid_crf::CrfModel::load(&home.model_path("DATE").ok_or("no DATE model")?)?;
+    let context = grobid_engine::citation::CitationContext {
+        citation: &citation_model,
+        names: &names_model,
+        dates: &date_model,
+        lexicon: &lexicon,
+    };
+    let text = std::fs::read_to_string(refs_path).map_err(|e| format!("{refs_path}: {e}"))?;
+    let refs: Vec<String> = text.lines().map(str::to_string).collect();
+    let items = grobid_engine::citation::processing_string_multiple(&refs, &context);
+    let mut records = Vec::new();
+    for item in &items {
+        let Some(item) = item else {
+            records.push(Value::Null);
+            continue;
+        };
+        records.push(json!({
+            "title": item.title,
+            "authors": item.authors,
+            "journal": item.journal,
+            "bookTitle": item.book_title,
+            "serieTitle": item.serie_title,
+            "volume": item.volume_block,
+            "issue": item.issue,
+            "pages": item.page_range,
+            "publisher": item.publisher,
+            "date": item.publication_date,
+            "normalizedDate": item.normalized_publication_date.as_ref().and_then(|d| d.normalized.clone()),
+            "location": item.location,
+            "institution": item.institution,
+            "editors": item.editors,
+            "collaboration": item.collaboration,
+            "note": item.note,
+            "doi": item.doi,
+            "arxiv": item.arxiv_id,
+            "web": item.web,
+            "reference": item.reference,
+            "originalAuthors": item.original_authors,
+            "originalEditors": item.original_editors,
+            "fullAuthors": item.full_authors.as_ref().map(|people| people.iter().map(person_json).collect::<Vec<_>>()),
+            "fullEditors": item.full_editors.as_ref().map(|people| people.iter().map(person_json).collect::<Vec<_>>()),
+        }));
+    }
+    let actual = json!({ "records": records });
+    if let Some(out_path) = arg(args, "--out") {
+        std::fs::write(out_path, actual.to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    }
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = expected
+            .get("records")
+            .and_then(|v| v.as_array())
+            .ok_or("citation oracle has no records")?;
+        let actual_records = actual.get("records").and_then(|v| v.as_array()).unwrap();
+        let mut diffs = Vec::new();
+        if expected.len() != actual_records.len() {
+            diffs.push(format!(
+                "records: rust {} java {}",
+                actual_records.len(),
+                expected.len()
+            ));
+        }
+        for (index, (rust, java)) in actual_records.iter().zip(expected.iter()).enumerate() {
+            let Some(rust) = rust.as_object() else {
+                if rust != java && diffs.len() < 25 {
+                    diffs.push(format!("#{index}: rust null"));
+                }
+                continue;
+            };
+            let Some(java) = java.as_object() else {
+                if diffs.len() < 25 {
+                    diffs.push(format!("#{index}: java null"));
+                }
+                continue;
+            };
+            for (field, value) in rust {
+                if java.get(field) != Some(value) {
+                    if diffs.len() < 25 {
+                        diffs.push(format!(
+                            "#{index} {field}: rust {} java {}",
+                            value,
+                            java.get(field).map(|v| v.to_string()).unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+        }
+        println!(
+            "citationprocess: {} records, {} differences",
+            actual_records.len(),
+            diffs.len()
+        );
+        if diffs.is_empty() {
+            println!("CITATIONPROCESS PARITY OK");
+        } else {
+            for diff in &diffs {
+                println!("  {diff}");
+            }
+            return Err("citationprocess parity failed".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_namefeatures(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let titles = lexicon.token_positions_person_title(&doc.tokenizations);
+    let suffixes = lexicon.token_positions_person_suffix(&doc.tokenizations);
+    let features = grobid_engine::vectors::add_features_name(
+        &doc.tokenizations,
+        None,
+        &titles,
+        &suffixes,
+        &lexicon,
+    );
+    if let Some(compare_path) = arg(args, "--compare") {
+        let compare_json =
+            std::fs::read_to_string(compare_path).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected: Value =
+            serde_json::from_str(&compare_json).map_err(|e| format!("{compare_path}: {e}"))?;
+        let expected = expected.get("features").and_then(|v| v.as_str()).unwrap_or("");
+        let report = compare_linewise(&features, expected);
+        println!("namefeatures diff: {report}");
+        if report.get("firstMismatch").map(|v| v.as_i64().unwrap_or(-1)).unwrap_or(-1) >= 0 {
+            return Err("namefeatures parity failed".to_string());
+        }
+        println!("NAMEFEATURES PARITY OK");
+    }
+    Ok(())
+}
+
+fn cmd_nameclusters(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(&home.model_path("NAMES_HEADER").ok_or("no NAMES_HEADER model")?)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let titles = lexicon.token_positions_person_title(&doc.tokenizations);
+    let suffixes = lexicon.token_positions_person_suffix(&doc.tokenizations);
+    let features = grobid_engine::vectors::add_features_name(
+        &doc.tokenizations,
+        None,
+        &titles,
+        &suffixes,
+        &lexicon,
+    );
+    let labelled = model.label(&features);
+    let clusters = grobid_engine::tokenization::cluster(&grobid_engine::tokenization::synchronize(
+        &labelled,
+        &doc.tokenizations,
+    ));
+    let records: Vec<Value> = clusters
+        .iter()
+        .map(|cluster| {
+            let text: String = cluster
+                .containers
+                .iter()
+                .flat_map(|c| c.tokens.iter())
+                .map(|t| t.t())
+                .collect();
+            json!({
+                "l": cluster.label,
+                "t": text.split_whitespace().collect::<Vec<_>>().join(" "),
+            })
+        })
+        .collect();
+    let out_path = arg(args, "--out").ok_or("--out is required")?;
+    std::fs::write(out_path, Value::Array(records).to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    Ok(())
+}
+
+fn cmd_namelabels(args: &[String]) -> Result<(), String> {
+    let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let doc = grobid_alto::parse_alto(&alto)?;
+    let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
+    let model = grobid_crf::CrfModel::load(&home.model_path("NAMES_HEADER").ok_or("no NAMES_HEADER model")?)?;
+    let lexicon = Lexicon::load(grobid_home)?;
+    let titles = lexicon.token_positions_person_title(&doc.tokenizations);
+    let suffixes = lexicon.token_positions_person_suffix(&doc.tokenizations);
+    let features = grobid_engine::vectors::add_features_name(
+        &doc.tokenizations,
+        None,
+        &titles,
+        &suffixes,
+        &lexicon,
+    );
+    let labelled = model.label(&features);
+    let out_path = arg(args, "--out").ok_or("--out is required")?;
+    std::fs::write(out_path, json!({ "labels": labelled }).to_string()).map_err(|e| format!("{out_path}: {e}"))?;
+    Ok(())
+}

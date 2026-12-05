@@ -1,0 +1,359 @@
+//! `FullTextParser` cascade helpers: figure/table/equation clusters from the
+//! full-text label stream.
+//!
+//! The full-text model labels whole regions; each region carries the feature
+//! rows that produced it, which are replayed through the figure/table model to
+//! split the region into caption/header/content/note.
+
+use std::collections::BTreeSet;
+
+use grobid_core::data::{Equation, Figure, Table};
+use grobid_core::layout::{BoundingBox, Document, LayoutToken};
+use grobid_crf::CrfModel;
+
+use crate::figure::{figure_extraction_result, table_extraction_result};
+use crate::tokenization::cluster_with_features;
+
+pub const FIGURE_LABEL: &str = "<figure>";
+pub const TABLE_LABEL: &str = "<table>";
+pub const EQUATION_LABEL: &str = "<equation>";
+pub const EQUATION_LABEL_LABEL: &str = "<equation_label>";
+
+fn first_content_token(tokens: &[LayoutToken]) -> Option<&LayoutToken> {
+    tokens
+        .iter()
+        .find(|token| token.text != " " && token.text != "\n")
+}
+
+fn block_ptrs(tokens: &[LayoutToken]) -> Vec<i32> {
+    let mut set = BTreeSet::new();
+    for token in tokens {
+        if token.text != " " && token.text != "\n" {
+            set.insert(token.block_ptr);
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// `FullTextParser.postProcessCallout` — majority callout type over the body.
+pub fn post_process_callout(
+    labelled: &str,
+    tokens: &[LayoutToken],
+) -> [crate::callout::MarkerType; 4] {
+    use crate::callout::{get_callout_type, MarkerType};
+    use std::collections::BTreeMap;
+
+    const MARKER_LABELS: [&str; 4] = [
+        "<citation_marker>",
+        "<figure_marker>",
+        "<table_marker>",
+        "<equation_marker>",
+    ];
+
+    let mut counts: [BTreeMap<MarkerType, i32>; 4] = Default::default();
+    let mut seen: [Vec<String>; 4] = Default::default();
+
+    for cluster in crate::tokenization::cluster_with_features(labelled, tokens) {
+        let Some(index) = MARKER_LABELS.iter().position(|label| *label == cluster.label) else {
+            continue;
+        };
+        let ref_tokens = cluster.concat_tokens();
+        let text: String = ref_tokens.iter().map(|token| token.text.as_str()).collect();
+        let ref_text = text.replace('\n', "").replace(' ', "");
+        if ref_text.trim().is_empty() || seen[index].contains(&ref_text) {
+            continue;
+        }
+        let marker = get_callout_type(&ref_tokens);
+        *counts[index].entry(marker).or_insert(0) += 1;
+        seen[index].push(ref_text);
+    }
+
+    let best = |map: &BTreeMap<MarkerType, i32>| -> MarkerType {
+        let mut best_type = MarkerType::Unknown;
+        let mut max_count = 0;
+        for (marker, count) in map {
+            if *count > max_count {
+                best_type = *marker;
+                max_count = *count;
+            }
+        }
+        best_type
+    };
+
+    [
+        best(&counts[0]),
+        best(&counts[1]),
+        best(&counts[2]),
+        best(&counts[3]),
+    ]
+}
+
+/// `FullTextParser.postProcessFigureCaptions`
+pub fn post_process_figure_captions(
+    figures: &mut [Figure],
+    doc: &Document,
+    factory: &crate::features::FeatureFactory,
+    model: &CrfModel,
+) {
+    for figure in figures {
+        if figure.caption_layout_tokens.is_empty() {
+            continue;
+        }
+        if let Some((labels, tokens)) =
+            crate::fulltext::process_short(doc, &figure.caption_layout_tokens, factory, model)
+        {
+            figure.labeled_caption = Some(labels);
+            figure.caption_layout_tokens = tokens;
+        }
+    }
+}
+
+/// `FullTextParser.postProcessTableCaptions`
+pub fn post_process_table_captions(
+    tables: &mut [Table],
+    doc: &Document,
+    factory: &crate::features::FeatureFactory,
+    model: &CrfModel,
+) {
+    for table in tables {
+        if !table.figure.caption_layout_tokens.is_empty() {
+            if let Some((labels, tokens)) = crate::fulltext::process_short(
+                doc,
+                &table.figure.caption_layout_tokens,
+                factory,
+                model,
+            ) {
+                table.figure.labeled_caption = Some(labels);
+                table.figure.caption_layout_tokens = tokens;
+            }
+        }
+        if !table.note_layout_tokens.is_empty() {
+            if let Some((labels, tokens)) =
+                crate::fulltext::process_short(doc, &table.note_layout_tokens, factory, model)
+            {
+                table.labeled_note = Some(labels);
+                table.note_layout_tokens = tokens;
+            }
+        }
+    }
+}
+
+/// `FullTextParser.processShortFirstCaption`
+pub fn process_short_first_caption(
+    tokens: &[LayoutToken],
+    doc: &Document,
+    factory: &crate::features::FeatureFactory,
+    model: &CrfModel,
+) -> Option<(String, Vec<LayoutToken>)> {
+    crate::fulltext::process_short(doc, tokens, factory, model)
+}
+
+/// `FullTextParser.getDocumentFullTextTokens` — merge clusters for the given
+/// labels, keeping inline marker labels in the same sequence.
+pub fn get_document_full_text_tokens(
+    labels: &[&str],
+    labelled: &str,
+    tokens: &[LayoutToken],
+) -> Vec<Vec<LayoutToken>> {
+    let inline = [
+        "<citation_marker>",
+        "<table_marker>",
+        "<figure_marker>",
+        "<equation_label>",
+    ];
+    let mut sequences: Vec<Vec<LayoutToken>> = Vec::new();
+    let mut current: Vec<LayoutToken> = Vec::new();
+    for cluster in crate::tokenization::cluster_with_features(labelled, tokens) {
+        let cluster_tokens = cluster.concat_tokens();
+        if inline.contains(&cluster.label.as_str()) {
+            // sequence is not interrupted
+        } else if !current.is_empty() {
+            sequences.push(std::mem::take(&mut current));
+        }
+        if labels.contains(&cluster.label.as_str()) {
+            current.extend(cluster_tokens);
+        }
+    }
+    if !current.is_empty() {
+        sequences.push(current);
+    }
+    sequences
+}
+
+/// `Document.postProcessTables`
+pub fn post_process_tables(tables: &mut [Table]) {
+    let distance = |a: &BoundingBox, b: &BoundingBox| -> f64 {
+        let ax = a.x + a.width / 2.0;
+        let ay = a.y + a.height / 2.0;
+        let bx = b.x + b.width / 2.0;
+        let by = b.y + b.height / 2.0;
+        ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
+    };
+    for table in tables {
+        if !table.first_check() {
+            continue;
+        }
+        let mut description = Vec::new();
+        let mut current = BoundingBox::from_layout_token(&table.full_description_tokens[0]);
+        let mut rejected = false;
+        for token in &table.full_description_tokens {
+            let bbox = BoundingBox::from_layout_token(token);
+            if bbox.x < 0.0 {
+                description.push(token.clone());
+                continue;
+            }
+            if distance(&bbox, &current) > 200.0 {
+                rejected = true;
+                break;
+            }
+            current = current.bound_box(&bbox);
+            description.push(token.clone());
+        }
+        if rejected {
+            table.good_table = false;
+            continue;
+        }
+        table.full_description_tokens = description;
+
+        let mut content = Vec::new();
+        let mut current = BoundingBox::from_layout_token(&table.content_tokens[0]);
+        for token in &table.content_tokens {
+            let bbox = BoundingBox::from_layout_token(token);
+            if bbox.x < 0.0 {
+                content.push(token.clone());
+                continue;
+            }
+            if distance(&bbox, &current) > 200.0 {
+                break;
+            }
+            current = current.bound_box(&bbox);
+            content.push(token.clone());
+        }
+        table.content_tokens = content;
+        table.second_check();
+    }
+}
+
+/// `FullTextParser.processFigures`
+pub fn process_figures(
+    labelled: &str,
+    tokens: &[LayoutToken],
+    model: &CrfModel,
+    start_id: i32,
+) -> Vec<Figure> {
+    let mut figures = Vec::new();
+    let mut figure_id = start_id;
+    for cluster in cluster_with_features(labelled, tokens) {
+        if cluster.label != FIGURE_LABEL {
+            continue;
+        }
+        let cluster_tokens = cluster.concat_tokens();
+        let labels = model.label(&cluster.feature_block());
+        let mut figure = figure_extraction_result(&cluster_tokens, &labels);
+        figure.layout_tokens = cluster_tokens.clone();
+        figure.block_ptrs = block_ptrs(&cluster_tokens);
+        if let Some(token) = first_content_token(&cluster_tokens) {
+            figure.page = token.page;
+        }
+        figure.id = Some(figure_id.to_string());
+        figure_id += 1;
+        figures.push(figure);
+    }
+    figures
+}
+
+/// `FullTextParser.processTables` without `Document.postProcessTables`, which
+/// belongs to the data closeout; extraction itself is identical.
+pub fn process_tables(
+    labelled: &str,
+    tokens: &[LayoutToken],
+    model: &CrfModel,
+    start_id: i32,
+) -> Vec<Table> {
+    let mut tables = Vec::new();
+    let mut table_id = start_id;
+    for cluster in cluster_with_features(labelled, tokens) {
+        if cluster.label != TABLE_LABEL {
+            continue;
+        }
+        let cluster_tokens = cluster.concat_tokens();
+        let labels = model.label(&cluster.feature_block());
+        for mut table in table_extraction_result(&cluster_tokens, &labels) {
+            table.figure.block_ptrs = block_ptrs(&table.figure.layout_tokens);
+            if let Some(token) = first_content_token(&table.figure.layout_tokens) {
+                table.figure.page = token.page;
+            }
+            table.figure.id = Some(table_id.to_string());
+            table_id += 1;
+            tables.push(table);
+        }
+    }
+    post_process_tables(&mut tables);
+    tables
+}
+
+/// `FullTextParser.processEquations`
+pub fn process_equations(
+    labelled: &str,
+    tokens: &[LayoutToken],
+    start_id: i32,
+) -> Vec<Equation> {
+    let mut results: Vec<Equation> = Vec::new();
+    let mut current: Option<Equation> = None;
+
+    for cluster in cluster_with_features(labelled, tokens) {
+        if cluster.label != EQUATION_LABEL && cluster.label != EQUATION_LABEL_LABEL {
+            if let Some(equation) = current.take() {
+                results.push(equation);
+            }
+            continue;
+        }
+        let cluster_tokens = cluster.concat_tokens();
+        let content = Document::normalize_tokens_text(&cluster_tokens);
+        if current.is_none() {
+            current = Some(Equation::new());
+        }
+        let equation = current.as_mut().unwrap();
+        if !equation.content.is_empty() && !equation.label.is_empty() {
+            results.push(equation.clone());
+            *equation = Equation::new();
+        }
+        if cluster.label == EQUATION_LABEL {
+            if !equation.content.is_empty() {
+                results.push(equation.clone());
+                *equation = Equation::new();
+            }
+            equation.append_content(&content);
+            equation.add_layout_tokens(&cluster_tokens);
+            equation.content_tokens.extend_from_slice(&cluster_tokens);
+        } else {
+            equation.append_label(&content);
+            equation.add_layout_tokens(&cluster_tokens);
+            equation.label_tokens.extend_from_slice(&cluster_tokens);
+        }
+    }
+
+    if let Some(equation) = current {
+        results.push(equation);
+    }
+    // Java's label cluster often carries the surrounding equation-number sugar,
+    // e.g. content `... = 0, (` followed by label `1` and a stray `)` cluster.
+    // Fold that pattern into a `(1)` label before assigning ids.
+    let mut index = 0usize;
+    while index + 1 < results.len() {
+        let split_sugar = results[index].content.trim_end().ends_with('(')
+            && !results[index].label.is_empty()
+            && results[index + 1].content.trim() == ")";
+        if split_sugar {
+            let content = results[index].content.trim_end();
+            results[index].content = content[..content.len() - 1].to_string();
+            results[index].label = format!("({})", results[index].label);
+            results.remove(index + 1);
+        }
+        index += 1;
+    }
+    for (index, equation) in results.iter_mut().enumerate() {
+        equation.id = Some((start_id + index as i32).to_string());
+    }
+    results
+}

@@ -1,0 +1,14 @@
+target/
+Cargo.lock.orig
+
+# Oracle scratch space and build products of the Java driver.
+oracle/classes/
+oracle/work/
+oracle/decomp/
+oracle/decomp2/
+oracle/cfr.jar
+oracle/TestNP.java
+
+# Working notes stay on disk, never in git.
+MIGRATION.md
+tmp*.xml

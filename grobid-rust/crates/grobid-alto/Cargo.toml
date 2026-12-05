@@ -1,0 +1,10 @@
+[package]
+name = "grobid-alto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Port of org.grobid.core.sax.PDFALTOSaxHandler: ALTO XML to grobid Document"
+
+[dependencies]
+grobid-core = { path = "../grobid-core" }
+roxmltree = { workspace = true }
