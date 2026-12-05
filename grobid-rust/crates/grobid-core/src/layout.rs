@@ -68,6 +68,49 @@ impl BoundingBox {
             || other.y2() < self.y)
     }
 
+    /// `BoundingBox.distanceTo` — rectangle gap, zero when the boxes touch or
+    /// overlap. This is not center distance: using centers makes a long table
+    /// look disconnected from its own first cell.
+    pub fn distance_to(&self, other: &BoundingBox) -> f64 {
+        if self.page != other.page {
+            return 1000.0 * (self.page - other.page).abs() as f64;
+        }
+        let left = self.x2() < other.x;
+        let right = other.x2() < self.x;
+        let bottom = other.y2() < self.y;
+        let top = self.y2() < other.y;
+        if top && left {
+            dist(self.x2(), self.y2(), other.x, other.y)
+        } else if left && bottom {
+            dist(self.x2(), self.y, other.x, other.y2())
+        } else if bottom && right {
+            dist(self.x, self.y, other.x2(), other.y2())
+        } else if right && top {
+            dist(self.x, self.y2(), other.x2(), other.y)
+        } else if left {
+            other.x - self.x2()
+        } else if right {
+            self.x - other.x2()
+        } else if bottom {
+            self.y - other.y2()
+        } else if top {
+            other.y - self.y2()
+        } else {
+            0.0
+        }
+    }
+
+    /// `BoundingBox.verticalDistanceTo`
+    pub fn vertical_distance_to(&self, other: &BoundingBox) -> f64 {
+        if other.y2() < self.y {
+            self.y - other.y2()
+        } else if self.y2() < other.y {
+            other.y - self.y2()
+        } else {
+            0.0
+        }
+    }
+
     /// `BoundingBoxCalculator.calculateOneBox`
     pub fn calculate_one_box(tokens: &[LayoutToken]) -> Option<BoundingBox> {
         let mut b: Option<BoundingBox> = None;
@@ -84,6 +127,10 @@ impl BoundingBox {
         }
         b
     }
+}
+
+fn dist(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    ((x2 - x1).powi(2) + (y2 - y1).powi(2)).sqrt()
 }
 
 /// `org.grobid.core.layout.LayoutToken`

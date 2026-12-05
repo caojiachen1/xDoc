@@ -54,6 +54,39 @@ pub fn table_extraction_result(tokenizations: &[LayoutToken], result: &str) -> V
     let mut tables = Vec::new();
     let mut table = Table::new();
     let mut previous_label: Option<String> = None;
+    if std::env::var_os("GROBID_TRACE_TABLE_LABELS").is_some() {
+        let containers = crate::tokenization::synchronize(result, tokenizations);
+        eprintln!(
+            "TABLE SYNC containers={} some={} labels={:?}",
+            containers.len(),
+            containers.iter().flatten().count(),
+            containers
+                .iter()
+                .flatten()
+                .take(10)
+                .map(|container| container.label.as_str())
+                .collect::<Vec<_>>()
+        );
+        let clusters = clusters_for(result, tokenizations);
+        let mut counts = std::collections::HashMap::new();
+        for cluster in &clusters {
+            *counts.entry(cluster.label.clone()).or_insert(0usize) += 1;
+        }
+        eprintln!(
+            "TABLE LABELS clusters={} counts={counts:?}",
+            clusters.len()
+        );
+        for cluster in clusters.iter().take(12) {
+            eprintln!(
+                "  CL {} {:?}",
+                cluster.label,
+                crate::bodyassembly::spaced_text(cluster)
+                    .chars()
+                    .take(40)
+                    .collect::<String>()
+            );
+        }
+    }
 
     for cluster in clusters_for(result, tokenizations) {
         let tokens = cluster.concat_tokens();
@@ -103,6 +136,14 @@ pub fn table_extraction_result(tokenizations: &[LayoutToken], result: &str) -> V
             _ => {}
         }
         previous_label = Some(cluster.label.clone());
+    }
+    if std::env::var_os("GROBID_TRACE_TABLE_LABELS").is_some() {
+        eprintln!(
+            "TABLE RESULT content_tokens={} content_chars={} tables={}",
+            table.content_tokens.len(),
+            table.figure.content.len(),
+            tables.len() + 1
+        );
     }
     tables.push(table);
     tables

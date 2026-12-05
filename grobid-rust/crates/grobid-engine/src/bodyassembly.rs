@@ -6,7 +6,11 @@ use grobid_core::layout::LayoutToken;
 #[derive(Clone, Debug)]
 pub enum Inline {
     Text(String),
-    Bibr(String),
+    Bibr {
+        text: String,
+        superscript: bool,
+    },
+    Superscript(String),
     Figure(String),
     Table(String),
     Equation(String),
@@ -24,11 +28,12 @@ impl Paragraph {
         for inline in &self.inlines {
             match inline {
                 Inline::Text(value)
-                | Inline::Bibr(value)
+                | Inline::Superscript(value)
                 | Inline::Figure(value)
                 | Inline::Table(value)
                 | Inline::Equation(value)
                 | Inline::Footnote(value) => text.push_str(value),
+                Inline::Bibr { text: value, .. } => text.push_str(value),
             }
         }
         text
@@ -86,7 +91,15 @@ pub fn spaced_text(cluster: &crate::tokenization::TaggingTokenCluster) -> String
 }
 
 /// `LayoutTokensUtil.dehyphenize(List<LayoutToken>)`.
-fn dehyphenize_tokens<'a>(tokens: &[&'a LayoutToken]) -> Vec<&'a LayoutToken> {
+fn ends_sentence(text: &str) -> bool {
+    text.trim_end()
+        .chars()
+        .last()
+        .map(|ch| matches!(ch, '.' | '!' | '?' | ':' | ';' | ')' | ']' | '"' | '\''))
+        .unwrap_or(true)
+}
+
+pub(crate) fn dehyphenize_tokens<'a>(tokens: &[&'a LayoutToken]) -> Vec<&'a LayoutToken> {
     let mut output: Vec<&LayoutToken> = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
@@ -191,6 +204,40 @@ fn cluster_text(cluster: &crate::tokenization::TaggingTokenCluster) -> String {
     spaced_text(cluster)
 }
 
+/// Append a text run that was interrupted by a marker. `normalize_space` trims
+/// both ends, but Java keeps a boundary space when the raw run starts/ends with
+/// one (the ALTO parser emits a space after every `String`). Losing it glues
+/// punctuation to superscript markers, e.g. `[g(1)(τ)]`.
+fn push_text_run(
+    paragraph: &mut Option<Paragraph>,
+    run: &str,
+    keep_leading: bool,
+    keep_trailing: bool,
+) -> bool {
+    if run.is_empty() {
+        return false;
+    }
+    let leading = keep_leading && run.starts_with(|ch: char| ch.is_whitespace());
+    let trailing = keep_trailing && run.ends_with(|ch: char| ch.is_whitespace());
+    let normalized = grobid_core::unicode::normalize_space(run);
+    if normalized.is_empty() && !leading && !trailing {
+        return false;
+    }
+    let inlines = &mut paragraph
+        .get_or_insert_with(Paragraph::default)
+        .inlines;
+    if leading {
+        inlines.push(Inline::Text(" ".to_string()));
+    }
+    if !normalized.is_empty() {
+        inlines.push(Inline::Text(normalized));
+    }
+    if trailing {
+        inlines.push(Inline::Text(" ".to_string()));
+    }
+    true
+}
+
 /// Assemble the body tree. `labelled` is the fulltext model stream and `tokens`
 /// its layout tokens.
 pub fn assemble(
@@ -289,8 +336,9 @@ pub fn assemble_with_notes(
         match label {
             "<section>" | "<subsection>" | "<subsubsection>" => {
                 // Java's `toTEITextPiece` opens a new sibling `<div>` for every
-                // section cluster; it does not nest subsection divs.
-                flush(&mut roots, &mut paragraph, &mut paragraph_owner, false);
+                // section cluster; it does not nest subsection divs.  The open
+                // paragraph is not closed here: a sentence resumed after a
+                // figure can still belong to the previous div.
                 let raw_head = cluster_text(cluster);
                 let (number, head) = section_number(&raw_head);
                 roots.push(Section {
@@ -305,6 +353,21 @@ pub fn assemble_with_notes(
                 path.push(roots.len() - 1);
             }
             "<paragraph>" => {
+                let paragraph_text = cluster_text(cluster);
+                let figure_caption = last_label == "<figure>"
+                    && paragraph_text
+                        .trim_start()
+                        .strip_prefix("Figure ")
+                        .and_then(|rest| rest.split_once('.'))
+                        .map(|(number, _)| {
+                            !number.is_empty()
+                                && number.chars().all(|ch| ch.is_ascii_digit())
+                        })
+                        .unwrap_or(false);
+                if figure_caption {
+                    last_label = label;
+                    continue;
+                }
                 let marker = matches!(
                     last_label,
                     "<citation_marker>"
@@ -315,9 +378,42 @@ pub fn assemble_with_notes(
                         | "<figure>"
                         | "<table>"
                 );
-                if paragraph_owner.as_deref() != Some(path.as_slice())
-                    || paragraph.is_none()
-                    || !marker
+                let paragraph_incomplete = paragraph
+                    .as_ref()
+                    .map(|value| !ends_sentence(&value.text()))
+                    .unwrap_or(false);
+                let continuation_punctuation = paragraph_text
+                    .trim_start()
+                    .starts_with([')', ']', ',', ';', ':']);
+                let starts_lowercase = paragraph_text
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .map(char::is_lowercase)
+                    .unwrap_or(false);
+                let ends_with_citation = paragraph
+                    .as_ref()
+                    .map(|value| {
+                        let text = value.text();
+                        let text = text.trim_end();
+                        text.ends_with(']')
+                            && text.rfind('[').map(|start| {
+                                text[start + 1..text.len() - 1].chars().all(|ch| {
+                                    ch.is_ascii_digit() || ch == ',' || ch == '-' || ch == ' '
+                                })
+                            }).unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                let continue_open = marker
+                    && paragraph.is_some()
+                    && (crate::tei::java_compat()
+                        || paragraph_incomplete
+                        || continuation_punctuation
+                        || (starts_lowercase && ends_with_citation));
+                if !continue_open
+                    && (paragraph_owner.as_deref() != Some(path.as_slice())
+                        || paragraph.is_none()
+                        || !marker)
                 {
                     flush(&mut roots, &mut paragraph, &mut paragraph_owner, false);
                     paragraph = Some(Paragraph::default());
@@ -334,6 +430,8 @@ pub fn assemble_with_notes(
                     let cluster_page = tokens.last().map(|token| token.page).unwrap_or(-1);
                     let mut segment = String::new();
                     let mut had_note = false;
+                    let mut had_marker = false;
+                    let mut pushed_text = false;
                     for token in &tokens {
                         if token.superscript {
                             if let Some(identifier) = note_ids.get(token.text.trim()) {
@@ -342,35 +440,45 @@ pub fn assemble_with_notes(
                                     .map(|page| *page == cluster_page)
                                     .unwrap_or(false);
                                 if same_page && note_ids_used.insert(identifier.clone()) {
-                                    let normalized =
-                                        grobid_core::unicode::normalize_space(&segment);
-                                    if !normalized.is_empty() {
-                                        paragraph
-                                            .get_or_insert_with(Paragraph::default)
-                                            .inlines
-                                            .push(Inline::Text(normalized));
-                                    }
+                                    pushed_text |= push_text_run(
+                                        &mut paragraph,
+                                        &segment,
+                                        had_marker,
+                                        true,
+                                    );
                                     segment = String::new();
                                     paragraph
                                         .get_or_insert_with(Paragraph::default)
                                         .inlines
                                         .push(Inline::Footnote(identifier.clone()));
                                     had_note = true;
+                                    had_marker = true;
                                     continue;
                                 }
+                            }
+                            let marker = token.text.trim();
+                            if !marker.is_empty()
+                                && marker.chars().all(|ch| ch.is_ascii_digit())
+                            {
+                                pushed_text |= push_text_run(
+                                    &mut paragraph,
+                                    &segment,
+                                    had_marker,
+                                    true,
+                                );
+                                segment = String::new();
+                                paragraph
+                                    .get_or_insert_with(Paragraph::default)
+                                    .inlines
+                                    .push(Inline::Superscript(marker.to_string()));
+                                had_marker = true;
+                                continue;
                             }
                         }
                         segment.push_str(&token.text);
                     }
-                    let segment = grobid_core::unicode::normalize_space(&segment);
-                    if !segment.is_empty() {
-                        paragraph
-                            .get_or_insert_with(Paragraph::default)
-                            .inlines
-                            .push(Inline::Text(segment));
-                    } else if had_note {
-                        // nothing left after the note marker
-                    } else {
+                    pushed_text |= push_text_run(&mut paragraph, &segment, had_marker, false);
+                    if !pushed_text && !had_note {
                         paragraph
                             .get_or_insert_with(Paragraph::default)
                             .inlines
@@ -387,7 +495,13 @@ pub fn assemble_with_notes(
                     .as_mut()
                     .unwrap()
                     .inlines
-                    .push(Inline::Bibr(token_text(cluster)));
+                    .push(Inline::Bibr {
+                        text: token_text(cluster),
+                        superscript: cluster
+                            .concat_tokens()
+                            .iter()
+                            .any(|token| token.superscript),
+                    });
             }
             "<figure_marker>" => {
                 paragraph
@@ -434,10 +548,18 @@ pub fn assemble_with_notes(
                         }
                     }
                     if let Some((index, equation)) = found {
-                        flush(&mut roots, &mut paragraph, &mut paragraph_owner, false);
+                        let equation_after_paragraph = paragraph.is_some();
+                        if equation_after_paragraph {
+                            // Java appends the formula element to the current div
+                            // without closing the open paragraph, so the formula
+                            // is serialized after that paragraph.
+                        } else {
+                            flush(&mut roots, &mut paragraph, &mut paragraph_owner, false);
+                        }
                         equation_index = index;
                         let section = open_section(&mut roots, &path);
-                        let position = section.paragraphs.len();
+                        let position = section.paragraphs.len()
+                            + usize::from(equation_after_paragraph);
                         section.equations.push((position, equation));
                     }
                 }

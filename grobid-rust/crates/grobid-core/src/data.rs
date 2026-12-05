@@ -580,6 +580,48 @@ impl BiblioItem {
         self.volume_block = Some(volume.split_whitespace().collect::<Vec<_>>().join(" "));
     }
 
+    /// `BiblioItem.postProcessVolumeBlock`: keep the leading number as volume
+    /// and, when a second number sequence follows, use the middle part as issue.
+    pub fn post_process_volume_block(&mut self) {
+        let Some(volume) = self.volume_block.clone() else {
+            return;
+        };
+        if volume.is_empty() {
+            return;
+        }
+        let chars: Vec<char> = volume.chars().collect();
+        let mut p = 0usize;
+        while p < chars.len() && !chars[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == chars.len() {
+            return;
+        }
+        let mut i = p;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == chars.len() {
+            self.volume_block = Some(chars[p..].iter().collect());
+            return;
+        }
+        let res_volume: String = chars[p..i].iter().collect();
+        let mut k = i;
+        while k < chars.len() && !chars[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k == chars.len() {
+            self.volume_block = Some(res_volume);
+            return;
+        }
+        let mut j = k + 1;
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        self.issue = Some(chars[i..j].iter().collect());
+        self.volume_block = Some(res_volume);
+    }
+
     /// `BiblioItem.cleanTitles`.
     pub fn clean_titles(&mut self) {
         if let Some(title) = self.title.take() {
@@ -621,6 +663,30 @@ impl BiblioItem {
                     .filter(|c| *c != ' ')
                     .collect(),
             );
+            self.pubnum = None;
+        }
+
+        let Some(pubnum) = self.pubnum.clone() else { return };
+        if self.isbn13.is_none() && pubnum.to_lowercase().contains("isbn") {
+            let cleaned = pubnum
+                .replace("isbn", "")
+                .replace("ISBN", "");
+            let cleaned = crate::unicode::clean_field(&cleaned, true).unwrap_or_default();
+            let len = cleaned.chars().count();
+            if len == 10 {
+                self.isbn10 = Some(cleaned);
+            } else if len == 13 {
+                self.isbn13 = Some(cleaned);
+            }
+            self.pubnum = None;
+            return;
+        }
+        if self.issn.is_none() && pubnum.to_lowercase().contains("issn") {
+            let cleaned = pubnum
+                .replace("issn", "")
+                .replace("ISSN", "");
+            let cleaned = crate::unicode::clean_field(&cleaned, true).unwrap_or_default();
+            self.issn = Some(cleaned);
             self.pubnum = None;
         }
     }

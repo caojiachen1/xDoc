@@ -198,13 +198,6 @@ pub fn get_document_full_text_tokens(
 
 /// `Document.postProcessTables`
 pub fn post_process_tables(tables: &mut [Table]) {
-    let distance = |a: &BoundingBox, b: &BoundingBox| -> f64 {
-        let ax = a.x + a.width / 2.0;
-        let ay = a.y + a.height / 2.0;
-        let bx = b.x + b.width / 2.0;
-        let by = b.y + b.height / 2.0;
-        ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
-    };
     for table in tables {
         if !table.first_check() {
             continue;
@@ -218,7 +211,7 @@ pub fn post_process_tables(tables: &mut [Table]) {
                 description.push(token.clone());
                 continue;
             }
-            if distance(&bbox, &current) > 200.0 {
+            if bbox.distance_to(&current) > 200.0 {
                 rejected = true;
                 break;
             }
@@ -239,7 +232,7 @@ pub fn post_process_tables(tables: &mut [Table]) {
                 content.push(token.clone());
                 continue;
             }
-            if distance(&bbox, &current) > 200.0 {
+            if bbox.distance_to(&current) > 200.0 {
                 break;
             }
             current = current.bound_box(&bbox);
@@ -284,7 +277,11 @@ pub fn process_figures(
 /// `Document.assignGraphicObjectsToFigures` — the part that re-derives the
 /// caption token span from the figure blocks. It runs even when the ALTO has
 /// no images, and Java uses it before checking `isCompleteForTEI`.
-pub fn assign_graphic_objects_to_figures(doc: &Document, figures: &mut [Figure]) {
+pub fn assign_graphic_objects_to_figures(
+    doc: &Document,
+    figures: &mut [Figure],
+) -> Vec<Vec<Vec<LayoutToken>>> {
+    let mut differences = Vec::new();
     let block_box = |block: &grobid_core::layout::Block| -> BoundingBox {
         block.bounding_box.clone().unwrap_or_else(|| {
             let mut box_ = BoundingBox::from_layout_token(&block.tokens[0]);
@@ -294,13 +291,7 @@ pub fn assign_graphic_objects_to_figures(doc: &Document, figures: &mut [Figure])
             box_
         })
     };
-    let box_distance = |a: &BoundingBox, b: &BoundingBox| -> f64 {
-        let ax = a.x + a.width / 2.0;
-        let ay = a.y + a.height / 2.0;
-        let bx = b.x + b.width / 2.0;
-        let by = b.y + b.height / 2.0;
-        ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
-    };
+    let box_distance = |a: &BoundingBox, b: &BoundingBox| -> f64 { a.distance_to(b) };
 
     for figure in figures.iter_mut() {
         let mut result: Vec<LayoutToken> = Vec::new();
@@ -322,20 +313,46 @@ pub fn assign_graphic_objects_to_figures(doc: &Document, figures: &mut [Figure])
                 result.extend(block.tokens.iter().cloned());
                 let mut prev_box = block_box(block);
                 index += 1;
+                let mut after_gap = false;
                 while index < ptrs.len() {
                     let Some(next) = doc.blocks.get(ptrs[index] as usize) else {
                         index += 1;
                         continue;
                     };
                     let next_box = block_box(next);
-                    if box_distance(&prev_box, &next_box) < 15.0 {
+                    if !after_gap && box_distance(&prev_box, &next_box) < 15.0 {
                         result.extend(next.tokens.iter().cloned());
                         prev_box = next_box;
                         index += 1;
                     } else {
-                        discarded.push(next.tokens.clone());
+                        // Java trims the overrunning block to the suffix that is already
+                        // present at the end of the figure layout tokens.
+                        let figure_text =
+                            Document::normalize_tokens_text(&figure.layout_tokens).to_lowercase();
+                        let block_text =
+                            Document::normalize_tokens_text(&next.tokens).to_lowercase();
+                        let mut trimmed = next.tokens.clone();
+                        if !figure_text.contains(&block_text) {
+                            let mut size = next.tokens.len();
+                            while size > 0
+                                && !figure_text.ends_with(
+                                    &Document::normalize_tokens_text(&next.tokens[..size])
+                                        .to_lowercase(),
+                                )
+                            {
+                                size -= 1;
+                            }
+                            trimmed = next.tokens[..size].to_vec();
+                        }
+                        after_gap = true;
+                        if discarded.is_empty() {
+                            discarded.push(Vec::new());
+                        }
+                        discarded
+                            .last_mut()
+                            .expect("discarded piece")
+                            .extend(trimmed);
                         index += 1;
-                        break;
                     }
                 }
                 break;
@@ -362,9 +379,13 @@ pub fn assign_graphic_objects_to_figures(doc: &Document, figures: &mut [Figure])
             figure.caption = Document::normalize_tokens_text(&result);
             figure.caption_layout_tokens = result.clone();
             figure.layout_tokens = result;
+            if !discarded.is_empty() {
+                differences.push(discarded.clone());
+            }
             figure.discarded_pieces_tokens.extend(discarded);
         }
     }
+    differences
 }
 
 /// `FullTextParser.processTables` without `Document.postProcessTables`, which
@@ -383,6 +404,18 @@ pub fn process_tables(
         }
         let cluster_tokens = cluster.concat_tokens();
         let labels = model.label(&cluster.feature_block());
+        if std::env::var_os("GROBID_TRACE_TABLE_LABELS").is_some() {
+            eprintln!(
+                "TABLE CLUSTER tokens={} feature_rows={} labels={}",
+                cluster_tokens.len(),
+                cluster.feature_block().lines().count(),
+                labels.lines().count()
+            );
+            eprintln!(
+                "TABLE LABEL HEAD {:?}",
+                labels.lines().take(20).collect::<Vec<_>>()
+            );
+        }
         for mut table in table_extraction_result(&cluster_tokens, &labels) {
             table.figure.block_ptrs = block_ptrs(&table.figure.layout_tokens);
             if let Some(token) = first_content_token(&table.figure.layout_tokens) {

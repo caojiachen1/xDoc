@@ -1183,12 +1183,19 @@ public class JavaOracle {
                             org.grobid.core.engines.label.SegmentationLabels.BODY);
             org.grobid.core.engines.EngineParsers parsers =
                     new org.grobid.core.engines.EngineParsers();
+            java.util.List<org.grobid.core.data.BibDataSet> refs =
+                    parsers.getCitationParser().processingReferenceSection(
+                            doc, parsers.getReferenceSegmenterParser(), 0);
+            doc.setBibDataSets(refs);
             org.grobid.core.engines.FullTextParser fullTextParser =
                     new org.grobid.core.engines.FullTextParser(parsers);
             org.apache.commons.lang3.tuple.Pair<String,
                     org.grobid.core.layout.LayoutTokenization> featSeg =
                     org.grobid.core.engines.FullTextParser.getBodyTextFeatured(doc, body);
             String labelled = fullTextParser.label(featSeg.getLeft());
+            java.nio.file.Files.write(
+                    new File(outPath + ".features").toPath(),
+                    featSeg.getLeft().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             java.nio.file.Files.write(
                     new File(outPath).toPath(),
                     labelled.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -1434,6 +1441,10 @@ public class JavaOracle {
             java.nio.file.Files.write(new File(outPath + ".labels").toPath(),
                     (org.grobid.core.engines.TracingFullTextParser.LAST == null ? ""
                             : org.grobid.core.engines.TracingFullTextParser.LAST)
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.write(new File(outPath + ".labels_all").toPath(),
+                    String.join("\n=====CALL=====\n",
+                            org.grobid.core.engines.TracingFullTextParser.ALL)
                             .getBytes(java.nio.charset.StandardCharsets.UTF_8));
             java.nio.file.Files.write(new File(outPath + ".shorts").toPath(),
                     String.join("\n=====\n",

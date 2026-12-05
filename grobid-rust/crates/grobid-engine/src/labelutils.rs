@@ -196,7 +196,13 @@ fn revert_tokens(
         if tokens.is_empty() {
             continue;
         }
-        let candidates = find_candidate_index(tokens, &lines, item_label, !discarded);
+        let mut candidates = find_candidate_index(tokens, &lines, item_label, !discarded);
+        if candidates.is_empty() && !discarded {
+            // Our CRF occasionally drops the `I-` prefix at a table/caption
+            // boundary; fall back to a non-strict lookup so the bad item can
+            // still be reverted to paragraphs.
+            candidates = find_candidate_index(tokens, &lines, item_label, false);
+        }
         if candidates.is_empty() {
             continue;
         }

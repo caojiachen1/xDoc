@@ -12,6 +12,49 @@ use grobid_core::Lexicon;
 use grobid_engine::section_header_featured;
 use serde_json::{json, Value};
 
+fn reference_first_author_surname(
+    item: &grobid_core::data::BiblioItem,
+) -> Option<String> {
+    if let Some(surname) = item.first_author_surname.as_deref() {
+        let surname = surname.trim();
+        if !surname.is_empty() {
+            return Some(surname.to_string());
+        }
+    }
+    if let Some(person) = item.full_authors.as_deref().and_then(|authors| authors.first()) {
+        if let Some(surname) = person.last_name.as_deref() {
+            let surname = surname.trim();
+            if !surname.is_empty() {
+                return Some(surname.to_string());
+            }
+        }
+    }
+    let authors = item.authors.as_deref()?.trim();
+    let first = authors.split([',', ';']).next()?.trim();
+    let surname = first.split_whitespace().last()?.trim();
+    (!surname.is_empty()).then(|| surname.to_string())
+}
+
+/// Extract a `2007a`-style year suffix from a raw reference string. Author-year
+/// keys must keep it: entries 2007a/2007b/2007c are different papers.
+fn reference_year_suffix(text: &str) -> Option<char> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index + 4 < chars.len() {
+        let candidate: String = chars[index..index + 4].iter().collect();
+        let before_ok = index == 0 || !chars[index - 1].is_ascii_digit();
+        if before_ok
+            && (candidate.starts_with("19") || candidate.starts_with("20"))
+            && candidate.chars().all(|ch| ch.is_ascii_digit())
+            && chars[index + 4].is_ascii_alphabetic()
+        {
+            return Some(chars[index + 4].to_ascii_lowercase());
+        }
+        index += 1;
+    }
+    None
+}
+
 fn infer_reference_callout_type(labels: &[String]) -> String {
     let mut numbered = 0usize;
     let mut author = 0usize;
@@ -84,6 +127,7 @@ fn main() -> ExitCode {
         "processshort" => cmd_processshort(&args[1..]),
         "references" | "process-references" => cmd_references(&args[1..]),
         "models" => cmd_models(&args[1..]),
+        "modellabel" => cmd_modellabel(&args[1..]),
         "sax" => cmd_sax(&args[1..]),
         "textutils" => cmd_textutils(&args[1..]),
         "date" => cmd_date(&args[1..]),
@@ -511,6 +555,10 @@ fn zone_fundings(
 fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let comparator = arg(args, "--compare").is_some();
+    let java_compat = args.iter().any(|value| value == "--java-compat")
+        || (comparator && !args.iter().any(|value| value == "--corrected"));
+    grobid_engine::tei::set_java_compat(java_compat);
 
     let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
@@ -576,6 +624,8 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
     // Parsed before body features because Java builds the reference marker
     // matcher from the extracted reference labels before labelling the body.
     let mut reference_items: Vec<grobid_core::data::BiblioItem> = Vec::new();
+    let mut reference_ordinals: Vec<usize> = Vec::new();
+    let mut reference_texts: Vec<String> = Vec::new();
     let mut reference_labels: Vec<String> = Vec::new();
     if !reference_pieces.is_empty() {
         let reference_features =
@@ -621,6 +671,7 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
             }
             reference_labels = pairs.iter().map(|(label, _)| label.clone()).collect();
             let texts: Vec<String> = pairs.drain(..).map(|(_, text)| text).collect();
+            reference_texts = texts.clone();
             if !texts.is_empty() {
                 let citation_model = grobid_crf::CrfModel::load(Path::new(&format!(
                     "{grobid_home}\\models\\citation\\model.wapiti"
@@ -634,27 +685,31 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
                     dates: &date_model,
                     lexicon: &lexicon,
                 };
-                reference_items = grobid_engine::citation::processing_string_multiple(&texts, &context)
-                    .into_iter()
-                    .flatten()
-                    .filter(|item| {
-                        item.title.is_some()
-                            || item.authors.is_some()
-                            || item.book_title.is_some()
-                            || item.journal.is_some()
-                            || item.pubnum.is_some()
-                            || item.publication_date.is_some()
-                            || item.doi.is_some()
-                            || item.arxiv_id.is_some()
-                            || item.page_range.is_some()
-                            || item.volume_block.is_some()
-                            || item.publisher.is_some()
-                            || item
-                                .full_authors
-                                .as_ref()
-                                .is_some_and(|authors| !authors.is_empty())
-                    })
-                    .collect();
+                let parsed = grobid_engine::citation::processing_string_multiple(&texts, &context);
+                for (ordinal, item) in parsed.into_iter().enumerate() {
+                    let Some(item) = item else {
+                        continue;
+                    };
+                    if item.title.is_some()
+                        || item.authors.is_some()
+                        || item.book_title.is_some()
+                        || item.journal.is_some()
+                        || item.pubnum.is_some()
+                        || item.publication_date.is_some()
+                        || item.doi.is_some()
+                        || item.arxiv_id.is_some()
+                        || item.page_range.is_some()
+                        || item.volume_block.is_some()
+                        || item.publisher.is_some()
+                        || item
+                            .full_authors
+                            .as_ref()
+                            .is_some_and(|authors| !authors.is_empty())
+                    {
+                        reference_items.push(item);
+                        reference_ordinals.push(ordinal);
+                    }
+                }
             }
         }
     }
@@ -671,6 +726,18 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
         if !cleaned.is_empty() {
             known_labels.insert(cleaned);
         }
+    }
+    // Java's `ReferenceMarkerMatcher.isKnownFirstAuthor` seeds callout features
+    // with the exact first-author surname of every extracted reference.
+    for item in &reference_items {
+        if let Some(surname) = reference_first_author_surname(item) {
+            known_labels.insert(surname);
+        }
+    }
+    if std::env::var_os("GROBID_TRACE_KNOWNLABELS").is_some() {
+        let mut labels: Vec<&String> = known_labels.iter().collect();
+        labels.sort();
+        eprintln!("known_labels={labels:?}");
     }
 
     let bib_ref_callout_type = infer_reference_callout_type(&reference_labels);
@@ -689,6 +756,9 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
             body_features.lines().count(),
             body_features.len()
         );
+    }
+    if std::env::var_os("GROBID_DUMP_BODY_FEATURES").is_some() {
+        std::fs::write("oracle/work/body.features", &body_features).ok();
     }
     let fulltext_model = grobid_crf::CrfModel::load(Path::new(&format!(
         "{grobid_home}\\models\\fulltext\\model.wapiti"
@@ -763,12 +833,36 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
         "{grobid_home}\\models\\figure\\model.wapiti"
     )))?;
     let mut figures = grobid_engine::cascade::process_figures(&body_labelled, &body_tokens, &figure_model, 0);
-    grobid_engine::cascade::assign_graphic_objects_to_figures(&doc, &mut figures);
+    let discarded_by_figure =
+        grobid_engine::cascade::assign_graphic_objects_to_figures(&doc, &mut figures);
+    for discarded in discarded_by_figure {
+        if discarded.iter().any(|piece| !piece.is_empty()) {
+            body_labelled = grobid_engine::labelutils::revert_discarded_tokens_in_main_results(
+                &discarded,
+                &body_labelled,
+                "<figure>",
+            );
+        }
+    }
     let bad_figures: Vec<grobid_core::data::Figure> = figures
         .iter()
         .filter(|figure| !figure.is_complete_for_tei())
         .cloned()
         .collect();
+    if std::env::var_os("GROBID_TRACE_BADFIG").is_some() {
+        for figure in &figures {
+            eprintln!(
+                "FIG id={:?} complete={} tokens={} text={:?}",
+                figure.id,
+                figure.is_complete_for_tei(),
+                figure.layout_tokens.len(),
+                grobid_core::layout::Document::normalize_tokens_text(&figure.layout_tokens)
+                    .chars()
+                    .take(40)
+                    .collect::<String>()
+            );
+        }
+    }
     body_labelled = grobid_engine::labelutils::revert_results_for_bad_items(
         &bad_figures,
         &body_labelled,
@@ -888,6 +982,12 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
         .collect();
 
     let marker_types = grobid_engine::cascade::post_process_callout(&body_labelled, &body_tokens);
+    let citation_policy = match marker_types[0] {
+        grobid_engine::callout::MarkerType::SuperscriptNumber => Some(true),
+        grobid_engine::callout::MarkerType::Unknown => None,
+        _ => Some(false),
+    };
+    grobid_engine::tei::set_superscript_citations(citation_policy);
     if std::env::var_os("GROBID_TRACE_CALLOUT").is_some() {
         eprintln!(
             "marker types: {:?} {:?} {:?} {:?}",
@@ -990,21 +1090,24 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
             reference_targets.insert(format!("formula:{label}"), id);
         }
     }
-    for figure in figures.iter().filter(|figure| figure.is_complete_for_tei()) {
+    for (figure_index, figure) in figures
+        .iter()
+        .filter(|figure| figure.is_complete_for_tei())
+        .enumerate()
+    {
         let label = figure.label.trim();
         if label.is_empty() {
             continue;
         }
-        if let Some(id) = figure.id.as_deref().and_then(|id| id.parse::<usize>().ok()) {
-            reference_targets.insert(format!("figure:{label}"), id);
-        }
+        reference_targets.insert(format!("figure:{label}"), figure_index);
     }
-    for (index, item) in reference_items.iter_mut().enumerate() {
-        item.ordinal = Some(index as i32);
+    for (item_index, item) in reference_items.iter_mut().enumerate() {
+        let original = reference_ordinals[item_index];
+        item.ordinal = Some(item_index as i32);
         if std::env::var_os("GROBID_TRACE_REFS").is_some() {
             eprintln!(
-                "ref {index} label={:?} title={:?} book={:?} journal={:?} pubnum={:?} arXiv={:?} pages={:?}",
-                reference_labels.get(index),
+                "ref {item_index} original={original} label={:?} title={:?} book={:?} journal={:?} pubnum={:?} arXiv={:?} pages={:?}",
+                reference_labels.get(original),
                 item.title,
                 item.book_title,
                 item.journal,
@@ -1014,7 +1117,7 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
             );
             if std::env::var_os("GROBID_TRACE_REF_FIELDS").is_some() {
                 eprintln!(
-                    "  location={:?} publisher_place={:?} event={:?} town={:?} country={:?} note={:?} first_author={:?} date={:?}",
+                    "  location={:?} publisher_place={:?} event={:?} town={:?} country={:?} note={:?} first_author={:?} date={:?} issue={:?} volume_block={:?} web={:?}",
                     item.location,
                     item.publisher_place,
                     item.event,
@@ -1022,24 +1125,44 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
                     item.country,
                     item.note,
                     item.first_author_surname,
-                    item.publication_date
+                    item.publication_date,
+                    item.issue,
+                    item.volume_block,
+                    item.web
+                );
+                eprintln!(
+                    "  editors={:?} full_editors={:?}",
+                    item.editors,
+                    item.full_editors
                 );
             }
         }
-        if let Some(raw) = reference_labels.get(index) {
-            let digits: String = raw
-                .trim()
+        if let Some(raw) = reference_labels.get(original) {
+            let raw_trimmed = raw.trim();
+            let label_has_suffix = raw_trimmed.starts_with('[')
+                && raw_trimmed
+                    .find(']')
+                    .map(|close| !raw_trimmed[close + 1..].trim().is_empty())
+                    .unwrap_or(false);
+            let digits: String = raw_trimmed
                 .trim_start_matches(['[', '('])
                 .chars()
                 .take_while(|ch| ch.is_ascii_digit())
                 .collect();
-            if !digits.is_empty() {
-                reference_targets.entry(digits).or_insert(index);
+            if !digits.is_empty()
+                && !(grobid_engine::tei::java_compat() && label_has_suffix)
+            {
+                reference_targets.entry(digits.clone()).or_insert(item_index);
+                if raw.trim_start().starts_with('(') {
+                    reference_targets
+                        .entry(format!("paren:{digits}"))
+                        .or_insert(item_index);
+                }
             }
         }
     }
 
-    for (index, item) in reference_items.iter().enumerate() {
+    for (item_index, item) in reference_items.iter().enumerate() {
         let Some(date) = item.publication_date.as_deref() else {
             continue;
         };
@@ -1047,6 +1170,14 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
         if year.len() != 4 {
             continue;
         }
+        let other = reference_ordinals.get(item_index).copied();
+        let suffix = other
+            .and_then(|original| reference_texts.get(original))
+            .and_then(|text| reference_year_suffix(text));
+        let key_year = match suffix {
+            Some(suffix) => format!("{year}{suffix}"),
+            None => year.clone(),
+        };
         let mut surnames: Vec<String> = Vec::new();
         if let Some(authors) = item.full_authors.as_deref() {
             for person in authors {
@@ -1078,8 +1209,8 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
                 continue;
             }
             reference_targets.insert(
-                format!("author:{}|{}", trimmed.to_lowercase(), year),
-                index,
+                format!("author:{}|{}", trimmed.to_lowercase(), key_year),
+                item_index,
             );
         }
     }
@@ -1133,7 +1264,7 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
             back_prefix.push_str("\n</div>\n");
         }
     }
-    if biblio.fundings.iter().any(|f| f.is_non_empty_funding()) {
+    if !biblio.fundings.is_empty() {
         back_prefix.push_str("<listOrg type=\"funding\">\n");
         for funding in biblio.fundings.iter_mut() {
             if funding.is_non_empty_funding() {
@@ -2677,7 +2808,20 @@ fn cmd_sax(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_models(args: &[String]) -> Result<(), String> {    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+fn cmd_modellabel(args: &[String]) -> Result<(), String> {
+    let features_path = arg(args, "--features").ok_or("--features is required")?;
+    let model_path = arg(args, "--model").ok_or("--model is required")?;
+    let out_path = arg(args, "--out").ok_or("--out is required")?;
+    let features =
+        std::fs::read_to_string(features_path).map_err(|e| format!("{features_path}: {e}"))?;
+    let model = grobid_crf::CrfModel::load(Path::new(model_path))?;
+    let labelled = model.label(&features);
+    std::fs::write(out_path, labelled).map_err(|e| format!("{out_path}: {e}"))?;
+    Ok(())
+}
+
+fn cmd_models(args: &[String]) -> Result<(), String> {
+    let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
     let models_dir = PathBuf::from(grobid_home).join("models");
     let mut models = Vec::new();
     collect_models(&models_dir, &mut models)?;

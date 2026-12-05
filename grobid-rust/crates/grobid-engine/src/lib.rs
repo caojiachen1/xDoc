@@ -28,6 +28,7 @@ pub mod process;
 pub mod references;
 pub mod segmentation;
 pub mod structure;
+pub mod table;
 pub mod tei;
 pub mod tokenization;
 pub mod vectors;

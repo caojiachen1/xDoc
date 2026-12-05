@@ -45,7 +45,9 @@ fn tokens_of(cluster: &crate::tokenization::TaggingTokenCluster) -> Vec<LayoutTo
 }
 
 fn content_of(tokens: &[LayoutToken]) -> String {
-    let text: String = tokens.iter().map(|token| token.text.as_str()).collect();
+    let refs: Vec<&LayoutToken> = tokens.iter().collect();
+    let dehyphenized = crate::bodyassembly::dehyphenize_tokens(&refs);
+    let text: String = dehyphenized.iter().map(|token| token.text.as_str()).collect();
     normalize_space(&text.replace('\n', " "))
 }
 
@@ -298,20 +300,22 @@ pub fn result_extraction_layout_tokens(result: &str, tokens: &[LayoutToken]) -> 
                 None => cluster_content,
             });
         } else if label == JOURNAL {
+            let content = cluster_content;
             if biblio.journal.is_none() {
-                biblio.journal = Some(normalize_space(&cluster_content));
+                biblio.journal = Some(normalize_space(&content));
             } else if biblio.journal.as_deref().unwrap_or("").chars().count()
-                >= cluster_content.chars().count()
+                >= content.chars().count()
             {
-                biblio.set_note_or_concatenate_if_not_empty(&cluster_content);
+                biblio.set_note_or_concatenate_if_not_empty(&content);
             } else {
                 let previous = biblio.journal.take().unwrap_or_default();
                 biblio.set_note_or_concatenate_if_not_empty(&previous);
-                biblio.journal = Some(normalize_space(&cluster_content));
+                biblio.journal = Some(normalize_space(&content));
             }
         } else if label == VOLUME {
             if biblio.volume_block.is_none() {
                 biblio.set_volume_block(&cluster_content);
+                biblio.post_process_volume_block();
             }
         } else if label == ISSUE {
             if biblio.issue.is_none() {

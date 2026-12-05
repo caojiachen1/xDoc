@@ -1,8 +1,44 @@
 //! `org.grobid.core.document.TEIFormatter` — header and body serialization.
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
 use grobid_core::data::{Affiliation, BiblioItem, Date, Person};
 use grobid_core::layout::Document;
 use grobid_core::unicode::html_encode;
+
+/// When set, serializer quirks of the Java 0.9.1 oracle are reproduced
+/// byte-for-byte. The default profile fixes those quirks instead.
+static JAVA_COMPAT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_java_compat(enabled: bool) {
+    JAVA_COMPAT.store(enabled, Ordering::Relaxed);
+}
+
+pub fn java_compat() -> bool {
+    JAVA_COMPAT.load(Ordering::Relaxed)
+}
+
+/// Whether the document's dominant citation marker is a superscript number.
+/// Java uses this to reject marker clusters of the other shape; without it a
+/// superscript `13` in a `[13]`-style paper becomes a spurious citation.
+/// `0` = no dominant type (no constraint), `1` = superscript, `2` = other.
+static SUPERSCRIPT_CITATIONS: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_superscript_citations(enabled: Option<bool>) {
+    SUPERSCRIPT_CITATIONS.store(match enabled {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    }, Ordering::Relaxed);
+}
+
+fn superscript_policy() -> Option<bool> {
+    match SUPERSCRIPT_CITATIONS.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
 
 pub const SCHEMA_XSD_LOCATION: &str =
     "https://raw.githubusercontent.com/kermitt2/grobid/master/grobid-home/schemas/xsd/Grobid.xsd";
@@ -340,11 +376,32 @@ fn country_code(country: &str) -> Option<&'static str> {
     })
 }
 
-fn xml_text(input: &str) -> String {
+pub(crate) fn xml_text(input: &str) -> String {
     input
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+fn dehyphenize_line_break(value: &str) -> String {
+    let mut out = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '-' && chars.peek() == Some(&' ') {
+            chars.next();
+            if let Some(next) = chars.next() {
+                if next.is_ascii_digit() {
+                    out.push('-');
+                    out.push(next);
+                } else {
+                    out.extend(next.to_lowercase());
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn person_xml(person: &Person) -> Option<String> {
@@ -369,7 +426,10 @@ fn person_xml(person: &Person) -> Option<String> {
         ));
     }
     if let Some(last) = person.last_name.as_deref().filter(|s| !s.is_empty()) {
-        out.push_str(&format!("<surname>{}</surname>", xml_text(last)));
+        out.push_str(&format!(
+            "<surname>{}</surname>",
+            xml_text(&dehyphenize_line_break(last))
+        ));
     }
     if let Some(suffix) = person.suffix.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!("<genName>{}</genName>", xml_text(suffix)));
@@ -881,8 +941,10 @@ fn emit_text_bibr(
     text: &str,
     counter: &mut usize,
     targets: &std::collections::HashMap<String, usize>,
+    suppress_leading_bracket: bool,
 ) {
     let mut rest = text;
+    let mut suppress_leading_bracket = suppress_leading_bracket;
     while let Some(start) = rest.find('[') {
         let Some(end_rel) = rest[start..].find(']') else {
             out.push_str(&xml_text(rest));
@@ -890,6 +952,17 @@ fn emit_text_bibr(
         };
         let end = start + end_rel + 1;
         let marker = &rest[start..end];
+        if suppress_leading_bracket && start == 0 {
+            suppress_leading_bracket = false;
+            let inner = marker.trim_start_matches('[').trim_end_matches(']');
+            if !inner.is_empty()
+                && inner.chars().all(|ch| ch.is_ascii_digit() || ch == ',' || ch == '-')
+            {
+                out.push_str(&xml_text(marker));
+                rest = &rest[end..];
+                continue;
+            }
+        }
         emit_text_authors(out, &rest[..start], counter, targets);
         // Java's reference marker matcher treats a run such as `[11] [13]` as one
         // marker.  No single bibliography entry matches the whole run, so the
@@ -1063,13 +1136,9 @@ fn count_years(text: &str) -> usize {
     count
 }
 
-fn find_author_target(
-    text: &str,
-    targets: &std::collections::HashMap<String, usize>,
-) -> Option<usize> {
-    let lower = text.to_lowercase();
+fn year_tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
     let mut years: Vec<String> = Vec::new();
-    let chars: Vec<char> = lower.chars().collect();
     let mut index = 0usize;
     while index + 4 <= chars.len() {
         let candidate: String = chars[index..index + 4].iter().collect();
@@ -1080,16 +1149,43 @@ fn find_author_target(
             && (candidate.starts_with("19") || candidate.starts_with("20"))
             && candidate.chars().all(|ch| ch.is_ascii_digit())
         {
-            years.push(candidate);
-            index += 4;
+            // `2007a` / `2007b` are distinct bibliography keys; folding them
+            // into `2007` makes two different papers share a target.
+            let suffix = chars
+                .get(index + 4)
+                .filter(|ch| ch.is_ascii_alphabetic())
+                .map(|ch| ch.to_ascii_lowercase());
+            let mut token = candidate;
+            if let Some(suffix) = suffix {
+                token.push(suffix);
+                index += 5;
+            } else {
+                index += 4;
+            }
+            years.push(token);
         } else {
             index += 1;
         }
     }
+    years
+}
+
+fn find_author_target(
+    text: &str,
+    targets: &std::collections::HashMap<String, usize>,
+) -> Option<usize> {
+    let lower = text.to_lowercase();
+    let years = year_tokens(&lower);
     if years.len() != 1 {
         return None;
     }
     let year = &years[0];
+    // Java's author-year matcher only knows a bare four-digit year. A suffixed
+    // marker (`2007a`) is ambiguous there, so the oracle leaves it unresolved;
+    // the corrected profile keeps the suffix and resolves the right entry.
+    if java_compat() && year.chars().any(|ch| ch.is_ascii_alphabetic()) {
+        return None;
+    }
     let stop_words = [
         "the", "this", "that", "these", "those", "see", "figure", "fig", "table", "equation",
         "section", "in", "we", "however", "for", "on", "and", "of", "a", "an", "by", "with",
@@ -1130,6 +1226,33 @@ fn find_author_target(
     }
 }
 
+fn relaxed_figure_target(
+    prefix: &str,
+    raw: &str,
+    targets: &std::collections::HashMap<String, usize>,
+) -> Option<usize> {
+    if !java_compat() {
+        return None;
+    }
+    let needle = raw.to_lowercase();
+    let mut best: Option<usize> = None;
+    let key_prefix = format!("{prefix}:");
+    for (key, target) in targets {
+        let Some(label) = key.strip_prefix(&key_prefix) else {
+            continue;
+        };
+        if label.is_empty() {
+            continue;
+        }
+        if needle.contains(&label.to_lowercase())
+            && best.map_or(true, |current| *target > current)
+        {
+            best = Some(*target);
+        }
+    }
+    best
+}
+
 fn emit_bibr(
     out: &mut String,
     text: &str,
@@ -1138,6 +1261,51 @@ fn emit_bibr(
     keep_unsolved_callout: bool,
 ) {
     let trimmed = text.trim();
+    if java_compat()
+        && trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && trimmed.contains(", ")
+    {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() > 1
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+        {
+            let first_display = format!("[{},", parts[0]);
+            match targets.get(parts[0]) {
+                Some(target) => out.push_str(&format!(
+                    "<ref type=\"bibr\" target=\"#b{target}\">{}</ref>",
+                    xml_text(&first_display)
+                )),
+                None => out.push_str(&format!(
+                    "<ref type=\"bibr\">{}</ref>",
+                    xml_text(&first_display)
+                )),
+            }
+            *counter += 1;
+            for (index, number) in parts.iter().enumerate().skip(1) {
+                let display = if index + 1 == parts.len() {
+                    format!("{number}]")
+                } else {
+                    format!("{number},")
+                };
+                match targets.get(*number) {
+                    Some(target) => out.push_str(&format!(
+                        "<ref type=\"bibr\" target=\"#b{target}\">{}</ref>",
+                        xml_text(&display)
+                    )),
+                    None => out.push_str(&format!(
+                        "<ref type=\"bibr\">{}</ref>",
+                        xml_text(&display)
+                    )),
+                }
+                *counter += 1;
+            }
+            return;
+        }
+    }
     // `[11] [13]`: several adjacent markers form one unsolved marker in Java.
     let mut cursor = 0usize;
     let mut groups = 0usize;
@@ -1212,7 +1380,11 @@ fn emit_bibr(
         let inner = &trimmed[1..trimmed.len() - 1];
         if let Some((numbers, _)) = parse_marker_numbers(inner) {
             for number in &numbers {
-                match targets.get(number).copied() {
+                match targets
+                    .get(&format!("paren:{number}"))
+                    .or_else(|| targets.get(number))
+                    .copied()
+                {
                     Some(target) => out.push_str(&format!(
                         "<ref type=\"bibr\" target=\"#b{}\">({number})</ref>",
                         target
@@ -1243,6 +1415,38 @@ fn emit_bibr(
             if let Some((numbers, ranged)) = parse_marker_numbers(inner) {
                 if numbers.iter().any(|number| !targets.contains_key(number)) {
                     if numbers.len() > 1 {
+                        if !java_compat() && !ranged && inner.contains(',') {
+                            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                            if parts.len() > 1
+                                && parts.iter().all(|part| {
+                                    !part.is_empty()
+                                        && part.chars().all(|ch| ch.is_ascii_digit())
+                                })
+                            {
+                                for (index, number) in parts.iter().enumerate() {
+                                    let display = if index == 0 {
+                                        format!("[{number},")
+                                    } else if index + 1 == parts.len() {
+                                        format!("{number}]")
+                                    } else {
+                                        format!("{number},")
+                                    };
+                                    match targets.get(*number) {
+                                        Some(target) => out.push_str(&format!(
+                                            "<ref type=\"bibr\" target=\"#b{target}\">{}</ref>",
+                                            xml_text(&display)
+                                        )),
+                                        None => out.push_str(&format!(
+                                            "<ref type=\"bibr\">{}</ref>",
+                                            xml_text(&display)
+                                        )),
+                                    }
+                                    *counter += 1;
+                                }
+                                rest = &rest[end..];
+                                continue;
+                            }
+                        }
                         out.push_str(&xml_text(marker));
                     } else {
                         out.push_str(&format!(
@@ -1283,10 +1487,16 @@ fn emit_bibr(
                     target,
                     xml_text(marker)
                 )),
-                None => out.push_str(&format!(
-                    "<ref type=\"bibr\">{}</ref>",
-                    xml_text(marker)
-                )),
+                None => {
+                    if java_compat() {
+                        out.push_str(&xml_text(marker));
+                    } else {
+                        out.push_str(&format!(
+                            "<ref type=\"bibr\">{}</ref>",
+                            xml_text(marker)
+                        ));
+                    }
+                }
             }
             *counter += 1;
             rest = &rest[end..];
@@ -1294,19 +1504,57 @@ fn emit_bibr(
             break;
         }
     }
+    if !trimmed.is_empty() && trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+        if let Some(target) = targets.get(trimmed).copied() {
+            out.push_str(&format!(
+                "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                target,
+                xml_text(trimmed)
+            ));
+        } else {
+            out.push_str(&format!(
+                "<ref type=\"bibr\">{}</ref>",
+                xml_text(trimmed)
+            ));
+        }
+        *counter += 1;
+        return;
+    }
     if !rest.trim().is_empty() {
         let trimmed_rest = rest.trim();
         if let Some((left, right)) = split_and_year_pair(trimmed_rest) {
-            out.push_str(&format!(
-                "<ref type=\"bibr\">{}</ref><ref type=\"bibr\">{}</ref>",
-                html_encode(left),
-                html_encode(right)
-            ));
-            *counter += 2;
+            for part in [left, right] {
+                let display = part.trim_end();
+                match find_author_target(display, targets) {
+                    Some(target) => out.push_str(&format!(
+                        "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                        target,
+                        html_encode(display)
+                    )),
+                    None => out.push_str(&format!(
+                        "<ref type=\"bibr\">{}</ref>",
+                        html_encode(display)
+                    )),
+                }
+                *counter += 1;
+            }
         } else if let Some(target) = find_author_target(trimmed_rest, targets) {
             out.push_str(&format!(
                 "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
                 target,
+                html_encode(trimmed_rest)
+            ));
+            *counter += 1;
+        } else if java_compat()
+            && keep_unsolved_callout
+            && year_tokens(trimmed_rest)
+                .iter()
+                .any(|year| year.chars().any(|ch| ch.is_ascii_alphabetic()))
+        {
+            // The oracle cannot resolve `2007a`; it still keeps the whole
+            // marker (even when a semicolon split it) unresolved.
+            out.push_str(&format!(
+                "<ref type=\"bibr\">{}</ref>",
                 html_encode(trimmed_rest)
             ));
             *counter += 1;
@@ -1324,6 +1572,18 @@ fn emit_bibr(
             if end < trimmed_rest.len() {
                 out.push_str(&xml_text(&trimmed_rest[end..]));
             }
+            *counter += 1;
+        } else if java_compat()
+            && keep_unsolved_callout
+            && trimmed_rest.starts_with(|ch: char| ch.is_ascii_digit())
+            && trimmed_rest.contains(" (")
+            && trimmed_rest.ends_with(')')
+        {
+            // Unresolved page-range/year callout such as `379-385 (1987)`.
+            out.push_str(&format!(
+                "<ref type=\"bibr\">{}</ref>",
+                xml_text(trimmed_rest)
+            ));
             *counter += 1;
         } else if keep_unsolved_callout
             && (trimmed_rest.starts_with('(') || trimmed_rest.starts_with('['))
@@ -1347,7 +1607,8 @@ fn write_section(
     targets: &std::collections::HashMap<String, usize>,
     figure_count: usize,
     keep_unsolved_callout: bool,
-) {    if top {
+) {
+    if top {
         out.push_str("<div xmlns=\"http://www.tei-c.org/ns/1.0\">");
     } else {
         out.push_str("<div>");
@@ -1390,7 +1651,7 @@ fn write_section(
         let mut index = 0usize;
         while index < paragraph.inlines.len() {
             let inline = &paragraph.inlines[index];
-            if let crate::bodyassembly::Inline::Bibr(text) = inline {
+            if let crate::bodyassembly::Inline::Bibr { text, superscript } = inline {
                 // Adjacent citation markers are a single unsolved marker in
                 // Java, e.g. `[11] [13]` becomes one `<ref>` without a target.
                 let mut combined = text.trim().to_string();
@@ -1405,24 +1666,32 @@ fn write_section(
                     if !space.chars().all(|ch| ch.is_whitespace()) {
                         break;
                     }
-                    let Some(crate::bodyassembly::Inline::Bibr(next)) =
-                        paragraph.inlines.get(cursor + 1)
+                    let Some(crate::bodyassembly::Inline::Bibr {
+                        text: next,
+                        superscript: next_superscript,
+                    }) = paragraph.inlines.get(cursor + 1)
                     else {
                         break;
                     };
+                    if next_superscript != superscript {
+                        break;
+                    }
                     combined.push_str(space);
                     combined.push_str(next.trim());
                     groups += 1;
                     cursor += 2;
                 }
                 if groups > 1 {
-                    if !out.ends_with(' ') {
+                    if !out.ends_with(' ') && !out.ends_with("<p>") {
                         out.push(' ');
                     }
                     out.push_str(&format!(
                         "<ref type=\"bibr\">{}</ref>",
                         xml_text(&combined)
                     ));
+                    if text.ends_with(|ch: char| ch.is_whitespace()) && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
                     index = cursor;
                     continue;
                 }
@@ -1438,36 +1707,141 @@ fn write_section(
                     {
                         out.push(' ');
                     }
-                    emit_text_bibr(out, text, ref_counter, targets);
+                    let previous_bibr = {
+                        let mut cursor = index;
+                        let mut found = false;
+                        while cursor > 0 {
+                            cursor -= 1;
+                            match &paragraph.inlines[cursor] {
+                                crate::bodyassembly::Inline::Text(value)
+                                    if value.chars().all(|ch| ch.is_whitespace()) => {}
+                                crate::bodyassembly::Inline::Bibr { .. } => {
+                                    found = true;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        found
+                    };
+                    emit_text_bibr(out, text, ref_counter, targets, java_compat() && previous_bibr);
                 }
-                crate::bodyassembly::Inline::Bibr(text) => {
-                    emit_bibr(
-                        out,
-                        text,
-                        ref_counter,
-                        targets,
-                        keep_unsolved_callout,
-                    );
+                crate::bodyassembly::Inline::Bibr { text, superscript } => {
+                    if std::env::var_os("GROBID_TRACE_BIBR").is_some() {
+                        eprintln!("BIBR {text:?} superscript={superscript} policy={:?}", superscript_policy());
+                    }
+                    let previous_bibr = {
+                        let mut cursor = index;
+                        let mut found = false;
+                        while cursor > 0 {
+                            cursor -= 1;
+                            match &paragraph.inlines[cursor] {
+                                crate::bodyassembly::Inline::Text(value)
+                                    if value.chars().all(|ch| ch.is_whitespace()) => {}
+                                crate::bodyassembly::Inline::Bibr { .. } => {
+                                    found = true;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        found
+                    };
+                    if java_compat()
+                        && previous_bibr
+                        && text.trim().starts_with('[')
+                        && text.trim().ends_with(']')
+                    {
+                        out.push_str(&xml_text(text.trim()));
+                        *ref_counter += 1;
+                        index += 1;
+                        continue;
+                    }
+                    // Java always prefixes a marker cluster with a space and
+                    // keeps the cluster's trailing space.
+                    if !out.ends_with(' ') && !out.ends_with("<p>") {
+                        out.push(' ');
+                    }
+                    let accepted = superscript_policy()
+                        .map(|policy| policy == *superscript)
+                        .unwrap_or(true);
+                    if accepted {
+                        emit_bibr(
+                            out,
+                            text,
+                            ref_counter,
+                            targets,
+                            keep_unsolved_callout,
+                        );
+                    } else {
+                        out.push_str(&xml_text(text.trim()));
+                    }
+                    if text.ends_with(|ch: char| ch.is_whitespace()) && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                }
+                crate::bodyassembly::Inline::Superscript(text) => {
+                    let accepted = superscript_policy() != Some(false);
+                    if accepted {
+                        if let Some(target) = targets.get(text.trim()).copied() {
+                            out.push_str(&format!(
+                                "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                                target,
+                                xml_text(text)
+                            ));
+                        } else {
+                            out.push_str(&xml_text(text));
+                        }
+                    } else {
+                        out.push_str(&xml_text(text));
+                    }
                 }
                 crate::bodyassembly::Inline::Figure(text) => {
                     if !out.ends_with(' ') {
                         out.push(' ');
                     }
-                    let number = numeric_marker(text);
-                    let target = number
-                        .as_deref()
-                        .and_then(|value| targets.get(&format!("figure:{value}")).copied());
-                    if let Some(target) = target {
-                        out.push_str(&format!(
-                            "<ref type=\"figure\" target=\"#fig_{}\">{}</ref>",
-                            target,
-                            html_encode(text)
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            "<ref type=\"figure\">{}</ref>",
-                            html_encode(text)
-                        ));
+                    let mut parts: Vec<String> = Vec::new();
+                    static FIGURE_SEPARATOR: std::sync::OnceLock<regex::Regex> =
+                        std::sync::OnceLock::new();
+                    let separator = FIGURE_SEPARATOR
+                        .get_or_init(|| regex::Regex::new(r"(and|&|,)").unwrap());
+                    let mut last = 0usize;
+                    for found in separator.find_iter(text) {
+                        if found.start() > last {
+                            parts.push(text[last..found.start()].to_string());
+                        }
+                        parts.push(found.as_str().to_string());
+                        last = found.end();
+                    }
+                    if last < text.len() {
+                        parts.push(text[last..].to_string());
+                    }
+                    for part in parts {
+                        let raw = part.trim();
+                        if raw.is_empty() {
+                            continue;
+                        }
+                        if raw == "and" || raw == "&" || raw == "," {
+                            out.push_str(raw);
+                            continue;
+                        }
+                        let number = numeric_marker(raw);
+                        let target = number
+                            .as_deref()
+                            .and_then(|value| targets.get(&format!("figure:{value}")).copied())
+                            .or_else(|| relaxed_figure_target("figure", raw, targets));
+                        if let Some(target) = target {
+                            out.push_str(&format!(
+                                "<ref type=\"figure\" target=\"#fig_{}\">{}</ref>",
+                                target,
+                                html_encode(raw)
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "<ref type=\"figure\">{}</ref>",
+                                html_encode(raw)
+                            ));
+                        }
                     }
                     let _ = figure_count;
                 }
@@ -1547,6 +1921,92 @@ fn write_section(
     out.push_str("</div>");
 }
 
+/// `BiblioItem.toTEI` editor block: parsed persons when available, otherwise
+/// the raw editor string split on `;`.
+fn write_editors(out: &mut String, item: &BiblioItem) {
+    if let Some(editors) = item.full_editors.as_deref().filter(|value| !value.is_empty()) {
+        let malformed = editors.iter().any(|editor| {
+            let names = [
+                editor.first_name.as_deref(),
+                editor.middle_name.as_deref(),
+                editor.last_name.as_deref(),
+            ];
+            names.iter().flatten().any(|name| {
+                name.chars().any(|ch| ch.is_ascii_digit())
+                    || name.trim_matches(|ch: char| !ch.is_alphanumeric()).is_empty()
+            }) || names.iter().all(|name| name.is_none())
+        });
+        let spaced_initials = item.editors.as_deref().is_some_and(|raw| {
+            let parts: Vec<&str> = raw.split_whitespace().collect();
+            parts.len() == 3
+                && parts[..2].iter().all(|part| {
+                    part.len() == 2
+                        && part.ends_with('.')
+                        && part.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+                })
+                && parts[2].chars().all(|ch| ch.is_alphabetic())
+        });
+        if java_compat() && spaced_initials {
+            if let Some(raw) = item.editors.as_deref().filter(|raw| !raw.trim().is_empty()) {
+                out.push_str(&format!(
+                    "\t\t\t\t\t<editor>{}</editor>\n",
+                    html_encode(raw.trim())
+                ));
+                return;
+            }
+        }
+        if malformed {
+            if let Some(raw) = item.editors.as_deref().filter(|raw| !raw.trim().is_empty()) {
+                out.push_str(&format!(
+                    "\t\t\t\t\t<editor>{}</editor>\n",
+                    html_encode(raw.trim())
+                ));
+                return;
+            }
+        }
+        for editor in editors {
+            let Some(person) = person_xml(editor) else {
+                continue;
+            };
+            // A single hyphenated surname is often parsed as a forename. Java's
+            // editor rendering keeps the raw token as `<surname>`.
+            let single_raw = if editors.len() == 1 {
+                item.editors.as_deref().and_then(|raw| {
+                    let mut cleaned = raw.trim().to_string();
+                    for suffix in [" et al.", " et al", ", et al.", ", et al"] {
+                        if let Some(stripped) = cleaned.strip_suffix(suffix) {
+                            cleaned = stripped.trim().to_string();
+                        }
+                    }
+                    cleaned = cleaned.replace("- ", "-");
+                    (!cleaned.is_empty() && !cleaned.contains([' ', ',', ';']))
+                        .then_some(cleaned)
+                })
+            } else {
+                None
+            };
+            out.push_str("\t\t\t\t\t<editor>\n");
+            if let Some(raw) = single_raw {
+                out.push_str("\t\t\t\t\t\t<persName><surname>");
+                out.push_str(&xml_text(&raw));
+                out.push_str("</surname></persName>\n");
+            } else {
+                out.push_str("\t\t\t\t\t\t");
+                out.push_str(&person.replace(" xmlns=\"http://www.tei-c.org/ns/1.0\"", ""));
+                out.push('\n');
+            }
+            out.push_str("\t\t\t\t\t</editor>\n");
+        }
+    } else if let Some(editors) = item.editors.as_deref().filter(|value| !value.trim().is_empty()) {
+        for editor in editors.split(';') {
+            out.push_str(&format!(
+                "\t\t\t\t\t<editor>{}</editor>\n",
+                html_encode(editor.trim())
+            ));
+        }
+    }
+}
+
 fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
     // `BiblioItem.toTEI(int, int, GrobidAnalysisConfig)` for the fields the
     // 0.9.1 citation parser fills in.
@@ -1569,7 +2029,7 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
         if let Some(title) = item.title.as_deref() {
             out.push_str(&format!(
                 "\t\t\t\t\t<title level=\"a\" type=\"main\">{}</title>\n",
-                html_encode(title)
+                html_encode(&dehyphenize_line_break(title))
             ));
         } else if item.book_title.is_none() {
             out.push_str("\t\t\t\t\t<title/>\n");
@@ -1577,7 +2037,7 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
     } else if let Some(title) = item.title.as_deref() {
         out.push_str(&format!(
             "\t\t\t\t\t<title level=\"m\" type=\"main\">{}</title>\n",
-            html_encode(title)
+            html_encode(&dehyphenize_line_break(title))
         ));
     } else if item.book_title.is_none() {
         out.push_str("\t\t\t\t\t<title/>\n");
@@ -1588,6 +2048,23 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
             out.push_str(&person);
         }
         out.push_str("</author>\n");
+    }
+    if let Some(collaboration) = item
+        .collaboration
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        out.push_str(&format!(
+            "\t\t\t\t\t<author><orgName type=\"collaboration\">{}</orgName></author>\n",
+            html_encode(collaboration)
+        ));
+    }
+    if let Some(web) = item.web.as_deref().filter(|value| !value.trim().is_empty()) {
+        out.push_str(&format!(
+            "\t\t\t\t\t<ptr target=\"{}\" />\n",
+            html_encode(&grobid_core::unicode::normalize_space(web).replace(' ', ""))
+        ));
     }
     if let Some(doi) = item.doi.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!(
@@ -1632,6 +2109,7 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
             html_encode(series)
         ));
     }
+    write_editors(out, item);
     if item.book_title.is_some() {
         let mut meet_loc = false;
         if let Some(event) = item.event.as_deref().filter(|value| !value.is_empty()) {
@@ -1661,6 +2139,32 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
                 "proceedings of",
                 "In Proceedings of the",
                 "In: Proceeding of",
+                "In Proceedings, ",
+                "In Proceedings of",
+                "In Proceeding of",
+                "in Proceeding of",
+                "in Proceeding",
+                "In Proceeding",
+                "Proceedings",
+                "proceedings",
+                "In Proc",
+                "in Proc",
+                "In Proc.",
+                "in Proc.",
+                "In proc.",
+                "in proc",
+                "in proc.",
+                "In proc",
+                "Proc",
+                "proc",
+                "Proc.",
+                "proc.",
+                "Acte de la",
+                "Acte de",
+                "Acte",
+                "acte de la",
+                "acte de",
+                "acte",
             ] {
                 if meeting.starts_with(prefix) {
                     meeting = meeting.replace(prefix, "").trim().to_string();
@@ -1754,10 +2258,12 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
         }
         let mut issue_xml = String::new();
         if let Some(issue) = item.issue.as_deref() {
-            issue_xml = format!(
-                "\t\t\t\t\t\t<biblScope unit=\"issue\">{}</biblScope>\n",
-                html_encode(issue)
-            );
+            if !java_compat() || item.book_title.is_none() {
+                issue_xml = format!(
+                    "\t\t\t\t\t\t<biblScope unit=\"issue\">{}</biblScope>\n",
+                    html_encode(issue)
+                );
+            }
         }
         let mut page_xml = String::new();
         if let Some(pages) = item.page_range.as_deref() {
@@ -1796,7 +2302,7 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
             out.push_str(&issue_xml);
             out.push_str(&page_xml);
             out.push_str(&place_xml);
-        } else if item.journal.is_some() {
+        } else if item.journal.is_some() || item.serie_title.is_some() {
             out.push_str(&volume_xml);
             out.push_str(&issue_xml);
             out.push_str(&page_xml);
@@ -1815,7 +2321,21 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
     } else {
         out.push_str("\t\t\t\t\t<imprint/>\n");
     }
+    if let Some(institution) = item.institution.as_deref().filter(|value| !value.is_empty()) {
+        out.push_str("\t\t\t\t\t<respStmt>\n");
+        out.push_str(&format!(
+            "\t\t\t\t\t\t<orgName>{}</orgName>\n",
+            html_encode(&dehyphenize_line_break(institution))
+        ));
+        out.push_str("\t\t\t\t\t</respStmt>\n");
+    }
     out.push_str("\t\t\t\t</monogr>\n");
+    if let Some(book_type) = item.book_type.as_deref().filter(|value| !value.trim().is_empty()) {
+        out.push_str(&format!(
+            "\t\t\t\t<note type=\"report_type\">{}</note>\n",
+            html_encode(&dehyphenize_line_break(book_type))
+        ));
+    }
     if let Some(note) = item.note.as_deref().filter(|note| !note.trim().is_empty()) {
         out.push_str(&format!("\t\t\t\t<note>{}</note>\n", html_encode(note)));
     }
@@ -1846,7 +2366,14 @@ pub fn render_section(
 }
 
 pub fn render_figure(figure: &grobid_core::data::Figure) -> Option<String> {
-    figure_to_tei(figure)
+    figure_to_tei(figure, figure.id.as_deref().unwrap_or("0"))
+}
+
+pub fn render_figure_with_id(
+    figure: &grobid_core::data::Figure,
+    id: &str,
+) -> Option<String> {
+    figure_to_tei(figure, id)
 }
 
 pub fn to_tei_references(items: &[BiblioItem]) -> String {
@@ -1912,17 +2439,21 @@ pub fn to_tei_body_full(
             true,
         );
     }
-    for figure in figures {
-        if let Some(figure) = figure_to_tei(figure) {
+    let mut figure_index = 0usize;
+    for figure in figures.iter().filter(|figure| figure.is_complete_for_tei()) {
+        if let Some(figure) = figure_to_tei(figure, &figure_index.to_string()) {
             out.push_str(&figure);
             out.push('\n');
         }
+        figure_index += 1;
     }
-    for table in tables {
-        if let Some(table) = table_to_tei(table) {
+    let mut table_index = 0usize;
+    for table in tables.iter().filter(|table| table.is_complete_for_tei()) {
+        if let Some(table) = table_to_tei(table, &table_index.to_string()) {
             out.push_str(&table);
             out.push('\n');
         }
+        table_index += 1;
     }
     while out.ends_with('\n') {
         out.pop();
@@ -1953,11 +2484,10 @@ fn caption_marker(caption: &str) -> String {
     caption.to_string()
 }
 
-fn figure_to_tei(figure: &grobid_core::data::Figure) -> Option<String> {
+fn figure_to_tei(figure: &grobid_core::data::Figure, id: &str) -> Option<String> {
     if !figure.is_complete_for_tei() {
         return None;
     }
-    let id = figure.id.as_deref().unwrap_or("0");
     let mut out = format!(
         "<figure xmlns=\"http://www.tei-c.org/ns/1.0\" xml:id=\"fig_{}\">",
         html_encode(id)
@@ -1996,18 +2526,17 @@ fn figure_to_tei(figure: &grobid_core::data::Figure) -> Option<String> {
         };
         out.push_str(&format!(
             "<figDesc>{}</figDesc>",
-            html_encode(&caption_marker(&caption))
+            xml_text(&caption_marker(&caption))
         ));
     }
     out.push_str("</figure>");
     Some(out)
 }
 
-fn table_to_tei(table: &grobid_core::data::Table) -> Option<String> {
+fn table_to_tei(table: &grobid_core::data::Table, id: &str) -> Option<String> {
     if !table.is_complete_for_tei() {
         return None;
     }
-    let id = table.figure.id.as_deref().unwrap_or("0");
     let mut out = format!(
         "<figure xmlns=\"http://www.tei-c.org/ns/1.0\" type=\"table\" xml:id=\"tab_{}\">",
         html_encode(id)
@@ -2027,10 +2556,10 @@ fn table_to_tei(table: &grobid_core::data::Table) -> Option<String> {
     if !table.figure.caption.trim().is_empty() {
         out.push_str(&format!(
             "<figDesc>{}</figDesc>",
-            html_encode(grobid_core::unicode::normalize_space(&table.figure.caption).trim())
+            xml_text(grobid_core::unicode::normalize_space(&table.figure.caption).trim())
         ));
     }
-    out.push_str("</figure>");
+    out.push_str(&crate::table::to_tei_rows(&table.content_tokens));    out.push_str("</figure>");
     Some(out)
 }
 
