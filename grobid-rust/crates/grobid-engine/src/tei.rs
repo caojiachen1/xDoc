@@ -333,6 +333,9 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
 }
 
 fn country_code(country: &str) -> Option<&'static str> {
+    if let Some(code) = grobid_core::lexicon::lookup_country_code(country) {
+        return Some(code);
+    }
     let country = country.trim().to_lowercase();
     Some(match country.as_str() {
         "australia" => "AU",
@@ -374,6 +377,14 @@ fn country_code(country: &str) -> Option<&'static str> {
         "yemen" => "YE",
         _ => return None,
     })
+}
+
+fn country_xml(country: &str) -> String {
+    let encoded = html_encode(country);
+    match country_code(country) {
+        Some(code) => format!("<country key=\"{code}\">{encoded}</country>"),
+        None => format!("<country>{encoded}</country>"),
+    }
 }
 
 pub(crate) fn xml_text(input: &str) -> String {
@@ -591,17 +602,7 @@ fn write_author_block(out: &mut String, biblio: &BiblioItem, nb_tag: usize) {
                 html_encode(orcid)
             ));
         }
-        let mut seen_affiliations = std::collections::HashSet::new();
         for affiliation in &author.affiliations {
-            let identity = affiliation
-                .affiliation_string
-                .clone()
-                .or_else(|| affiliation.raw_affiliation_string.clone())
-                .or_else(|| affiliation.name.clone())
-                .unwrap_or_else(|| format!("{affiliation:?}"));
-            if !seen_affiliations.insert(identity) {
-                continue;
-            }
             write_affiliation(out, nb_tag + 1, affiliation, affiliation_counter);
             affiliation_counter += 1;
         }
@@ -830,9 +831,33 @@ fn write_ids(out: &mut String, biblio: &BiblioItem) {
         if let Some(value) = field.as_deref().filter(|s| !s.is_empty()) {
             let mut value = value.to_string();
             if kind == "DOI" {
+                let lower = value.to_lowercase();
+                if lower.starts_with("http") {
+                    if let Some(position) = lower.find("org/") {
+                        value = value[position + 4..].trim().to_string();
+                    }
+                } else if let Some(position) = lower.find("doi.org/") {
+                    value = value[position + 8..].trim().to_string();
+                }
                 loop {
                     let lower = value.to_lowercase();
-                    if let Some(stripped) = lower.strip_prefix("doi:") {
+                    let mut stripped_prefix = None;
+                    for prefix in [
+                        "https://doi.org/",
+                        "http://doi.org/",
+                        "https://dx.doi.org/",
+                        "http://dx.doi.org/",
+                        "https://www.doi.org/",
+                        "http://www.doi.org/",
+                    ] {
+                        if lower.starts_with(prefix) {
+                            stripped_prefix = Some(prefix.len());
+                            break;
+                        }
+                    }
+                    if let Some(length) = stripped_prefix {
+                        value = value[length..].trim().to_string();
+                    } else if let Some(stripped) = lower.strip_prefix("doi:") {
                         value = value[value.len() - stripped.len()..].trim().to_string();
                     } else if let Some(stripped) = lower.strip_prefix("doi ") {
                         value = value[value.len() - stripped.len()..].trim().to_string();
@@ -1063,7 +1088,7 @@ fn find_author_span(
     text: &str,
     targets: &std::collections::HashMap<String, usize>,
 ) -> Option<(usize, usize, usize)> {
-    let lower = text.to_lowercase();
+    let lower = text.to_ascii_lowercase();
     let mut best: Option<(usize, usize, usize)> = None;
     for (key, value) in targets {
         let Some(spec) = key.strip_prefix("author:") else {
@@ -1083,7 +1108,10 @@ fn find_author_span(
             };
             let start = search + relative_start;
             let search_from = start + word.len();
-            let window_end = (search_from + 32).min(lower.len());
+            let mut window_end = (search_from + 32).min(lower.len());
+            while window_end > search_from && !lower.is_char_boundary(window_end) {
+                window_end -= 1;
+            }
             if let Some(relative) = lower[search_from..window_end].find(year) {
                 let mut end = search_from + relative + year.len();
                 let preceded_by_paren = start > 0 && text.as_bytes()[start - 1] == b'(';
@@ -1861,12 +1889,21 @@ fn write_section(
                         if !out.ends_with(' ') {
                             out.push(' ');
                         }
-                        // The 0.9.1 marker matcher never resolves table callouts, so
-                        // Java always writes them without a target.
-                        out.push_str(&format!(
-                            "<ref type=\"table\">{}</ref>",
-                            html_encode(text)
-                        ));
+                        let target = numeric_marker(text)
+                            .as_deref()
+                            .and_then(|value| targets.get(&format!("table:{value}")).copied());
+                        if let Some(target) = target {
+                            out.push_str(&format!(
+                                "<ref type=\"table\" target=\"#tab_{}\">{}</ref>",
+                                target,
+                                html_encode(text)
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "<ref type=\"table\">{}</ref>",
+                                html_encode(text)
+                            ));
+                        }
                     }
                 }
                 crate::bodyassembly::Inline::Equation(text) => {
@@ -2121,7 +2158,7 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
                     out.push_str(&format!("<settlement>{}</settlement>", html_encode(town)));
                 }
                 if let Some(country) = item.country.as_deref() {
-                    out.push_str(&format!("<country>{}</country>", html_encode(country)));
+                    out.push_str(&country_xml(country));
                 }
                 if let Some(location) = item.location.as_deref() {
                     if item.town.is_none() && item.country.is_none() {
@@ -2181,10 +2218,7 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
                             ));
                         }
                         if let Some(country) = item.country.as_deref() {
-                            out.push_str(&format!(
-                                "<country>{}</country>",
-                                html_encode(country)
-                            ));
+                            out.push_str(&country_xml(country));
                         }
                         if let Some(location) = item.location.as_deref() {
                             if item.town.is_none() && item.country.is_none() {
@@ -2209,7 +2243,7 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
                 out.push_str(&format!("<settlement>{town}</settlement>"));
             }
             if let Some(country) = item.country.as_deref() {
-                out.push_str(&format!("<country>{country}</country>"));
+                out.push_str(&country_xml(country));
             }
             if let Some(location) = item.location.as_deref() {
                 if item.town.is_none() && item.country.is_none() {

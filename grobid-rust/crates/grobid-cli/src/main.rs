@@ -12,6 +12,11 @@ use grobid_core::Lexicon;
 use grobid_engine::section_header_featured;
 use serde_json::{json, Value};
 
+fn read_text_lossy(path: &str) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn reference_first_author_surname(
     item: &grobid_core::data::BiblioItem,
 ) -> Option<String> {
@@ -433,6 +438,7 @@ fn mark_rendered_urls(rendered: &str) -> String {
             _ => {}
         }
         if !in_tag
+            && rendered.is_char_boundary(index)
             && (rendered[index..].starts_with("http://")
                 || rendered[index..].starts_with("https://")
                 || rendered[index..].starts_with("ftp://"))
@@ -440,11 +446,11 @@ fn mark_rendered_urls(rendered: &str) -> String {
             let start = index;
             let mut end = start;
             while end < bytes.len() {
-                let ch = bytes[end] as char;
+                let ch = rendered[end..].chars().next().unwrap();
                 if ch.is_whitespace() || ch == '<' || ch == '"' {
                     break;
                 }
-                end += 1;
+                end += ch.len_utf8();
             }
             matches.push((start, end));
             index = end;
@@ -455,9 +461,9 @@ fn mark_rendered_urls(rendered: &str) -> String {
     let mut output = rendered.to_string();
     for (mut start, mut end) in matches.into_iter().rev() {
         while end > start {
-            let last = rendered.as_bytes()[end - 1] as char;
+            let last = rendered[..end].chars().next_back().unwrap();
             if ".,;:)]}".contains(last) {
-                end -= 1;
+                end -= last.len_utf8();
             } else {
                 break;
             }
@@ -560,7 +566,7 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
         || (comparator && !args.iter().any(|value| value == "--corrected"));
     grobid_engine::tei::set_java_compat(java_compat);
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     doc.calculate_page_main_areas();
     doc.produce_statistics();
@@ -1099,7 +1105,22 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
         if label.is_empty() {
             continue;
         }
-        reference_targets.insert(format!("figure:{label}"), figure_index);
+        reference_targets
+            .entry(format!("figure:{label}"))
+            .or_insert(figure_index);
+    }
+    for (table_index, table) in tables
+        .iter()
+        .filter(|table| table.is_complete_for_tei())
+        .enumerate()
+    {
+        let label = table.figure.label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        reference_targets
+            .entry(format!("table:{label}"))
+            .or_insert(table_index);
     }
     for (item_index, item) in reference_items.iter_mut().enumerate() {
         let original = reference_ordinals[item_index];
@@ -1389,7 +1410,7 @@ fn cmd_processheader(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     doc.calculate_page_main_areas();
     doc.produce_statistics();
@@ -1493,7 +1514,7 @@ fn cmd_header(args: &[String]) -> Result<(), String> {
     let pieces_path = arg(args, "--pieces").ok_or("--pieces is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
 
     let pieces_json = std::fs::read_to_string(pieces_path).map_err(|e| format!("{pieces_path}: {e}"))?;
@@ -1598,7 +1619,7 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
     let compare_path = arg(args, "--compare").ok_or("--compare is required")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     doc.calculate_page_main_areas();
     doc.produce_statistics();
@@ -1680,7 +1701,7 @@ fn cmd_fulltextlabels(args: &[String]) -> Result<(), String> {
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
     let out_path = arg(args, "--out").ok_or("--out is required")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     doc.calculate_page_main_areas();
     doc.produce_statistics();
@@ -1720,7 +1741,7 @@ fn cmd_processshort(args: &[String]) -> Result<(), String> {
     let start = *values.first().ok_or("missing start")?;
     let end = *values.get(1).ok_or("missing end")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     doc.calculate_page_main_areas();
     doc.produce_statistics();
@@ -1817,7 +1838,7 @@ fn cmd_fulltextcascade(args: &[String]) -> Result<(), String> {
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
     let compare_path = arg(args, "--compare").ok_or("--compare is required")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     doc.calculate_page_main_areas();
     doc.produce_statistics();
@@ -1917,7 +1938,7 @@ fn cmd_fulltext(args: &[String]) -> Result<(), String> {
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
     let compare_path = arg(args, "--compare").ok_or("--compare is required")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     doc.calculate_page_main_areas();
     doc.produce_statistics();
@@ -1999,7 +2020,7 @@ fn cmd_references(args: &[String]) -> Result<(), String> {
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
     let compare_path = arg(args, "--compare").ok_or("--compare is required")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     doc.calculate_page_main_areas();
     doc.produce_statistics();
@@ -2309,7 +2330,7 @@ fn cmd_monographfeatures(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     doc.calculate_page_main_areas();
     doc.produce_statistics();
@@ -2362,7 +2383,7 @@ fn cmd_segmentation(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     // same order as Segmentation.prepareDocument: main areas, then statistics
     doc.calculate_page_main_areas();
@@ -2871,7 +2892,7 @@ fn cmd_zones(args: &[String]) -> Result<(), String> {
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
     let compare_path = arg(args, "--compare").ok_or("--compare is required")?;
 
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;
     doc.calculate_page_main_areas();
     doc.produce_statistics();
@@ -2954,7 +2975,7 @@ const TEXTUTILS_SAMPLES: &[&str] = &[
 
 fn cmd_textutils(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
 
     let mut samples: Vec<String> = doc.tokenizations.iter().map(|t| t.t().to_string()).collect();
@@ -3036,7 +3057,7 @@ fn cmd_textutils(args: &[String]) -> Result<(), String> {
 fn cmd_date(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
 
     let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
@@ -3103,7 +3124,7 @@ fn cmd_date(args: &[String]) -> Result<(), String> {
 fn cmd_datefeatures(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
     let lexicon = Lexicon::load(grobid_home)?;
     let (lines, _) = grobid_engine::date::prepare(&doc.tokenizations);
@@ -3132,7 +3153,7 @@ fn cmd_datefeatures(args: &[String]) -> Result<(), String> {
 fn cmd_datelabels(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
     let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
     let model = grobid_crf::CrfModel::load(&home.model_path("DATE").ok_or("no DATE model")?)?;
@@ -3149,7 +3170,7 @@ fn cmd_datelabels(args: &[String]) -> Result<(), String> {
 fn cmd_author(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
     let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
     let model = grobid_crf::CrfModel::load(&home.model_path("NAMES_HEADER").ok_or("no NAMES_HEADER model")?)?;
@@ -3212,7 +3233,7 @@ fn cmd_author(args: &[String]) -> Result<(), String> {
 fn cmd_affiliation(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
     let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
     let model = grobid_crf::CrfModel::load(
@@ -3306,7 +3327,7 @@ fn cmd_affiliation(args: &[String]) -> Result<(), String> {
 fn cmd_affiliationfeatures(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
     let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
     let model = grobid_crf::CrfModel::load(
@@ -3360,7 +3381,7 @@ fn cmd_affiliationfeatures(args: &[String]) -> Result<(), String> {
 fn cmd_affiliationclusters(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
     let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
     let model = grobid_crf::CrfModel::load(
@@ -3876,7 +3897,7 @@ fn cmd_citationprocess(args: &[String]) -> Result<(), String> {
 fn cmd_namefeatures(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
     let lexicon = Lexicon::load(grobid_home)?;
     let titles = lexicon.token_positions_person_title(&doc.tokenizations);
@@ -3907,7 +3928,7 @@ fn cmd_namefeatures(args: &[String]) -> Result<(), String> {
 fn cmd_nameclusters(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
     let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
     let model = grobid_crf::CrfModel::load(&home.model_path("NAMES_HEADER").ok_or("no NAMES_HEADER model")?)?;
@@ -3949,7 +3970,7 @@ fn cmd_nameclusters(args: &[String]) -> Result<(), String> {
 fn cmd_namelabels(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
-    let alto = std::fs::read_to_string(alto_path).map_err(|e| format!("{alto_path}: {e}"))?;
+    let alto = read_text_lossy(alto_path)?;
     let doc = grobid_alto::parse_alto(&alto)?;
     let home = grobid_core::properties::GrobidProperties::new(grobid_home)?;
     let model = grobid_crf::CrfModel::load(&home.model_path("NAMES_HEADER").ok_or("no NAMES_HEADER model")?)?;

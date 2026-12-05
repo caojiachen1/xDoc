@@ -1434,24 +1434,34 @@ public class JavaOracle {
             if (pdfPath != null) source.setPdfFile(new File(pdfPath));
             org.grobid.core.engines.EngineParsers parsers =
                     new org.grobid.core.engines.EngineParsers();
-            org.grobid.core.engines.TracingFullTextParser parser =
-                    new org.grobid.core.engines.TracingFullTextParser(parsers);
-            Document full = parser.processing(source,
-                    org.grobid.core.engines.config.GrobidAnalysisConfig.defaultInstance());
-            java.nio.file.Files.write(new File(outPath + ".labels").toPath(),
-                    (org.grobid.core.engines.TracingFullTextParser.LAST == null ? ""
-                            : org.grobid.core.engines.TracingFullTextParser.LAST)
-                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            java.nio.file.Files.write(new File(outPath + ".labels_all").toPath(),
-                    String.join("\n=====CALL=====\n",
-                            org.grobid.core.engines.TracingFullTextParser.ALL)
-                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            java.nio.file.Files.write(new File(outPath + ".shorts").toPath(),
-                    String.join("\n=====\n",
-                            org.grobid.core.engines.TracingFullTextParser.SHORT_CALLS)
-                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Document full;
+            if (System.getenv("GROBID_DUMP_JAVA_TRACE") != null) {
+                org.grobid.core.engines.TracingFullTextParser parser =
+                        new org.grobid.core.engines.TracingFullTextParser(parsers);
+                full = parser.processing(source,
+                        org.grobid.core.engines.config.GrobidAnalysisConfig.defaultInstance());
+            } else {
+                org.grobid.core.engines.FullTextParser parser =
+                        new org.grobid.core.engines.FullTextParser(parsers);
+                full = parser.processing(source,
+                        org.grobid.core.engines.config.GrobidAnalysisConfig.defaultInstance());
+            }
+            if (System.getenv("GROBID_DUMP_JAVA_TRACE") != null) {
+                java.nio.file.Files.write(new File(outPath + ".labels").toPath(),
+                        (org.grobid.core.engines.TracingFullTextParser.LAST == null ? ""
+                                : org.grobid.core.engines.TracingFullTextParser.LAST)
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                java.nio.file.Files.write(new File(outPath + ".labels_all").toPath(),
+                        String.join("\n=====CALL=====\n",
+                                org.grobid.core.engines.TracingFullTextParser.ALL)
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                java.nio.file.Files.write(new File(outPath + ".shorts").toPath(),
+                        String.join("\n=====\n",
+                                org.grobid.core.engines.TracingFullTextParser.SHORT_CALLS)
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
             Object matcher = full.getReferenceMarkerMatcher();
-            if (matcher != null) {
+            if (matcher != null && System.getenv("GROBID_DUMP_JAVA_TRACE") != null) {
                 try {
                     java.lang.reflect.Field af = matcher.getClass().getDeclaredField("allLabels");
                     af.setAccessible(true);
@@ -1461,10 +1471,12 @@ public class JavaOracle {
                 } catch (Exception ignored) {
                 }
             }
-            System.err.println("FIGCOUNT " + full.getFigures().size());
-            for (org.grobid.core.data.Figure f : full.getFigures()) {
-                System.err.println("FIG " + f.getHeader() + " | " + f.getCaption()
-                        + " | complete=" + f.isCompleteForTEI());
+            if (System.getenv("GROBID_TRACE_JAVA_FIGS") != null) {
+                System.err.println("FIGCOUNT " + full.getFigures().size());
+                for (org.grobid.core.data.Figure f : full.getFigures()) {
+                    System.err.println("FIG " + f.getHeader() + " | " + f.getCaption()
+                            + " | complete=" + f.isCompleteForTEI());
+                }
             }
             java.nio.file.Files.write(
                     new File(outPath).toPath(),

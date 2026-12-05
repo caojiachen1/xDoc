@@ -557,6 +557,17 @@ pub fn assemble_with_notes(
                             flush(&mut roots, &mut paragraph, &mut paragraph_owner, false);
                         }
                         equation_index = index;
+                        if path.is_empty() {
+                            roots.push(Section {
+                                level: 0,
+                                number: String::new(),
+                                head: String::new(),
+                                paragraphs: Vec::new(),
+                                equations: Vec::new(),
+                                children: Vec::new(),
+                            });
+                            path.push(roots.len() - 1);
+                        }
                         let section = open_section(&mut roots, &path);
                         let position = section.paragraphs.len()
                             + usize::from(equation_after_paragraph);

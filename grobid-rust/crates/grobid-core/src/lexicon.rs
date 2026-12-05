@@ -6,8 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::analyzer;
+
+static COUNTRY_CODES: OnceLock<HashMap<String, String>> = OnceLock::new();
 
 /// `org.grobid.core.utilities.OffsetPosition` — inclusive token index range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +134,9 @@ impl Lexicon {
         let location_matcher = FastMatcher::from_file(&lexicon_dir.join("places/location.txt"), false).ok();
         let city_matcher = FastMatcher::from_file(&lexicon_dir.join("places/cities15000.txt"), false).ok();
         let country_matcher = load_country_matcher(&lexicon_dir.join("countries/CountryCodes.xml"));
+        let _ = COUNTRY_CODES.set(load_country_codes(
+            &lexicon_dir.join("countries/CountryCodes.xml"),
+        ));
         let journal_matcher = FastMatcher::from_file(&lexicon_dir.join("journals/journals.txt"), false).ok();
         let abbrev_journal_matcher =
             FastMatcher::from_file(&lexicon_dir.join("journals/abbrev_journals.txt"), false).ok();
@@ -383,6 +389,45 @@ fn load_country_matcher(path: &Path) -> Option<FastMatcher> {
     } else {
         None
     }
+}
+
+/// ISO alpha-2 lookup built from `CountryCodes.xml`, mirroring
+/// `Lexicon.getCountryCode(String)`.
+pub fn lookup_country_code(country: &str) -> Option<&'static str> {
+    let codes = COUNTRY_CODES.get()?;
+    codes.get(&country.trim().to_lowercase()).map(String::as_str)
+}
+
+fn load_country_codes(path: &Path) -> HashMap<String, String> {
+    let Ok(content) = read_gazetteer(path) else {
+        return HashMap::new();
+    };
+    let Ok(document) = roxmltree::Document::parse(&content) else {
+        return HashMap::new();
+    };
+    let mut codes = HashMap::new();
+    for row in document
+        .descendants()
+        .filter(|node| node.tag_name().name() == "row")
+    {
+        let Some(code) = row
+            .children()
+            .find(|node| node.attribute("role") == Some("a2code"))
+            .and_then(|node| node.text())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        for cell in row.children().filter(|node| {
+            matches!(node.attribute("role"), Some("name") | Some("nameAlt"))
+        }) {
+            if let Some(name) = cell.text().map(str::trim).filter(|value| !value.is_empty()) {
+                codes.insert(name.to_lowercase(), code.to_string());
+            }
+        }
+    }
+    codes
 }
 
 /// Java opens these gazetteers with `InputStreamReader(..., UTF_8)`, whose
