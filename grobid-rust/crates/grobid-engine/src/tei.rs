@@ -18,6 +18,7 @@ pub struct Note {
     pub tokens: Vec<grobid_core::layout::LayoutToken>,
     pub identifier: String,
     pub note_type: String,
+    pub page: i32,
     pub labelled: Option<String>,
     pub rendered: String,
 }
@@ -101,6 +102,7 @@ fn make_notes(
         tokens: body_tokens.clone(),
         identifier,
         note_type: note_type.to_string(),
+        page: body_tokens.first().map(|token| token.page).unwrap_or(-1),
         labelled: None,
         rendered: String::new(),
     });
@@ -887,8 +889,8 @@ fn emit_text_bibr(
             return;
         };
         let end = start + end_rel + 1;
-        out.push_str(&xml_text(&rest[..start]));
         let marker = &rest[start..end];
+        emit_text_authors(out, &rest[..start], counter, targets);
         // Java's reference marker matcher treats a run such as `[11] [13]` as one
         // marker.  No single bibliography entry matches the whole run, so the
         // resulting `<ref>` stays unresolved.
@@ -953,8 +955,26 @@ fn emit_text_bibr(
         }
         rest = &rest[end..];
     }
+    emit_text_authors(out, rest, counter, targets);
+}
+
+fn emit_text_authors(
+    out: &mut String,
+    text: &str,
+    counter: &mut usize,
+    targets: &std::collections::HashMap<String, usize>,
+) {
+    let mut rest = text;
     while let Some((start, end, target)) = find_author_span(rest, targets) {
-        out.push_str(&xml_text(&rest[..start]));
+        let mut start = start;
+        if start > 0 && rest.as_bytes()[start - 1] == b'(' {
+            start -= 1;
+        }
+        let mut prefix = &rest[..start];
+        if prefix.ends_with(" (") && start > 0 {
+            prefix = &rest[..start - 1];
+        }
+        out.push_str(&xml_text(prefix));
         out.push_str(&format!(
             "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
             target,
@@ -983,23 +1003,64 @@ fn find_author_span(
         if word.len() < 3 {
             continue;
         }
-        let Some(start) = lower.find(word) else {
-            continue;
-        };
-        let search_from = start + word.len();
-        let window_end = (search_from + 32).min(lower.len());
-        let Some(relative) = lower[search_from..window_end].find(year) else {
-            continue;
-        };
-        let mut end = search_from + relative + year.len();
-        if text[end..].starts_with(')') {
-            end += 1;
-        }
-        if best.map(|(best_start, _, _)| start < best_start).unwrap_or(true) {
-            best = Some((start, end, *value));
+        let mut search = 0usize;
+        while search < lower.len() {
+            let Some(relative_start) = lower[search..].find(word) else {
+                break;
+            };
+            let start = search + relative_start;
+            let search_from = start + word.len();
+            let window_end = (search_from + 32).min(lower.len());
+            if let Some(relative) = lower[search_from..window_end].find(year) {
+                let mut end = search_from + relative + year.len();
+                let preceded_by_paren = start > 0 && text.as_bytes()[start - 1] == b'(';
+                if !preceded_by_paren && text[end..].starts_with(')') {
+                    end += 1;
+                }
+                if best.map(|(best_start, _, _)| start < best_start).unwrap_or(true) {
+                    best = Some((start, end, *value));
+                }
+                break;
+            }
+            search = start + word.len();
         }
     }
     best
+}
+
+fn split_and_year_pair(text: &str) -> Option<(&str, &str)> {
+    if !text.contains(" and ") || count_years(text) < 2 {
+        return None;
+    }
+    let position = text.rfind(" and ")?;
+    let left = &text[..position + 4];
+    let right = &text[position + 5..];
+    if left.trim().is_empty() || right.trim().is_empty() {
+        return None;
+    }
+    Some((left, right))
+}
+
+fn count_years(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0usize;
+    let mut index = 0usize;
+    while index + 4 <= bytes.len() {
+        let candidate = &text[index..index + 4];
+        let before_ok = index == 0 || !bytes[index - 1].is_ascii_digit();
+        let after_ok = index + 4 == bytes.len() || !bytes[index + 4].is_ascii_digit();
+        if before_ok
+            && after_ok
+            && (candidate.starts_with("19") || candidate.starts_with("20"))
+            && candidate.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            count += 1;
+            index += 4;
+        } else {
+            index += 1;
+        }
+    }
+    count
 }
 
 fn find_author_target(
@@ -1235,7 +1296,14 @@ fn emit_bibr(
     }
     if !rest.trim().is_empty() {
         let trimmed_rest = rest.trim();
-        if let Some(target) = find_author_target(trimmed_rest, targets) {
+        if let Some((left, right)) = split_and_year_pair(trimmed_rest) {
+            out.push_str(&format!(
+                "<ref type=\"bibr\">{}</ref><ref type=\"bibr\">{}</ref>",
+                html_encode(left),
+                html_encode(right)
+            ));
+            *counter += 2;
+        } else if let Some(target) = find_author_target(trimmed_rest, targets) {
             out.push_str(&format!(
                 "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
                 target,

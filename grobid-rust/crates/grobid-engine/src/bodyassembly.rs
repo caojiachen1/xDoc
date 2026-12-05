@@ -203,6 +203,7 @@ pub fn assemble(
         tokens,
         equations,
         &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
     )
 }
 
@@ -211,6 +212,7 @@ pub fn assemble_with_notes(
     tokens: &[LayoutToken],
     equations: &[grobid_core::data::Equation],
     note_ids: &std::collections::HashMap<String, String>,
+    note_pages: &std::collections::HashMap<String, i32>,
 ) -> Vec<Section> {
     let clusters = crate::tokenization::cluster_with_features(labelled, tokens);
     if std::env::var_os("GROBID_TRACE_CLUSTERS").is_some() {
@@ -329,12 +331,17 @@ pub fn assemble_with_notes(
                         .flat_map(|container| container.tokens.iter())
                         .collect();
                     let tokens = dehyphenize_tokens(&tokens);
+                    let cluster_page = tokens.last().map(|token| token.page).unwrap_or(-1);
                     let mut segment = String::new();
                     let mut had_note = false;
                     for token in &tokens {
                         if token.superscript {
                             if let Some(identifier) = note_ids.get(token.text.trim()) {
-                                if note_ids_used.insert(identifier.clone()) {
+                                let same_page = note_pages
+                                    .get(identifier)
+                                    .map(|page| *page == cluster_page)
+                                    .unwrap_or(false);
+                                if same_page && note_ids_used.insert(identifier.clone()) {
                                     let normalized =
                                         grobid_core::unicode::normalize_space(&segment);
                                     if !normalized.is_empty() {

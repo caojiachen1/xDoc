@@ -882,6 +882,10 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
                 .map(|label| (label.clone(), note.identifier.clone()))
         })
         .collect();
+    let note_pages: std::collections::HashMap<String, i32> = notes
+        .iter()
+        .map(|note| (note.identifier.clone(), note.page))
+        .collect();
 
     let marker_types = grobid_engine::cascade::post_process_callout(&body_labelled, &body_tokens);
     if std::env::var_os("GROBID_TRACE_CALLOUT").is_some() {
@@ -896,6 +900,7 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
             &body_tokens,
             &equations,
             &note_ids,
+            &note_pages,
         );
         if marker_types[0] == grobid_engine::callout::MarkerType::SuperscriptNumber {
             let labels_by_id: std::collections::HashMap<&str, &str> = note_ids
