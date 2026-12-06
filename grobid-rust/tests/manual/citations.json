@@ -34,7 +34,8 @@
       "required": [
         "<orgName type=\"full\">National Natural Science Foundation of China</orgName>",
         "Guangdong Basic and Applied Basic Research Foundation",
-        "Shenzhen Science and Technology Program"
+        "Shenzhen Science and Technology Program",
+        "<idno type=\"DOI\">10.1002/adma.75427</idno>"
       ],
       "forbidden": [
         "<orgName type=\"full\">unknown</orgName>"
@@ -58,6 +59,3 @@
     }
   ]
 }
-
-
-

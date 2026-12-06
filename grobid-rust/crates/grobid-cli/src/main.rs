@@ -607,6 +607,91 @@ fn complete_funder_names(fundings: &mut [grobid_core::data::Funding], text: &str
     }
 }
 
+fn squeeze_doi_spaces(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if ch.is_whitespace() {
+            let previous = chars[..index].iter().rev().copied().find(|c| !c.is_whitespace());
+            let next = chars[index + 1..].iter().copied().find(|c| !c.is_whitespace());
+            let punctuation = |value: Option<char>| {
+                value
+                    .map(|c| matches!(c, '.' | '/' | '-' | '_'))
+                    .unwrap_or(false)
+            };
+            if punctuation(previous) || punctuation(next) {
+                continue;
+            }
+            if out.ends_with(' ') {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn find_doi(text: &str, require_label: bool) -> Option<String> {
+    let text = squeeze_doi_spaces(text);
+    let bytes = text.as_bytes();
+    let mut best: Option<(u8, String)> = None;
+    for start in 0..bytes.len() {
+        if !text.is_char_boundary(start)
+            || !text
+                .get(start..)
+                .map(|value| value.starts_with("10."))
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let mut end = start + 3;
+        while end < bytes.len() {
+            let Some(ch) = text.get(end..).and_then(|value| value.chars().next()) else {
+                break;
+            };
+            if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '-' | '_' | ';' | ':') {
+                end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let Some(candidate) = text.get(start..end) else {
+            continue;
+        };
+        let candidate = candidate.trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
+        let Some(slash) = candidate.get(3..).and_then(|value| value.find('/')) else {
+            continue;
+        };
+        let Some(prefix) = candidate.get(3..3 + slash) else {
+            continue;
+        };
+        if !(4..=9).contains(&prefix.len()) || !prefix.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        let mut before_start = start.saturating_sub(60);
+        while before_start > 0 && !text.is_char_boundary(before_start) {
+            before_start -= 1;
+        }
+        let Some(before) = text.get(before_start..start) else {
+            continue;
+        };
+        let before = before.to_lowercase();
+        let labelled = before.contains("doi") || before.contains("doi.org");
+        if require_label && !labelled {
+            continue;
+        }
+        let score = if labelled { 2 } else { 1 };
+        if best
+            .as_ref()
+            .map(|(current, _)| score > *current)
+            .unwrap_or(true)
+        {
+            best = Some((score, candidate.to_string()));
+        }
+    }
+    best.map(|(_, doi)| doi)
+}
+
 fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
@@ -658,6 +743,31 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
         &lexicon,
     );
     biblio.labeled_abstract = None;
+    if !grobid_engine::tei::java_compat() {
+        if let Some(doi) = biblio.doi.as_deref().and_then(|value| find_doi(value, false)) {
+            biblio.doi = Some(doi);
+        } else {
+            biblio.doi = None;
+        }
+    }
+    if !grobid_engine::tei::java_compat() && biblio.doi.is_none() {
+        let header_text = header_section
+            .tokenizations
+            .iter()
+            .map(|token| token.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let page_text = doc
+            .tokenizations
+            .iter()
+            .filter(|token| token.page <= 1)
+            .map(|token| token.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some(doi) = find_doi(&header_text, false).or_else(|| find_doi(&page_text, true)) {
+            biblio.doi = Some(doi);
+        }
+    }
     if std::env::var_os("GROBID_TRACE_FUNDING").is_some() {
         eprintln!("header funding={:?}", biblio.funding);
     }
