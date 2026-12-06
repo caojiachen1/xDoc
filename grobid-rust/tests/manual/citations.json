@@ -64,6 +64,80 @@
         "<idno type=\"DOI\">10.16490/j.cnki.issn.1001-3660.2014.01.002</idno>"
       ],
       "max_unresolved": 0
+    },
+    {
+      "name": "accepted_manuscript_abstract_is_article_abstract",
+      "alto": "oracle/work/sic/corpus/alto/928fd10b2341250a.alto.xml",
+      "required": [
+        "Co-axial silicon-coated carbon nanotubes",
+        "Sandwich-like CNTs/Si/C Nanotubes"
+      ],
+      "forbidden": [
+        "Bubble-template-assisted synthesis"
+      ],
+      "max_unresolved": 0
+    },
+    {
+      "name": "chinese_cover_title_and_authors",
+      "alto": "oracle/work/sic/corpus/alto/182fdd5386de7642.alto.xml",
+      "required": [
+        "<title level=\"a\" type=\"main\">镁热还原法制备多孔硅碳复合锂电池负极材料</title>",
+        "以白炭黑为基料",
+        "<surname>孙超群</surname>",
+        "<surname>安玉良</surname>",
+        "<surname>谢驰</surname>",
+        "<surname>孔汉文</surname>"
+      ],
+      "forbidden": [
+        "<roleName>安玉良"
+      ],
+      "max_unresolved": 0
+    },
+    {
+      "name": "wrapped_title_uses_full_first_line",
+      "alto": "oracle/work/sic/corpus/alto/10c63e6495267952.alto.xml",
+      "required": [
+        "Facile synthesis of yolk-shell structured",
+        "nanospheres as anode for lithium-ion batteries"
+      ],
+      "forbidden": [
+        "<title level=\"a\" type=\"main\">as anode for lithium-ion batteries</title>"
+      ],
+      "max_unresolved": 0
+    },
+    {
+      "name": "journal_header_is_not_the_title",
+      "alto": "oracle/work/sic/corpus/alto/f1fde94e4d6a81f8.alto.xml",
+      "required": [
+        "Scalable synthesis of N-doped Si/G"
+      ],
+      "forbidden": [
+        "RARE METALS",
+        "doi . org"
+      ],
+      "max_unresolved": 0
+    },
+    {
+      "name": "journal_name_is_not_the_title",
+      "alto": "oracle/work/sic/corpus/alto/2d59f8f4595ad637.alto.xml",
+      "required": [
+        "From sand to fast and stable silicon anode"
+      ],
+      "forbidden": [
+        "Chinese Chemical Letters"
+      ],
+      "max_unresolved": 0
+    },
+    {
+      "name": "unlabelled_abstract_after_article_title",
+      "alto": "oracle/work/sic/corpus/alto/0495f8a09ac41258.alto.xml",
+      "required": [
+        "promising anode candidate"
+      ],
+      "forbidden": [
+        "Bubble-template-assisted synthesis"
+      ],
+      "max_unresolved": 0
     }
   ]
 }
