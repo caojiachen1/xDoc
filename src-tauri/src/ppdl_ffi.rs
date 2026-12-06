@@ -16,6 +16,126 @@ pub const PPDL_NUM_DETS: usize = 300;
 pub const PPDL_DET_FIELDS: usize = 7;
 pub const PPDL_V4_DET_FIELDS: usize = 11;
 
+/// Why the native CUDA backend can or cannot be used at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuState {
+    Ready,
+    /// `XDOC_PPDL_FORCE_CPU` is set.
+    Forced,
+    /// `nvcuda.dll` is missing or its driver cannot be initialised.
+    NoDriver,
+    /// A CUDA driver is present but reports no device.
+    NoDevice,
+    /// Driver and device are fine, but no NVRTC runtime is installed.
+    NoNvrtc,
+}
+
+impl GpuState {
+    pub fn is_ready(self) -> bool {
+        self == GpuState::Ready
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            GpuState::Ready => "CUDA ready",
+            GpuState::Forced => "CPU forced by XDOC_PPDL_FORCE_CPU",
+            GpuState::NoDriver => "no CUDA driver (nvcuda.dll)",
+            GpuState::NoDevice => "no NVIDIA device",
+            GpuState::NoNvrtc => "no NVRTC runtime (nvrtc64_*.dll)",
+        }
+    }
+}
+
+/// The kernels are compiled at runtime, so a CUDA driver alone is not enough:
+/// without `nvrtc64_*.dll` the native backend cannot build its graph.
+pub fn nvrtc_available() -> bool {
+    // Newest first; cudarc loads the first one it finds on PATH.
+    const NAMES: [&str; 12] = [
+        "nvrtc64_130_0.dll",
+        "nvrtc64_130_1.dll",
+        "nvrtc64_129_0.dll",
+        "nvrtc64_128_0.dll",
+        "nvrtc64_127_0.dll",
+        "nvrtc64_126_0.dll",
+        "nvrtc64_125_0.dll",
+        "nvrtc64_124_0.dll",
+        "nvrtc64_123_0.dll",
+        "nvrtc64_122_0.dll",
+        "nvrtc64_121_0.dll",
+        "nvrtc64_120_0.dll",
+    ];
+    NAMES.iter().any(|n| {
+        // Also look next to the executable and in CUDA_PATH, which is where a
+        // normal toolkit install puts it but the process PATH may not include.
+        if unsafe { Library::new(n).is_ok() } {
+            return true;
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(cuda) = std::env::var("CUDA_PATH") {
+            dirs.push(PathBuf::from(cuda).join("bin"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(d) = exe.parent() {
+                dirs.push(d.join("ppdl"));
+                dirs.push(d.to_path_buf());
+            }
+        }
+        dirs.iter().any(|d| {
+            let p = d.join(n);
+            p.exists() && unsafe { Library::new(&p).is_ok() }
+        })
+    })
+}
+
+/// Full startup probe: driver + device + NVRTC.
+pub fn gpu_probe() -> GpuState {
+    if std::env::var("XDOC_PPDL_FORCE_CPU").is_ok() {
+        return GpuState::Forced;
+    }
+    let has_device = unsafe {
+        let lib = match Library::new("nvcuda.dll") {
+            Ok(l) => l,
+            Err(_) => return GpuState::NoDriver,
+        };
+        let init: Symbol<unsafe extern "C" fn(u32) -> i32> = match lib.get(b"cuInit\0") {
+            Ok(s) => s,
+            Err(_) => return GpuState::NoDriver,
+        };
+        if init(0) != 0 {
+            return GpuState::NoDriver;
+        }
+        let count: Symbol<unsafe extern "C" fn(*mut i32) -> i32> =
+            match lib.get(b"cuDeviceGetCount\0") {
+                Ok(s) => s,
+                Err(_) => return GpuState::NoDriver,
+            };
+        let mut n: i32 = 0;
+        count(&mut n) == 0 && n > 0
+    };
+    if !has_device {
+        return GpuState::NoDevice;
+    }
+    if !nvrtc_available() {
+        return GpuState::NoNvrtc;
+    }
+    GpuState::Ready
+}
+
+/// Best-effort probe for a usable CUDA device, so the layout backend can be
+/// picked before paying for a model load. `cuInit` is idempotent and cheap
+/// (~10 ms warm), and a driver without devices simply reports zero.
+pub fn cuda_available() -> bool {
+    gpu_probe().is_ready()
+}
+
+/// `PP-DocLayoutV4-f32.gguf` -> `PP-DocLayoutV4.onnx` next to it, if present.
+pub fn onnx_sibling(gguf: &Path) -> Option<PathBuf> {
+    let dir = gguf.parent()?;
+    let stem = gguf.file_stem()?.to_string_lossy().replace("-f32", "");
+    let candidate = dir.join(format!("{stem}.onnx"));
+    candidate.exists().then_some(candidate)
+}
+
 #[repr(C)]
 pub struct PpdlResult {
     pub dets: *const f32,
@@ -48,7 +168,10 @@ type InferExFn = unsafe extern "C" fn(*mut c_void, *const f32, i32, i32, f32, *m
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 
 pub struct PpdlLib {
-    _lib: Library,
+    // Never unloaded: `FreeLibrary` runs the ggml statics' teardown while other
+    // DLLs may still hold references, which crashed on the CPU backend after a
+    // multi-threaded inference. The DLL is loaded once per process anyway.
+    _lib: std::mem::ManuallyDrop<Library>,
     init_ex: InitExFn,
     infer_ex: InferExFn,
     free: FreeFn,
@@ -57,9 +180,11 @@ pub struct PpdlLib {
 pub struct PpdlContext(*mut c_void);
 
 /// A loaded ppdoclayout_c instance: library handle + live model context.
+/// Field order matters — `ctx` must drop (call `ppdl_free`) while the library
+/// is still mapped, so it is declared before `lib`.
 pub struct PpdlBackend {
-    lib: PpdlLib,
     ctx: PpdlContext,
+    lib: PpdlLib,
     pub using_cuda: bool,
     pub dll_path: PathBuf,
 }
@@ -121,16 +246,20 @@ impl PpdlBackend {
             let h: Symbol<FreeFn> = lib.get(b"ppdl_free\0").map_err(|e| e.to_string())?;
             (*f, *g, *h)
         };
-        let lib = PpdlLib { _lib: lib, init_ex, infer_ex, free };
+        let lib = PpdlLib { _lib: std::mem::ManuallyDrop::new(lib), init_ex, infer_ex, free };
 
         let cpath = CString::new(model_path.to_string_lossy().as_bytes())
             .map_err(|_| "model path contains NUL".to_string())?;
 
         // SAFETY: valid model path; the C side prints failure details to stderr.
         let mut using_cuda = true;
-        let mut ctx = unsafe { (lib.init_ex)(cpath.as_ptr(), PPDL_BACKEND_CUDA, 0) };
+        let mut ctx = if cuda_available() {
+            unsafe { (lib.init_ex)(cpath.as_ptr(), PPDL_BACKEND_CUDA, 0) }
+        } else {
+            std::ptr::null_mut()
+        };
         if ctx.is_null() {
-            eprintln!("[ppdl] CUDA init failed, falling back to CPU");
+            eprintln!("[ppdl] CUDA unavailable, falling back to CPU");
             using_cuda = false;
             ctx = unsafe { (lib.init_ex)(cpath.as_ptr(), PPDL_BACKEND_CPU, 0) };
         }

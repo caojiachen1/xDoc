@@ -10,6 +10,7 @@
 //!   misc     — Miscellaneous utilities (git check, file ops, sentence splitting)
 
 pub(crate) mod assets;
+pub(crate) mod env_check;
 pub(crate) mod grobid;
 pub(crate) mod grobid_rust;
 pub(crate) mod misc;
@@ -142,11 +143,11 @@ pub struct ModelState {
     pub prefetch_tasks: Arc<Mutex<HashSet<String>>>,
 }
 
-/// V4 can run on either ONNX Runtime or the new ggml backend; the model file
-/// extension decides which one `load_v4_model` instantiates.
+/// V4 runs on the native Rust backend only: CUDA when the startup probe finds
+/// a driver, a device and NVRTC, the AVX-512 CPU executor otherwise.
 pub(crate) enum V4Engine {
-    Onnx(crate::v4::V4Model),
-    Ggml(crate::ppdl_ffi::PpdlBackend),
+    Cuda(crate::ppdl_rust::RustPpdl),
+    Cpu(crate::ppdl_rust::RustPpdlCpu),
 }
 
 // ── Model download progress types ─────────────────────────────────────────

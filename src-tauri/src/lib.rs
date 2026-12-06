@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 #[allow(dead_code)]
 mod gguf_ocr;
+mod cuda_ocr;
 mod ocr_models;
 mod ppocrv6;
 mod settings_db;
@@ -13,6 +14,7 @@ mod latex_omml;
 
 mod commands;
 pub mod ppdl_ffi;
+pub mod ppdl_rust;
 pub mod v4;
 
 pub use commands::grobid::grobid_worker_main;
@@ -34,6 +36,7 @@ pub fn grobid_oracle_documents_json(paths: &[String]) -> Result<String, String> 
 }
 
 use commands::{
+    env_check,
     grobid::GrobidEngineState,
     model,
     ocr::OcrState,
@@ -99,6 +102,7 @@ pub fn run() {
         })
         .manage(OcrState {
             gguf_backend: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            rust_cuda_backend: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ppocrv6_backend: std::sync::Arc::new(std::sync::Mutex::new(None)),
             active_engine: std::sync::Arc::new(std::sync::Mutex::new(OcrEngine::Gguf)),
             active_model_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -120,13 +124,16 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
             // Model & layout detection
+            env_check::check_accelerator,
             model::load_model,
             model::load_ggml_model,
             model::load_v4_model,
+            model::set_ppdl_backend,
             model::run_doclayout,
             model::download_onnx_model,
             model::download_ggml_model,
             model::download_v4_model,
+            model::download_v4_onnx_model,
             model::clear_layout_cache,
             // PDF processing
             pdf::get_pdf_paragraphs,

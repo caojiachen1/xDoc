@@ -13,7 +13,7 @@ use super::{
     trim_cache, CachedInference, DetectionResponse, LayoutBox, LayoutEngine, ModelState, ModelDownloadProgress,
     TauriProgress, V4Engine,
 };
-use crate::ppdl_ffi::{PpdlBackend, PPDL_IMG_SIZE};
+use crate::ppdl_ffi::{PpdlBackend, PpdlV4Box, PPDL_IMG_SIZE};
 use crate::settings_db::SettingsDb;
 
 pub(crate) const GGUF_MODEL_REPO: &str = "cjc1887415157/ppdoclayout-ggml";
@@ -23,6 +23,13 @@ pub(crate) const GGUF_MODEL_TARGET_NAME: &str = "PP-DocLayoutV3-f32.gguf";
 pub(crate) const V4_MODEL_REPO: &str = "cjc1887415157/ppdoclayout-ggml";
 pub(crate) const V4_MODEL_FILE: &str = "PP-DocLayoutV4-f32.gguf";
 pub(crate) const V4_MODEL_TARGET_NAME: &str = "PP-DocLayoutV4-f32.gguf";
+
+/// Official PaddlePaddle export on ModelScope. It ships a single `inference.onnx`
+/// (136,864,450 bytes), byte-identical to the local `PP-DocLayoutV4.onnx`; only
+/// the file name differs, so it is renamed after the download.
+pub(crate) const V4_ONNX_REPO: &str = "PaddlePaddle/PP-DocLayoutV4_onnx";
+pub(crate) const V4_ONNX_FILE: &str = "inference.onnx";
+pub(crate) const V4_ONNX_TARGET_NAME: &str = "PP-DocLayoutV4.onnx";
 
 // ── Commands ───────────────────────────────────────────────────────────────
 
@@ -103,6 +110,15 @@ pub(crate) async fn load_ggml_model(
     Ok(msg)
 }
 
+/// Pick the PP-DocLayoutV4 inference backend. Only the native Rust backend is
+/// supported now; the CUDA/CPU choice is made by the startup probe, so this
+/// command is kept for UI compatibility and always reports `rust`.
+#[tauri::command]
+pub(crate) fn set_ppdl_backend(_backend: String) -> String {
+    crate::ppdl_rust::set_enabled(true);
+    "rust".to_string()
+}
+
 #[tauri::command]
 pub(crate) async fn load_v4_model(
     model_path: String,
@@ -119,21 +135,32 @@ pub(crate) async fn load_v4_model(
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("gguf"))
         .unwrap_or(false);
+    if !is_gguf {
+        return Err(format!(
+            "PP-DocLayoutV4 只支持 GGUF 模型（原生 Rust 后端）：{}",
+            resolved.display()
+        ));
+    }
+    let gpu = crate::ppdl_ffi::gpu_probe();
+    eprintln!("[ppdl] startup probe: {} ({:?})", gpu.reason(), gpu);
 
     let engine = tauri::async_runtime::spawn_blocking(move || -> Result<V4Engine, String> {
-        if is_gguf {
-            Ok(V4Engine::Ggml(PpdlBackend::load_and_init(std::path::Path::new(&path))?))
-        } else {
-            Ok(V4Engine::Onnx(crate::v4::V4Model::load(&path)?))
+        let p = std::path::Path::new(&path);
+        if gpu.is_ready() {
+            match crate::ppdl_rust::RustPpdl::load_and_init(p) {
+                Ok(b) => return Ok(V4Engine::Cuda(b)),
+                Err(e) => eprintln!("[ppdl] CUDA backend init failed ({e}); using native CPU"),
+            }
         }
+        let cpu = crate::ppdl_rust::RustPpdlCpu::load_and_init(p)?;
+        Ok(V4Engine::Cpu(cpu))
     })
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))??;
 
     let msg = match &engine {
-        V4Engine::Ggml(b) if b.using_cuda => "PP-DocLayoutV4 GGML 已加载（CUDA）",
-        V4Engine::Ggml(_) => "PP-DocLayoutV4 GGML 已加载（CPU）",
-        V4Engine::Onnx(_) => "PP-DocLayoutV4 ONNX 已加载（CPU）",
+        V4Engine::Cuda(_) => "PP-DocLayoutV4 原生 Rust 后端已加载（CUDA）",
+        V4Engine::Cpu(_) => "PP-DocLayoutV4 原生 Rust 后端已加载（CPU）",
     };
     *state.v4.lock().await = Some(engine);
     state.inference_cache.lock().unwrap().clear();
@@ -420,8 +447,57 @@ pub(crate) async fn download_v4_model(
     Ok(target_file.to_string_lossy().to_string())
 }
 
-// ── Internal helpers ───────────────────────────────────────────────────────
+/// Fetch the official PP-DocLayoutV4 ONNX export from ModelScope and store it
+/// under the app-facing name. This is the default backend's model, so it must
+/// not depend on anyone's personal mirror repo.
+#[tauri::command]
+pub(crate) async fn download_v4_onnx_model(
+    app: tauri::AppHandle,
+    target_dir: String,
+) -> Result<String, String> {
+    let target_path = resolve_model_path(&target_dir);
+    std::fs::create_dir_all(&target_path).map_err(|e| format!("无法创建目录: {e}"))?;
 
+    let repo = Repo::new_model(V4_ONNX_REPO);
+    let mc = ModelsCat::new(repo);
+    let progress = TauriProgress {
+        app: app.clone(),
+        model_type: "layout".to_string(),
+    };
+
+    mc.download_with_progress(V4_ONNX_FILE, progress)
+        .await
+        .map_err(|e| format!("下载失败: {e}"))?;
+
+    let cache_dir = mc.repo().cache_dir();
+    copy_from_cache(&cache_dir, V4_ONNX_FILE, &target_path)?;
+
+    let target_file = target_path.join(V4_ONNX_TARGET_NAME);
+    let staged = target_path.join(V4_ONNX_FILE);
+    if staged != target_file {
+        if target_file.exists() {
+            std::fs::remove_file(&target_file).map_err(|e| format!("无法覆盖旧模型: {e}"))?;
+        }
+        std::fs::rename(&staged, &target_file).map_err(|e| format!("重命名失败: {e}"))?;
+    }
+
+    let _ = app.emit(
+        "model-download-progress",
+        ModelDownloadProgress {
+            model_type: "layout".to_string(),
+            filename: String::new(),
+            current: 0,
+            total: 0,
+            progress: 100.0,
+            status: "completed".to_string(),
+            message: "布局分析模型（V4 ONNX）下载完成".to_string(),
+        },
+    );
+
+    Ok(target_file.to_string_lossy().to_string())
+}
+
+// ── Internal helpers ───────────────────────────────────────────────────────
 /// Dispatch one page to the selected layout backend.
 pub(crate) async fn infer_with_engine(
     engine: LayoutEngine,
@@ -446,54 +522,51 @@ pub(crate) async fn infer_with_engine(
         LayoutEngine::V4 => {
             let mut guard = v4.lock().await;
             let model = guard.as_mut().ok_or("PP-DocLayoutV4 model not loaded")?;
-            match model {
-                V4Engine::Onnx(model) => {
-                    let boxes = model.infer(image, threshold, log_ctx)?;
-                    Ok(boxes
-                        .into_iter()
-                        .map(|b| LayoutBox {
-                            cls_id: b.cls_id,
-                            score: b.score,
-                            xmin: b.xmin,
-                            ymin: b.ymin,
-                            xmax: b.xmax,
-                            ymax: b.ymax,
-                            read_order: b.read_order,
-                            quad: Some(b.quad),
-                        })
-                        .collect())
-                }
-                V4Engine::Ggml(backend) => {
-                    let t_pre = std::time::Instant::now();
-                    let input = crate::v4::preprocess(image);
-                    let preprocess_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-                    let out = backend.infer_v4(
-                        &input, image.height() as i32, image.width() as i32, threshold,
-                    )?;
-                    let boxes: Vec<LayoutBox> = out.boxes.into_iter().map(|b| LayoutBox {
-                        cls_id: b.cls_id,
-                        score: b.score,
-                        xmin: b.quad.iter().map(|p| p[0]).fold(f32::MAX, f32::min),
-                        ymin: b.quad.iter().map(|p| p[1]).fold(f32::MAX, f32::min),
-                        xmax: b.quad.iter().map(|p| p[0]).fold(f32::MIN, f32::max),
-                        ymax: b.quad.iter().map(|p| p[1]).fold(f32::MIN, f32::max),
-                        read_order: b.read_order,
-                        quad: Some(b.quad),
-                    }).collect();
-                    eprintln!(
-                        "[ggml-v4] {} backend={} img={}x{} thr={:.2} | preprocess {:.1} ms | graph {:.1} ms | total {:.1} ms | dets {}",
-                        log_ctx.map(|(f, p)| format!("{} p{}",
-                            std::path::Path::new(f).file_name().and_then(|s| s.to_str()).unwrap_or(f), p))
-                            .unwrap_or_else(|| "-".to_string()),
-                        if backend.using_cuda { "CUDA" } else { "CPU" },
-                        image.width(), image.height(), threshold,
-                        preprocess_ms, out.graph_ms, out.infer_ms, boxes.len()
-                    );
-                    Ok(boxes)
-                }
-            }
+            let t_pre = std::time::Instant::now();
+            let input = crate::v4::preprocess(image);
+            let preprocess_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+            let (out, backend) = match model {
+                V4Engine::Cuda(b) => (
+                    b.infer_v4(&input, image.height() as i32, image.width() as i32, threshold)?,
+                    "native-cuda",
+                ),
+                V4Engine::Cpu(b) => (
+                    b.infer_v4(&input, image.height() as i32, image.width() as i32, threshold)?,
+                    "native-cpu",
+                ),
+            };
+            let boxes = v4_out_to_boxes(out.boxes);
+            eprintln!(
+                "[rust-v4] {} backend={} img={}x{} thr={:.2} | preprocess {:.1} ms | graph {:.1} ms | total {:.1} ms | dets {}",
+                log_ctx
+                    .map(|(f, p)| format!("{} p{}",
+                        std::path::Path::new(f).file_name().and_then(|s| s.to_str()).unwrap_or(f), p))
+                    .unwrap_or_else(|| "-".to_string()),
+                backend,
+                image.width(), image.height(), threshold,
+                preprocess_ms, out.graph_ms, out.infer_ms, boxes.len()
+            );
+            Ok(boxes)
         }
     }
+}
+
+/// Map V4 quads onto the shared layout-box shape (axis-aligned bounds plus the
+/// original quad).
+fn v4_out_to_boxes(boxes: Vec<PpdlV4Box>) -> Vec<LayoutBox> {
+    boxes
+        .into_iter()
+        .map(|b| LayoutBox {
+            cls_id: b.cls_id,
+            score: b.score,
+            xmin: b.quad.iter().map(|p| p[0]).fold(f32::MAX, f32::min),
+            ymin: b.quad.iter().map(|p| p[1]).fold(f32::MAX, f32::min),
+            xmax: b.quad.iter().map(|p| p[0]).fold(f32::MIN, f32::max),
+            ymax: b.quad.iter().map(|p| p[1]).fold(f32::MIN, f32::max),
+            read_order: b.read_order,
+            quad: Some(b.quad),
+        })
+        .collect()
 }
 
 /// Compatibility wrapper without log context (used by callers not yet

@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, State};
 
+use crate::cuda_ocr::CudaBackend;
+use glmocr_rs::backend::rust_cuda_backend::RustCudaBackend;
+
 use crate::gguf_ocr;
 use crate::ocr_models::{self, OcrEngine};
 use crate::ppocrv6;
@@ -369,6 +372,7 @@ pub(crate) fn run_ocr_for_index(
     cropped: &image::DynamicImage,
     gguf_backend: &Arc<Mutex<Option<gguf_ocr::GgufBackend>>>,
     ppocrv6_backend: &Arc<Mutex<Option<ppocrv6::Ppocrv6Backend>>>,
+    rust_cuda_backend: &Arc<Mutex<Option<CudaBackend>>>,
     page_index: u32,
     region_index: u32,
 ) -> Result<String, String> {
@@ -396,6 +400,29 @@ pub(crate) fn run_ocr_for_index(
             };
 
             // Clean up on success AND error paths.
+            let _ = std::fs::remove_file(&temp_path);
+            infer_result
+        }
+        OcrEngine::RustCuda => {
+            let temp_path = super::ocr::unique_temp_path(
+                &format!("xdoc_ocr_index_p{page_index}_r{region_index}"),
+                "png",
+            );
+            cropped.save(&temp_path)
+                .map_err(|e| format!("Failed to save temp image: {e}"))?;
+
+            let infer_result = {
+                let mut guard = rust_cuda_backend.lock().unwrap();
+                match guard.as_mut() {
+                    Some(backend) => backend
+                        .0
+                        .infer_streaming(model_root, &temp_path, &mut |_| {})
+                        .map(|r| r.text)
+                        .map_err(|e| format!("OCR inference failed: {e}")),
+                    None => Err("rust-cuda backend not initialized".to_string()),
+                }
+            };
+
             let _ = std::fs::remove_file(&temp_path);
             infer_result
         }
@@ -439,6 +466,7 @@ pub(crate) async fn search_index_paper_ocr(
     let session_arc = model_state.session.clone();
     let gguf_backend = ocr_state.gguf_backend.clone();
     let ppocrv6_backend = ocr_state.ppocrv6_backend.clone();
+    let rust_cuda_backend = ocr_state.rust_cuda_backend.clone();
     let ocr_cache_arc = ocr_state.ocr_cache.clone();
 
     // Auto-init OCR backend if not already initialized
@@ -472,9 +500,20 @@ pub(crate) async fn search_index_paper_ocr(
                     .ensure_loaded(&model_root, model_info)
                     .map_err(|e| format!("PPOCRv6 初始化失败: {e}"))?;
                 *ocr_state.active_engine.lock().unwrap() = OcrEngine::Ppocrv6;
+                *ocr_state.active_model_id.lock().unwrap() = Some(ocr_model_id.clone());
             } else {
-                let model_cfg = ocr_models::find_gguf_model(&ocr_model_id)
+                let requested = ocr_models::find_gguf_model(&ocr_model_id)
                     .ok_or_else(|| format!("未知的 GGUF OCR 模型: {}", ocr_model_id))?;
+                // Same rule as `init_ocr`: no CUDA device means the llama.cpp sibling runs the
+                // same weights on the CPU instead of the whole indexing pass failing.
+                let model_cfg = if requested.engine == OcrEngine::RustCuda && !crate::cuda_ocr::available() {
+                    ocr_models::gguf_ocr_models()
+                        .iter()
+                        .find(|m| m.repo_id == requested.repo_id && m.engine == OcrEngine::Gguf)
+                        .unwrap_or(requested)
+                } else {
+                    requested
+                };
                 let gguf_file = model_root.join(model_cfg.text_model_q8);
                 let mmproj_file = model_root.join(model_cfg.mmproj_q8);
                 if !gguf_file.exists() {
@@ -483,6 +522,14 @@ pub(crate) async fn search_index_paper_ocr(
                 if !mmproj_file.exists() {
                     return Err(format!("mmproj 模型文件不存在: {}", mmproj_file.display()));
                 }
+                if model_cfg.engine == OcrEngine::RustCuda {
+                    if let Some(ref mut old) = *ocr_state.gguf_backend.lock().unwrap() {
+                        old.unload();
+                    }
+                    *ocr_state.rust_cuda_backend.lock().unwrap() = Some(CudaBackend(RustCudaBackend::new()));
+                    *ocr_state.active_engine.lock().unwrap() = OcrEngine::RustCuda;
+                } else {
+                *ocr_state.rust_cuda_backend.lock().unwrap() = None;
                 let dll_dir = resolve_dll_dir();
                 let cpp_lib = gguf_ocr::CppLib::load(
                     &dll_dir.join("llama.dll"),
@@ -496,8 +543,11 @@ pub(crate) async fn search_index_paper_ocr(
                     *backend_guard = Some(gguf_ocr::GgufBackend::new(cpp_lib, false));
                 }
                 *ocr_state.active_engine.lock().unwrap() = OcrEngine::Gguf;
+                }
+                // The CPU fallback changes which catalog entry is actually running, and the cache
+                // keys are built from this id.
+                *ocr_state.active_model_id.lock().unwrap() = Some(model_cfg.id.to_string());
             }
-            *ocr_state.active_model_id.lock().unwrap() = Some(ocr_model_id.clone());
             *ocr_state.model_root.lock().unwrap() = Some(model_root);
             eprintln!("[search-ocr] Auto-init OCR complete: engine={:?}, model_id={}",
                 *ocr_state.active_engine.lock().unwrap(), ocr_model_id);
@@ -699,6 +749,7 @@ pub(crate) async fn search_index_paper_ocr(
                 &cropped,
                 &gguf_backend,
                 &ppocrv6_backend,
+                &rust_cuda_backend,
                 page_idx,
                 region_idx as u32,
             )?;

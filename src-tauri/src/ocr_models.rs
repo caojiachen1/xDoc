@@ -14,9 +14,32 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum OcrEngine { Gguf, Ppocrv6 }
+pub enum OcrEngine { Gguf, RustCuda, Ppocrv6 }
 
 impl Default for OcrEngine { fn default() -> Self { Self::Gguf } }
+
+impl OcrEngine {
+    /// Value surfaced to the frontend in `OcrModelInfo.engine`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gguf => "gguf",
+            Self::RustCuda => "rust_cuda",
+            Self::Ppocrv6 => "ppocrv6",
+        }
+    }
+}
+
+impl std::str::FromStr for OcrEngine {
+    type Err = ();
+    /// Unknown engine names fall back to `Gguf` so an older catalog keeps loading.
+    fn from_str(s: &str) -> Result<Self, ()> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rust_cuda" | "rust-cuda" | "rustcuda" => Ok(Self::RustCuda),
+            "ppocrv6" => Ok(Self::Ppocrv6),
+            _ => Ok(Self::Gguf),
+        }
+    }
+}
 
 // ── Public catalog types (kept with `&'static str` fields for zero-churn consumers) ──
 
@@ -24,6 +47,9 @@ impl Default for OcrEngine { fn default() -> Self { Self::Gguf } }
 pub struct GgufOcrModel {
     pub label: &'static str,
     pub id: &'static str,
+    /// Which runtime executes this entry. Entries sharing a `repo_id` share one model directory,
+    /// so the same weights can be offered by both the llama.cpp and the in-house CUDA engine.
+    pub engine: OcrEngine,
     pub repo_id: &'static str,
     pub text_model_q8: &'static str,
     pub text_model_f16: Option<&'static str>,
@@ -76,6 +102,8 @@ struct RawCatalog {
 struct RawGgufModel {
     label: String,
     id: String,
+    #[serde(default)]
+    engine: Option<String>,
     repo_id: String,
     text_model_q8: String,
     text_model_f16: Option<String>,
@@ -132,6 +160,7 @@ fn load_catalog() -> Catalog {
     let gguf: Vec<GgufOcrModel> = raw.gguf.into_iter().map(|m| GgufOcrModel {
         label: leak_str(m.label),
         id: leak_str(m.id),
+        engine: m.engine.as_deref().unwrap_or("gguf").parse().unwrap_or(OcrEngine::Gguf),
         repo_id: leak_str(m.repo_id),
         text_model_q8: leak_str(m.text_model_q8),
         text_model_f16: leak_opt(m.text_model_f16),

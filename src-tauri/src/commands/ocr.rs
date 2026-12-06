@@ -14,6 +14,9 @@ use regex::Regex;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
+use crate::cuda_ocr::CudaBackend;
+use glmocr_rs::backend::rust_cuda_backend::RustCudaBackend;
+
 use crate::gguf_ocr;
 use crate::ocr_models::{self, OcrEngine};
 use crate::ppocrv6;
@@ -150,6 +153,9 @@ fn html_tables_to_pipe(text: &str) -> String {
 
 pub struct OcrState {
     pub gguf_backend: Arc<Mutex<Option<gguf_ocr::GgufBackend>>>,
+    /// Rust-native CUDA engine (glmocr-rs). Kept resident so the 683 MB of Q8 weights are uploaded
+    /// once per model switch instead of once per crop.
+    pub rust_cuda_backend: Arc<Mutex<Option<CudaBackend>>>,
     pub ppocrv6_backend: Arc<Mutex<Option<ppocrv6::Ppocrv6Backend>>>,
     pub active_engine: Arc<Mutex<OcrEngine>>,
     pub active_model_id: Arc<Mutex<Option<String>>>,
@@ -183,6 +189,10 @@ pub struct OcrModelInfo {
     pub downloaded: bool,
     /// Whether the model performs end-to-end (page-level) layout-preserving parsing.
     pub end_to_end: bool,
+    /// False when the entry needs hardware this machine does not have (currently: a CUDA device
+    /// for the rust-cuda engine). The frontend greys those entries out instead of letting the user
+    /// pick a backend that cannot start.
+    pub available: bool,
     /// Directory name (under `model/`) where this model is stored/downloaded.
     /// Lets the frontend derive the model path without a hard-coded map.
     pub repo_dir: String,
@@ -226,8 +236,26 @@ pub(crate) async fn init_ocr(
 
         Ok(format!("PPOCRv6 backend initialized with '{}'", ocr_model_id))
     } else {
-        let model_cfg = ocr_models::find_gguf_model(&ocr_model_id)
+        let requested = ocr_models::find_gguf_model(&ocr_model_id)
             .ok_or_else(|| format!("Unknown GGUF OCR model: {}", ocr_model_id))?;
+
+        // A stored selection has to stay usable on a machine with no NVIDIA GPU. The same weights
+        // are registered a second time for llama.cpp, so fall back to that sibling entry instead of
+        // failing: it runs on the CPU (slow, ~42 s for a full page crop, but correct).
+        let mut model_cfg = requested;
+        if model_cfg.engine == OcrEngine::RustCuda && !crate::cuda_ocr::available() {
+            model_cfg = ocr_models::gguf_ocr_models()
+                .iter()
+                .find(|m| m.repo_id == requested.repo_id && m.engine == OcrEngine::Gguf)
+                .ok_or_else(|| {
+                    "未检测到可用的 NVIDIA GPU，且该模型没有可用的 CPU 回退实现".to_string()
+                })?;
+            eprintln!(
+                "[ocr] no CUDA device; falling back from '{}' to '{}' (llama.cpp CPU)",
+                requested.id, model_cfg.id
+            );
+        }
+        let fell_back = model_cfg.id != requested.id;
 
         let gguf_file = model_root.join(model_cfg.text_model_q8);
         let mmproj_file = model_root.join(model_cfg.mmproj_q8);
@@ -237,6 +265,38 @@ pub(crate) async fn init_ocr(
         if !mmproj_file.exists() {
             return Err(format!("mmproj model not found: {}", mmproj_file.display()));
         }
+
+        // Only one engine stays resident: both hold the same weights in VRAM, and a 16 GB card
+        // cannot afford the llama.cpp context on top of the CUDA engine's KV cache.
+        if model_cfg.engine == OcrEngine::RustCuda {
+            if let Some(ref mut old) = *state.gguf_backend.lock().unwrap() {
+                old.unload();
+            }
+            *state.rust_cuda_backend.lock().unwrap() = Some(CudaBackend(RustCudaBackend::new()));
+            *state.active_engine.lock().unwrap() = OcrEngine::RustCuda;
+            *state.active_model_id.lock().unwrap() = Some(ocr_model_id.clone());
+            // Warm the engine off the UI thread: the first load parses 1.4 GB of GGUF and JITs the
+            // kernel set through NVRTC (~11 s measured). Paying that while the user is still in
+            // settings is much better than on their first crop.
+            let cell = state.rust_cuda_backend.clone();
+            let root = model_root.clone();
+            std::thread::spawn(move || {
+                let mut guard = cell.lock().unwrap();
+                if let Some(backend) = guard.as_mut() {
+                    if let Err(e) = backend.0.preload(&root) {
+                        eprintln!("[ocr] rust-cuda preload failed: {e}");
+                    }
+                }
+            });
+            eprintln!(
+                "[ocr] rust-cuda engine selected for '{}' (root {})",
+                ocr_model_id,
+                model_root.display()
+            );
+            *state.model_root.lock().unwrap() = Some(model_root);
+            return Ok(format!("rust-cuda backend initialized with '{}'", ocr_model_id));
+        }
+        *state.rust_cuda_backend.lock().unwrap() = None;
 
         let dll_dir = resolve_dll_dir();
         let cpp_lib = gguf_ocr::CppLib::load(
@@ -254,10 +314,14 @@ pub(crate) async fn init_ocr(
         }
 
         *state.active_engine.lock().unwrap() = OcrEngine::Gguf;
-        *state.active_model_id.lock().unwrap() = Some(ocr_model_id.clone());
+        *state.active_model_id.lock().unwrap() = Some(model_cfg.id.to_string());
         *state.model_root.lock().unwrap() = Some(model_root);
 
-        Ok(format!("GGUF backend initialized with '{}'", ocr_model_id))
+        Ok(format!(
+            "GGUF backend initialized with '{}'{}",
+            model_cfg.id,
+            if fell_back { "（未检测到 NVIDIA GPU，已回退 llama.cpp CPU 推理）" } else { "" }
+        ))
     }
 }
 
@@ -337,6 +401,7 @@ pub(crate) async fn run_ocr_region(
 
     let text = match engine {
         OcrEngine::Gguf => run_gguf_ocr(&app, &state, &model_id, &model_root, &cropped, request_id.as_deref())?,
+        OcrEngine::RustCuda => run_rust_cuda_ocr(&app, &state, &model_id, &model_root, &cropped, request_id.as_deref())?,
         OcrEngine::Ppocrv6 => run_ppocrv6_ocr(&app, &state, &model_id, &model_root, &cropped, request_id.as_deref())?,
     };
     let text = clean_special_tokens(&text);
@@ -411,6 +476,63 @@ fn run_gguf_ocr(
     };
 
     // Always clean up, including error paths that would have leaked before.
+    let _ = std::fs::remove_file(&temp_path);
+    infer_result
+}
+
+/// Rust-native CUDA engine. Same temp-image and event plumbing as the GGUF path; the only
+/// difference is that the text arrives through a callback instead of llama.cpp's token loop.
+fn run_rust_cuda_ocr(
+    app: &AppHandle,
+    state: &State<'_, OcrState>,
+    model_id: &str,
+    model_root: &PathBuf,
+    cropped: &image::DynamicImage,
+    request_id: Option<&str>,
+) -> Result<String, String> {
+    let temp_path = unique_temp_path(&format!("xdoc_ocr_cuda_{model_id}"), "png");
+    cropped.save(&temp_path).map_err(|e| format!("Failed to save temp image: {e}"))?;
+
+    let infer_result = {
+        let start = Instant::now();
+        let guard = loop {
+            match state.rust_cuda_backend.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if start.elapsed() > Duration::from_secs(60) {
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Err("OCR 后端正忙（可能正在索引或加载模型），请稍后再试".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => return Err(format!("Mutex poisoned: {e}")),
+            }
+        };
+        let mut guard = guard;
+        let backend = match guard.as_mut() {
+            Some(b) => b,
+            None => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err("rust-cuda backend not initialized".to_string());
+            }
+        };
+        let app_ref = app;
+        let req_id = request_id.map(|s| s.to_string());
+        backend
+            .0
+            .infer_streaming(model_root, &temp_path, &mut |piece: &str| {
+                let _ = app_ref.emit(
+                    "ocr-stream-token",
+                    OcrStreamToken {
+                        piece: piece.to_string(),
+                        request_id: req_id.clone(),
+                    },
+                );
+            })
+            .map(|r| r.text)
+            .map_err(|e| format!("OCR inference failed: {e}"))
+    };
+
     let _ = std::fs::remove_file(&temp_path);
     infer_result
 }
@@ -841,9 +963,10 @@ pub(crate) async fn list_ocr_models() -> Result<Vec<OcrModelInfo>, String> {
         let downloaded = model_dir.join(m.text_model_q8).exists();
         models.push(OcrModelInfo {
             id: m.id.to_string(), label: m.label.to_string(),
-            engine: "gguf".to_string(), description: m.description.to_string(),
+            engine: m.engine.as_str().to_string(), description: m.description.to_string(),
             params: m.params.to_string(), downloaded,
             end_to_end: m.end_to_end,
+            available: m.engine != OcrEngine::RustCuda || crate::cuda_ocr::available(),
             repo_dir,
         });
     }
@@ -856,6 +979,7 @@ pub(crate) async fn list_ocr_models() -> Result<Vec<OcrModelInfo>, String> {
             engine: "ppocrv6".to_string(), description: m.description.to_string(),
             params: m.params.to_string(), downloaded,
             end_to_end: false,
+            available: true,
             repo_dir: m.id.to_string(),
         });
     }
