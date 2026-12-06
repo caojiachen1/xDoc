@@ -455,6 +455,31 @@ fn plausible_person(person: &Person) -> bool {
     if name.chars().any(|ch| ch.is_ascii_digit()) {
         return false;
     }
+    const INSTITUTION_WORDS: &[&str] = &[
+        "university",
+        "universit",
+        "institute",
+        "institution",
+        "laboratory",
+        "college",
+        "school",
+        "department",
+        "research",
+        "google",
+        "microsoft",
+        "corporation",
+        "center",
+        "centre",
+        "ltd",
+        "gmbh",
+    ];
+    let lower = name.to_ascii_lowercase();
+    if INSTITUTION_WORDS
+        .iter()
+        .any(|word| lower.contains(word))
+    {
+        return false;
+    }
     let cjk_count = name.chars().filter(|ch| ('\u{4e00}'..='\u{9fff}').contains(ch)).count();
     if cjk_count > 4 {
         return false;

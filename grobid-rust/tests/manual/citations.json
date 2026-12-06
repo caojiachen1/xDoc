@@ -56,6 +56,14 @@
         "<affiliation/>"
       ],
       "max_unresolved": 0
+    },
+    {
+      "name": "doi_unicode_boundary",
+      "alto": "oracle/work/sic/corpus/alto/0a61a29043969b7d.alto.xml",
+      "required": [
+        "<idno type=\"DOI\">10.16490/j.cnki.issn.1001-3660.2014.01.002</idno>"
+      ],
+      "max_unresolved": 0
     }
   ]
 }
