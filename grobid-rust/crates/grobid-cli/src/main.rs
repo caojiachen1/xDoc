@@ -668,6 +668,15 @@ fn find_doi(text: &str, require_label: bool) -> Option<String> {
         if !(4..=9).contains(&prefix.len()) || !prefix.chars().all(|ch| ch.is_ascii_digit()) {
             continue;
         }
+        let suffix = candidate.get(3 + slash + 1..).unwrap_or("");
+        if suffix
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .count()
+            < 4
+        {
+            continue;
+        }
         let mut before_start = start.saturating_sub(60);
         while before_start > 0 && !text.is_char_boundary(before_start) {
             before_start -= 1;
@@ -818,6 +827,15 @@ fn layout_lines(doc: &grobid_core::layout::Document) -> Vec<LayoutLine> {
 }
 
 fn title_boilerplate(value: &str) -> bool {
+    if value
+        .trim_start()
+        .chars()
+        .next()
+        .map(|ch| matches!(ch, '•' | '●' | '▪' | '◦'))
+        .unwrap_or(false)
+    {
+        return true;
+    }
     let lower = value.to_lowercase();
     [
         "contents lists",
@@ -887,6 +905,35 @@ fn author_like_line(value: &str) -> bool {
     }
     let digits = value.chars().filter(|ch| ch.is_ascii_digit()).count();
     parts.len() >= 2 && digits > 0 && value.chars().count() < 40
+}
+
+fn abstract_looks_like_author(value: &str) -> bool {
+    if value.chars().count() >= 300 {
+        return false;
+    }
+    let bracket_letters = value
+        .match_indices('[')
+        .filter_map(|(index, _)| {
+            let rest = value.get(index + 1..)?;
+            let end = rest.find(']')?;
+            Some(rest.get(..end).unwrap_or("").trim())
+        })
+        .filter(|marker| {
+            marker.len() == 1
+                && marker
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphabetic())
+        })
+        .count();
+    bracket_letters >= 2 && value.matches(',').count() >= 2 && !value.contains('.')
+}
+
+fn abstract_looks_like_highlights(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    trimmed.starts_with('•')
+        || trimmed.starts_with('●')
+        || trimmed.to_lowercase().starts_with("highlights")
+        || (value.chars().count() < 300 && (value.contains('•') || value.contains('●')))
 }
 
 fn affiliation_like_line(value: &str) -> bool {
@@ -1075,6 +1122,15 @@ fn should_replace_title(current: &str, candidate: &str) -> bool {
     if candidate == current {
         return false;
     }
+    if current
+        .trim_start()
+        .chars()
+        .next()
+        .map(|ch| matches!(ch, '•' | '●' | '▪' | '◦'))
+        .unwrap_or(false)
+    {
+        return true;
+    }
     if title_is_journal(current) {
         return true;
     }
@@ -1238,7 +1294,10 @@ fn abstract_from_layout(doc: &grobid_core::layout::Document, title: &str) -> Opt
     }
     let candidate = strip_abstract_heading(&compact_cjk_spaces(parts.join(" ").trim()));
     let length = candidate.chars().count();
-    if (80..=4000).contains(&length) {
+    if (80..=4000).contains(&length)
+        && !abstract_looks_like_author(&candidate)
+        && !abstract_looks_like_highlights(&candidate)
+    {
         Some(candidate)
     } else {
         None
@@ -1356,6 +1415,24 @@ fn recover_abstract(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_cor
             biblio.labeled_abstract = None;
         }
     }
+    if let Some(value) = biblio.abstract_.as_deref().map(str::trim).map(str::to_string) {
+        if abstract_looks_like_highlights(&value) {
+            biblio.abstract_ = None;
+            biblio.abstract_tokens.clear();
+            biblio.labeled_abstract = None;
+        }
+    }
+    if let Some(value) = biblio.abstract_.as_deref().map(str::trim).map(str::to_string) {
+        if value.chars().count() < 300
+            && !value.contains('.')
+            && !value.contains('。')
+            && abstract_looks_like_author(&value)
+        {
+            biblio.abstract_ = None;
+            biblio.abstract_tokens.clear();
+            biblio.labeled_abstract = None;
+        }
+    }
     let current = biblio.abstract_.as_deref().map(str::trim).unwrap_or("");
     let title = biblio.title.as_deref().map(str::trim).unwrap_or("");
     if current.chars().count() < 300 && !current.contains('.') && !current.contains('。') {
@@ -1422,7 +1499,12 @@ fn recover_abstract(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_cor
         .unwrap_or(rest.len());
     let candidate = strip_abstract_heading(&compact_cjk_spaces(rest[..end].trim()));
     let length = candidate.chars().count();
-    if length < 80 || length > 4000 || candidate == title {
+    if length < 80
+        || length > 4000
+        || candidate == title
+        || abstract_looks_like_author(&candidate)
+        || abstract_looks_like_highlights(&candidate)
+    {
         return;
     }
     biblio.abstract_ = Some(candidate);
