@@ -418,8 +418,18 @@ fn dehyphenize_line_break(value: &str) -> String {
 fn clean_person_part(value: &str) -> &str {
     value
         .trim()
-        .trim_matches(|ch: char| matches!(ch, ',' | ';' | ':' | '，' | '；' | '、' | '：'))
+        .trim_matches(|ch: char| matches!(ch, ',' | ';' | ':' | '，' | '；' | '、' | '：' | '[' | ']'))
         .trim()
+}
+
+fn plausible_role_name(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > 40 {
+        return false;
+    }
+    value.chars().all(|ch| {
+        ch.is_alphabetic() || ch.is_whitespace() || matches!(ch, '.' | '-' | '\'' | '’')
+    })
 }
 
 pub fn plausible_person(person: &Person) -> bool {
@@ -439,7 +449,7 @@ pub fn plausible_person(person: &Person) -> bool {
     }
     if name
         .chars()
-        .any(|ch| matches!(ch, '，' | '。' | '；' | '：' | '、' | '×' | '+' | '=' | '@'))
+        .any(|ch| matches!(ch, '，' | '。' | '；' | '：' | '、' | '×' | '+' | '=' | '@' | '[' | ']'))
     {
         return false;
     }
@@ -528,7 +538,12 @@ fn person_xml(person: &Person) -> Option<String> {
     };
     let mut out = String::new();
     out.push_str("<persName>");
-    if let Some(title) = person.title.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(title) = person
+        .title
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .filter(|s| java_compat() || plausible_role_name(s))
+    {
         out.push_str(&format!("<roleName>{}</roleName>", xml_text(title)));
     }
     if let Some(first) = first {
