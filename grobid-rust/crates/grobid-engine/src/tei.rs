@@ -422,7 +422,7 @@ fn clean_person_part(value: &str) -> &str {
         .trim()
 }
 
-fn plausible_person(person: &Person) -> bool {
+pub fn plausible_person(person: &Person) -> bool {
     let name = [
         person.first_name.as_deref(),
         person.middle_name.as_deref(),

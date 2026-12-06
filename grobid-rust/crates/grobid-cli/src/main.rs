@@ -754,6 +754,61 @@ fn recover_title(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_core::
     }
 }
 
+/// Cover pages often print the author after a `姓名` label while the header
+/// model tags that line as body text.  Recover it only when no plausible
+/// author survived, so normal article headers are never overridden.
+fn recover_author(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_core::layout::Document) {
+    if grobid_engine::tei::java_compat() {
+        return;
+    }
+    let has_plausible_author = biblio
+        .full_authors
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(grobid_engine::tei::plausible_person);
+    if has_plausible_author {
+        return;
+    }
+    let text = doc
+        .tokenizations
+        .iter()
+        .filter(|token| token.page <= 1)
+        .map(|token| token.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for marker in ["作者姓名", "作 者 姓 名", "姓 名", "姓名"] {
+        let Some(position) = text.find(marker) else {
+            continue;
+        };
+        let mut rest = text[position + marker.len()..].trim_start();
+        rest = rest.trim_start_matches([':', '：', ' ']);
+        let end = [
+            "学 科", "学科", "专 业", "专业", "学 号", "学号", "指 导", "指导", "学 院", "学院",
+            "完 成", "完成", "日 期", "日期", "摘 要", "摘要", "关键词", "目 录", "目录",
+        ]
+        .iter()
+        .filter_map(|label| rest.find(label))
+        .min()
+        .unwrap_or(rest.len());
+        let name = compact_cjk_spaces(rest[..end].trim());
+        let chars = name.chars().count();
+        if !(2..=12).contains(&chars) {
+            continue;
+        }
+        let mut person = grobid_core::data::Person::new();
+        person.last_name = Some(name.clone());
+        person.raw_name = Some(name.clone());
+        if !grobid_engine::tei::plausible_person(&person) {
+            continue;
+        }
+        biblio.authors = Some(name);
+        biblio.full_authors = Some(vec![person]);
+        return;
+    }
+}
+
 /// Corrected header metadata can lose a DOI that is printed in a separate
 /// line or split across layout tokens.  Java keeps the raw token; recover a
 /// syntactically valid DOI while leaving the Java-compat profile untouched.
@@ -842,6 +897,7 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
     );
     biblio.labeled_abstract = None;
     recover_title(&mut biblio, &doc);
+    recover_author(&mut biblio, &doc);
     recover_doi(&mut biblio, &header_section.tokenizations, &doc);
     if std::env::var_os("GROBID_TRACE_FUNDING").is_some() {
         eprintln!("header funding={:?}", biblio.funding);
@@ -1701,6 +1757,7 @@ fn cmd_processheader(args: &[String]) -> Result<(), String> {
         &lexicon,
     );
     recover_title(&mut biblio, &doc);
+    recover_author(&mut biblio, &doc);
     recover_doi(&mut biblio, &section.tokenizations, &doc);
     if args.iter().any(|a| a == "--debug") {
         for person in biblio.full_authors.as_deref().unwrap_or(&[]) {
