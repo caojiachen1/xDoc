@@ -694,6 +694,26 @@ fn find_doi(text: &str, require_label: bool) -> Option<String> {
 
 /// Corrected output keeps the title printed on Chinese report covers even when
 /// the header model tags the label line as ordinary text.
+fn compact_cjk_spaces(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if ch.is_whitespace() {
+            let previous = chars[..index].iter().rev().copied().find(|c| !c.is_whitespace());
+            let next = chars[index + 1..].iter().copied().find(|c| !c.is_whitespace());
+            let is_cjk = |c: Option<char>| {
+                c.map(|value| ('\u{4e00}'..='\u{9fff}').contains(&value))
+                    .unwrap_or(false)
+            };
+            if is_cjk(previous) && is_cjk(next) {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn recover_title(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_core::layout::Document) {
     if grobid_engine::tei::java_compat() {
         return;
@@ -726,9 +746,9 @@ fn recover_title(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_core::
             .filter_map(|label| rest.find(label))
             .min()
             .unwrap_or(rest.len());
-        let title = rest[..end].trim();
+        let title = compact_cjk_spaces(rest[..end].trim());
         if (4..=200).contains(&title.chars().count()) {
-            biblio.title = Some(title.to_string());
+            biblio.title = Some(title);
             return;
         }
     }
