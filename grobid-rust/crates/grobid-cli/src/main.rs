@@ -734,7 +734,7 @@ fn strip_abstract_heading(value: &str) -> String {
     let mut value = value.trim();
     for prefix in ["abstract", "Abstract", "ABSTRACT", "摘 要", "摘要"] {
         if let Some(rest) = value.strip_prefix(prefix) {
-            value = rest.trim_start_matches([':', '：', ' ', '—', '-']);
+            value = rest.trim_start_matches([':', '：', ' ', '—', '–', '-', '\u{f02d}']);
             break;
         }
     }
@@ -845,6 +845,8 @@ fn title_boilerplate(value: &str) -> bool {
         "http://",
         "rare metals",
         "chemical letters",
+        "chinese chemical letters",
+        "abstracts",
         "copyright",
     ]
     .iter()
@@ -917,6 +919,51 @@ fn title_continuation_like(value: &str) -> bool {
         && value.chars().any(|ch| ch.is_alphabetic())
 }
 
+fn title_is_journal(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    lower == "chinese chemical letters"
+        || lower.starts_with("rsc.li")
+        || lower.contains("new carbon materials")
+        || lower.contains("abstracts")
+}
+
+fn trim_title_author_suffix(value: &str) -> String {
+    let mut title = value.to_string();
+    for marker in [" 1 ,", " 2 ,", " a ,", " b ,", " c ,"] {
+        if let Some(position) = title.find(marker) {
+            let before = &title[..position];
+            let mut words = before.split_whitespace().collect::<Vec<_>>();
+            if words.len() > 2 {
+                words.truncate(words.len() - 2);
+                title = words.join(" ");
+                break;
+            }
+        }
+    }
+    if let Some(position) = title.find(" * †") {
+        let before = &title[..position];
+        let mut words = before.split_whitespace().collect::<Vec<_>>();
+        if words.len() > 2 {
+            words.truncate(words.len() - 2);
+            title = words.join(" ");
+        }
+    }
+    let date_prefix = title
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let date_parts = date_prefix.split_whitespace().collect::<Vec<_>>();
+    if date_parts.len() == 3
+        && date_parts[0].chars().all(|ch| ch.is_ascii_digit())
+        && date_parts[1].chars().all(|ch| ch.is_ascii_alphabetic())
+        && date_parts[2].chars().all(|ch| ch.is_ascii_digit())
+    {
+        title = title[date_prefix.len()..].trim().to_string();
+    }
+    title
+}
+
 fn clean_title_text(value: &str) -> String {
     let mut title = compact_cjk_spaces(value.trim());
     if let Some(rest) = title.strip_prefix("z ") {
@@ -931,10 +978,28 @@ fn clean_title_text(value: &str) -> String {
             break;
         }
     }
+    if let Some(position) = title.to_lowercase().rfind("abstracts") {
+        let suffix = title[position + "abstracts".len()..].trim();
+        if suffix.chars().count() >= 12 {
+            title = suffix.to_string();
+        }
+    }
     if let Some(bracket) = title.rfind(']') {
         let suffix = title[bracket + 1..].trim();
         if suffix.chars().count() >= 12 {
             title = suffix.to_string();
+        }
+    }
+    if let Some(position) = title.find(") ") {
+        let prefix = &title[..position + 1];
+        let digits = prefix.chars().filter(|ch| ch.is_ascii_digit()).count();
+        if digits >= 4 {
+            let suffix = title[position + 2..]
+                .trim_start_matches(|ch: char| ch.is_ascii_digit() || ch.is_whitespace())
+                .trim();
+            if suffix.chars().count() >= 12 {
+                title = suffix.to_string();
+            }
         }
     }
     let lower = title.to_lowercase();
@@ -942,6 +1007,7 @@ fn clean_title_text(value: &str) -> String {
         title.truncate(title.len() - " abstract".len());
         title = title.trim().to_string();
     }
+    title = trim_title_author_suffix(&title);
     title = title
         .trim()
         .trim_end_matches(['*', '†', '‡', '#'])
@@ -1003,6 +1069,9 @@ fn should_replace_title(current: &str, candidate: &str) -> bool {
     }
     if candidate == current {
         return false;
+    }
+    if title_is_journal(current) {
+        return true;
     }
     if candidate.contains(current) && candidate.chars().count() > current.chars().count() + 8 {
         return true;
@@ -1273,6 +1342,14 @@ fn expand_cjk_author_line(
 fn recover_abstract(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_core::layout::Document) {
     if grobid_engine::tei::java_compat() {
         return;
+    }
+    if let Some(value) = biblio.abstract_.as_deref().map(str::trim).map(str::to_string) {
+        let cleaned = strip_abstract_heading(&value);
+        if cleaned != value {
+            biblio.abstract_ = Some(cleaned);
+            biblio.abstract_tokens.clear();
+            biblio.labeled_abstract = None;
+        }
     }
     let current = biblio.abstract_.as_deref().map(str::trim).unwrap_or("");
     let title = biblio.title.as_deref().map(str::trim).unwrap_or("");
