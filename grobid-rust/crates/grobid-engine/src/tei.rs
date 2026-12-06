@@ -961,6 +961,127 @@ fn parse_marker_numbers(inner: &str) -> Option<(Vec<String>, bool)> {
     }
 }
 
+fn has_three_digit_bracket(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find('[') {
+        let Some(end) = rest[start..].find(']') else {
+            return false;
+        };
+        let inner = &rest[start + 1..start + end];
+        if inner.len() == 3 && inner.chars().all(|ch| ch.is_ascii_digit()) {
+            return true;
+        }
+        rest = &rest[start + end + 1..];
+    }
+    false
+}
+
+fn looks_like_crystal_direction(text: &str, start: usize, end: usize) -> bool {
+    let inner = text[start + 1..end - 1].trim();
+    if inner.len() != 3 || !inner.chars().all(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    let before: String = text[..start]
+        .chars()
+        .rev()
+        .take(80)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let after: String = text[end..].chars().take(40).collect();
+    let nearby = format!("{} {}", before.to_lowercase(), after.to_lowercase());
+    if has_three_digit_bracket(&nearby) {
+        return true;
+    }
+    [
+        "along",
+        "orientation",
+        "oriented",
+        "direction",
+        "plane",
+        "surface",
+        "crystal",
+        "crystallographic",
+        "axis",
+        "lattice",
+    ]
+    .iter()
+    .any(|keyword| nearby.contains(keyword))
+}
+
+fn marker_numbers_resolved(text: &str, targets: &std::collections::HashMap<String, usize>) -> bool {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('[')
+        || !trimmed.ends_with(']')
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || "[] ,-–—".contains(ch))
+    {
+        return true;
+    }
+    let mut saw_number = false;
+    let mut digits = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            saw_number = true;
+            if !targets.contains_key(&digits) {
+                return false;
+            }
+            digits.clear();
+        }
+    }
+    if !digits.is_empty() {
+        saw_number = true;
+        if !targets.contains_key(&digits) {
+            return false;
+        }
+    }
+    saw_number
+}
+
+fn render_resolved_bracket_cluster(
+    text: &str,
+    targets: &std::collections::HashMap<String, usize>,
+) -> Option<(String, usize)> {
+    let mut rest = text;
+    let mut out = String::new();
+    let mut count = 0usize;
+    while let Some(start) = rest.find('[') {
+        out.push_str(&xml_text(&rest[..start]));
+        let end = start + rest[start..].find(']')? + 1;
+        let marker = &rest[start..end];
+        let inner = marker.trim_start_matches('[').trim_end_matches(']');
+        let (numbers, ranged) = parse_marker_numbers(inner)?;
+        if numbers.iter().any(|number| !targets.contains_key(number)) {
+            return None;
+        }
+        for (index, number) in numbers.iter().enumerate() {
+            let display = if ranged || numbers.len() == 1 {
+                format!("[{number}]")
+            } else if index == 0 {
+                format!("[{number},")
+            } else if index + 1 == numbers.len() {
+                format!("{number}]")
+            } else {
+                format!("{number},")
+            };
+            let target = targets.get(number).copied()?;
+            out.push_str(&format!(
+                "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                target,
+                xml_text(&display)
+            ));
+            count += 1;
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(&xml_text(rest));
+    Some((out, count))
+}
+
 fn emit_text_bibr(
     out: &mut String,
     text: &str,
@@ -977,6 +1098,16 @@ fn emit_text_bibr(
         };
         let end = start + end_rel + 1;
         let marker = &rest[start..end];
+        if !java_compat() && looks_like_crystal_direction(rest, start, end) {
+            out.push_str(&xml_text(marker));
+            rest = &rest[end..];
+            continue;
+        }
+        if !java_compat() && !marker_numbers_resolved(marker, targets) {
+            out.push_str(&xml_text(marker));
+            rest = &rest[end..];
+            continue;
+        }
         if suppress_leading_bracket && start == 0 {
             suppress_leading_bracket = false;
             let inner = marker.trim_start_matches('[').trim_end_matches(']');
@@ -1012,11 +1143,22 @@ fn emit_text_bibr(
             groups += 1;
         }
         if groups > 1 {
-            out.push_str(&format!(
-                "<ref type=\"bibr\">{}</ref>",
-                xml_text(&rest[start..combined_end])
-            ));
-            *counter += 1;
+            if !java_compat() {
+                if let Some((rendered, count)) =
+                    render_resolved_bracket_cluster(&rest[start..combined_end], targets)
+                {
+                    out.push_str(&rendered);
+                    *counter += count;
+                } else {
+                    out.push_str(&xml_text(&rest[start..combined_end]));
+                }
+            } else {
+                out.push_str(&format!(
+                    "<ref type=\"bibr\">{}</ref>",
+                    xml_text(&rest[start..combined_end])
+                ));
+                *counter += 1;
+            }
             rest = &rest[combined_end..];
             continue;
         }
@@ -1056,6 +1198,20 @@ fn emit_text_bibr(
     emit_text_authors(out, rest, counter, targets);
 }
 
+fn push_unresolved_bibr(out: &mut String, text: &str, counter: &mut usize, html: bool) {
+    let escaped = if html {
+        html_encode(text)
+    } else {
+        xml_text(text)
+    };
+    if java_compat() {
+        out.push_str(&format!("<ref type=\"bibr\">{escaped}</ref>"));
+        *counter += 1;
+    } else {
+        out.push_str(&escaped);
+    }
+}
+
 fn emit_text_authors(
     out: &mut String,
     text: &str,
@@ -1091,6 +1247,9 @@ fn find_author_span(
     let lower = text.to_ascii_lowercase();
     let mut best: Option<(usize, usize, usize)> = None;
     for (key, value) in targets {
+        if *value == usize::MAX {
+            continue;
+        }
         let Some(spec) = key.strip_prefix("author:") else {
             continue;
         };
@@ -1240,6 +1399,9 @@ fn find_author_target(
         let Some(target) = targets.get(&key).copied() else {
             continue;
         };
+        if target == usize::MAX {
+            continue;
+        }
         candidates += 1;
         match found {
             Some(existing) if existing != target => return None,
@@ -1289,6 +1451,14 @@ fn emit_bibr(
     keep_unsolved_callout: bool,
 ) {
     let trimmed = text.trim();
+    if !java_compat() && targets.is_empty() {
+        out.push_str(&xml_text(text));
+        return;
+    }
+    if !java_compat() && !marker_numbers_resolved(trimmed, targets) {
+        out.push_str(&xml_text(text));
+        return;
+    }
     if java_compat()
         && trimmed.starts_with('[')
         && trimmed.ends_with(']')
@@ -1356,11 +1526,20 @@ fn emit_bibr(
         groups += 1;
     }
     if groups > 1 && cursor == bytes.len() {
-        out.push_str(&format!(
-            "<ref type=\"bibr\">{}</ref>",
-            xml_text(trimmed)
-        ));
-        *counter += 1;
+        if !java_compat() {
+            if let Some((rendered, count)) = render_resolved_bracket_cluster(trimmed, targets) {
+                out.push_str(&rendered);
+                *counter += count;
+            } else {
+                out.push_str(&xml_text(trimmed));
+            }
+        } else {
+            out.push_str(&format!(
+                "<ref type=\"bibr\">{}</ref>",
+                xml_text(trimmed)
+            ));
+            *counter += 1;
+        }
         return;
     }
     let mut rest = trimmed;
@@ -1376,13 +1555,10 @@ fn emit_bibr(
                         target,
                         html_encode(segment)
                     ));
+                    *counter += 1;
                 } else {
-                    out.push_str(&format!(
-                        "<ref type=\"bibr\">{}</ref>",
-                        html_encode(segment)
-                    ));
+                    push_unresolved_bibr(out, segment, counter, true);
                 }
-                *counter += 1;
                 start = end;
             }
         }
@@ -1394,13 +1570,10 @@ fn emit_bibr(
                     target,
                     html_encode(segment)
                 ));
+                *counter += 1;
             } else {
-                out.push_str(&format!(
-                    "<ref type=\"bibr\">{}</ref>",
-                    html_encode(segment)
-                ));
+                push_unresolved_bibr(out, segment, counter, true);
             }
-            *counter += 1;
         }
         return;
     }
@@ -1460,16 +1633,17 @@ fn emit_bibr(
                                         format!("{number},")
                                     };
                                     match targets.get(*number) {
-                                        Some(target) => out.push_str(&format!(
-                                            "<ref type=\"bibr\" target=\"#b{target}\">{}</ref>",
-                                            xml_text(&display)
-                                        )),
-                                        None => out.push_str(&format!(
-                                            "<ref type=\"bibr\">{}</ref>",
-                                            xml_text(&display)
-                                        )),
+                                        Some(target) => {
+                                            out.push_str(&format!(
+                                                "<ref type=\"bibr\" target=\"#b{target}\">{}</ref>",
+                                                xml_text(&display)
+                                            ));
+                                            *counter += 1;
+                                        }
+                                        None => push_unresolved_bibr(
+                                            out, &display, counter, false,
+                                        ),
                                     }
-                                    *counter += 1;
                                 }
                                 rest = &rest[end..];
                                 continue;
@@ -1477,11 +1651,7 @@ fn emit_bibr(
                         }
                         out.push_str(&xml_text(marker));
                     } else {
-                        out.push_str(&format!(
-                            "<ref type=\"bibr\">{}</ref>",
-                            xml_text(marker)
-                        ));
-                        *counter += 1;
+                        push_unresolved_bibr(out, marker, counter, false);
                     }
                     rest = &rest[end..];
                     continue;
@@ -1518,15 +1688,12 @@ fn emit_bibr(
                 None => {
                     if java_compat() {
                         out.push_str(&xml_text(marker));
+                        *counter += 1;
                     } else {
-                        out.push_str(&format!(
-                            "<ref type=\"bibr\">{}</ref>",
-                            xml_text(marker)
-                        ));
+                        push_unresolved_bibr(out, marker, counter, false);
                     }
                 }
             }
-            *counter += 1;
             rest = &rest[end..];
         } else {
             break;
@@ -1539,13 +1706,10 @@ fn emit_bibr(
                 target,
                 xml_text(trimmed)
             ));
+            *counter += 1;
         } else {
-            out.push_str(&format!(
-                "<ref type=\"bibr\">{}</ref>",
-                xml_text(trimmed)
-            ));
+            push_unresolved_bibr(out, trimmed, counter, false);
         }
-        *counter += 1;
         return;
     }
     if !rest.trim().is_empty() {
@@ -1554,17 +1718,16 @@ fn emit_bibr(
             for part in [left, right] {
                 let display = part.trim_end();
                 match find_author_target(display, targets) {
-                    Some(target) => out.push_str(&format!(
-                        "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
-                        target,
-                        html_encode(display)
-                    )),
-                    None => out.push_str(&format!(
-                        "<ref type=\"bibr\">{}</ref>",
-                        html_encode(display)
-                    )),
+                    Some(target) => {
+                        out.push_str(&format!(
+                            "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
+                            target,
+                            html_encode(display)
+                        ));
+                        *counter += 1;
+                    }
+                    None => push_unresolved_bibr(out, display, counter, true),
                 }
-                *counter += 1;
             }
         } else if let Some(target) = find_author_target(trimmed_rest, targets) {
             out.push_str(&format!(
@@ -1613,7 +1776,8 @@ fn emit_bibr(
                 xml_text(trimmed_rest)
             ));
             *counter += 1;
-        } else if keep_unsolved_callout
+        } else if java_compat()
+            && keep_unsolved_callout
             && (trimmed_rest.starts_with('(') || trimmed_rest.starts_with('['))
         {
             out.push_str(&format!(
@@ -1713,10 +1877,19 @@ fn write_section(
                     if !out.ends_with(' ') && !out.ends_with("<p>") {
                         out.push(' ');
                     }
-                    out.push_str(&format!(
-                        "<ref type=\"bibr\">{}</ref>",
-                        xml_text(&combined)
-                    ));
+                    if java_compat() {
+                        out.push_str(&format!(
+                            "<ref type=\"bibr\">{}</ref>",
+                            xml_text(&combined)
+                        ));
+                    } else if let Some((rendered, count)) =
+                        render_resolved_bracket_cluster(&combined, targets)
+                    {
+                        out.push_str(&rendered);
+                        *ref_counter += count;
+                    } else {
+                        out.push_str(&xml_text(&combined));
+                    }
                     if text.ends_with(|ch: char| ch.is_whitespace()) && !out.ends_with(' ') {
                         out.push(' ');
                     }
@@ -1775,6 +1948,16 @@ fn write_section(
                         }
                         found
                     };
+                    if !java_compat()
+                        && !text.trim().is_empty()
+                        && text.trim().chars().all(|ch| ch.is_ascii_digit())
+                        && (!*superscript
+                            || out.trim_end().ends_with(['∑', '=', '/', '+', '−', '×']))
+                    {
+                        out.push_str(&xml_text(text));
+                        index += 1;
+                        continue;
+                    }
                     if java_compat()
                         && previous_bibr
                         && text.trim().starts_with('[')
@@ -1810,7 +1993,9 @@ fn write_section(
                 }
                 crate::bodyassembly::Inline::Superscript(text) => {
                     let accepted = superscript_policy() != Some(false);
-                    if accepted {
+                    let math_context =
+                        out.trim_end().ends_with(['∑', '=', '/', '+', '−', '×', '^']);
+                    if accepted && !(!java_compat() && math_context) {
                         if let Some(target) = targets.get(text.trim()).copied() {
                             out.push_str(&format!(
                                 "<ref type=\"bibr\" target=\"#b{}\">{}</ref>",
@@ -2646,6 +2831,14 @@ fn write_header_funders(out: &mut String, biblio: &BiblioItem) {
         }
     }
     for (name, group) in groups {
+        if !java_compat()
+            && name
+                .as_deref()
+                .map(|value| value.trim().is_empty() || value.eq_ignore_ascii_case("unknown"))
+                .unwrap_or(true)
+        {
+            continue;
+        }
         let funder = group
             .first()
             .and_then(|funding| funding.funder.clone())

@@ -1,0 +1,45 @@
+{
+  "description": "Hand-checked citation and funding expectations from the PDFs. These are semantic checks, not a copy of Java GROBID output.",
+  "cases": [
+    {
+      "name": "miller_indices_stay_text",
+      "alto": "oracle/work/sic/corpus/alto/06f3c011e5e1ec62.alto.xml",
+      "forbidden": [
+        "<ref[^>]*>\\[100\\]</ref>",
+        "<ref[^>]*>\\[110\\]</ref>",
+        "<ref[^>]*>\\[111\\]</ref>"
+      ],
+      "max_unresolved": 0
+    },
+    {
+      "name": "equation_indices_stay_text",
+      "alto": "oracle/work/sic/corpus/alto/76c59a996b9898fa.alto.xml",
+      "forbidden": [
+        "<ref[^>]*>2</ref>"
+      ],
+      "max_unresolved": 0
+    },
+    {
+      "name": "adjacent_numeric_citations_split",
+      "alto": "oracle/work/corpus/alto/test_Grobid_1_05452615.alto.xml",
+      "forbidden": [
+        "<ref type=\"bibr\">"
+      ],
+      "min_resolved": 30,
+      "max_unresolved": 0
+    },
+    {
+      "name": "acknowledgement_funders_promoted",
+      "alto": "oracle/work/sic/corpus/alto/6dc85a76c4e9ad2a.alto.xml",
+      "required": [
+        "<orgName type=\"full\">National Natural Science Foundation of China</orgName>",
+        "Guangdong Basic and Applied Basic Research Foundation",
+        "Shenzhen Science and Technology Program"
+      ],
+      "forbidden": [
+        "<orgName type=\"full\">unknown</orgName>"
+      ],
+      "max_unresolved": 0
+    }
+  ]
+}

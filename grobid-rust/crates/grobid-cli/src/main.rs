@@ -555,6 +555,17 @@ fn zone_fundings(
             }
         }
     }
+    if fundings.is_empty() && !grobid_engine::tei::java_compat() {
+        let tokens = grobid_engine::fulltext::get_body_tokenizations(doc, pieces);
+        let text = grobid_core::layout::Document::normalize_tokens_text(&tokens);
+        if !text.trim().is_empty() {
+            if let Some((_, parsed)) =
+                grobid_engine::funding::processing_string(&text, funding_model, lexicon)
+            {
+                fundings.extend(parsed.fundings);
+            }
+        }
+    }
     fundings
 }
 
@@ -1229,10 +1240,18 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
             if trimmed.chars().count() < 2 {
                 continue;
             }
-            reference_targets.insert(
-                format!("author:{}|{}", trimmed.to_lowercase(), key_year),
-                item_index,
-            );
+            let key = format!("author:{}|{}", trimmed.to_lowercase(), key_year);
+            if !grobid_engine::tei::java_compat() {
+                if let Some(previous) = reference_targets.get(&key).copied() {
+                    if previous != item_index {
+                        reference_targets.insert(key, usize::MAX);
+                    }
+                } else {
+                    reference_targets.insert(key, item_index);
+                }
+            } else {
+                reference_targets.insert(key, item_index);
+            }
         }
     }
     let mut annex_reference_targets = reference_targets.clone();
