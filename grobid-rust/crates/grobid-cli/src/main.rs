@@ -870,8 +870,9 @@ fn title_like(value: &str) -> bool {
         .filter(|ch| ('\u{4e00}'..='\u{9fff}').contains(ch))
         .count();
     let words = value.split_whitespace().count();
+    let compact_english = !value.contains(char::is_whitespace) && letters >= 12;
     letters >= 4
-        && (cjk >= 6 || words >= 5 || value.contains(':'))
+        && (cjk >= 6 || words >= 5 || compact_english || value.contains(':'))
         && !value.chars().all(|ch| ch.is_ascii_digit())
 }
 
@@ -992,8 +993,12 @@ fn clean_title_text(value: &str) -> String {
     }
     if let Some(position) = title.find(") ") {
         let prefix = &title[..position + 1];
-        let digits = prefix.chars().filter(|ch| ch.is_ascii_digit()).count();
-        if digits >= 4 {
+        let has_year = prefix
+            .split(|ch: char| !ch.is_ascii_digit())
+            .any(|part| {
+                part.len() == 4 && (part.starts_with("19") || part.starts_with("20"))
+            });
+        if has_year {
             let suffix = title[position + 2..]
                 .trim_start_matches(|ch: char| ch.is_ascii_digit() || ch.is_whitespace())
                 .trim();
