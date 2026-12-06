@@ -422,8 +422,57 @@ fn clean_person_part(value: &str) -> &str {
         .trim()
 }
 
+fn plausible_person(person: &Person) -> bool {
+    let name = [
+        person.first_name.as_deref(),
+        person.middle_name.as_deref(),
+        person.last_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    if name.is_empty() {
+        return false;
+    }
+    if name
+        .chars()
+        .any(|ch| matches!(ch, '，' | '。' | '；' | '：' | '、' | '×' | '+' | '=' | '@'))
+    {
+        return false;
+    }
+    if name.ends_with('-')
+        || name
+            .chars()
+            .next()
+            .map(|ch| matches!(ch, '，' | '。' | '；' | '：' | '、' | '-'))
+            .unwrap_or(false)
+    {
+        return false;
+    }
+    if name.chars().any(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    let cjk_count = name.chars().filter(|ch| ('\u{4e00}'..='\u{9fff}').contains(ch)).count();
+    if cjk_count > 4 {
+        return false;
+    }
+    if name.split_whitespace().count() > 5 {
+        return false;
+    }
+    !matches!(
+        name.as_str(),
+        "具有" | "且在" | "同时" | "以及" | "其中" | "因此" | "然而" | "此外" | "本文"
+    )
+}
+
 fn person_xml(person: &Person) -> Option<String> {
     if person.first_name.is_none() && person.middle_name.is_none() && person.last_name.is_none() {
+        return None;
+    }
+    if !java_compat() && !plausible_person(person) {
         return None;
     }
     let first = person.first_name.as_deref().filter(|s| !s.is_empty());
@@ -640,6 +689,10 @@ fn write_author_block(out: &mut String, biblio: &BiblioItem, nb_tag: usize) {
         if author.first_name.is_none() && author.middle_name.is_none() && author.last_name.is_none() {
             continue;
         }
+        let person = person_xml(author);
+        if !java_compat() && person.is_none() {
+            continue;
+        }
         tabs(out, nb_tag);
         if Some(aut_rank) == contact {
             out.push_str("<author role=\"corresp\">\n");
@@ -647,7 +700,7 @@ fn write_author_block(out: &mut String, biblio: &BiblioItem, nb_tag: usize) {
             out.push_str("<author>\n");
         }
         tabs(out, nb_tag + 1);
-        if let Some(person) = person_xml(author) {
+        if let Some(person) = person {
             out.push_str(&person);
         }
         out.push('\n');
@@ -2325,8 +2378,12 @@ fn write_reference(out: &mut String, item: &BiblioItem, index: usize) {
         out.push_str("\t\t\t\t\t<title/>\n");
     }
     for author in item.full_authors.as_deref().unwrap_or(&[]) {
+        let person = person_xml(author);
+        if !java_compat() && person.is_none() {
+            continue;
+        }
         out.push_str("\t\t\t\t\t<author>");
-        if let Some(person) = person_xml(author) {
+        if let Some(person) = person {
             out.push_str(&person);
         }
         out.push_str("</author>\n");
