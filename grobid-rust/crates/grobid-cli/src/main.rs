@@ -692,6 +692,48 @@ fn find_doi(text: &str, require_label: bool) -> Option<String> {
     best.map(|(_, doi)| doi)
 }
 
+/// Corrected output keeps the title printed on Chinese report covers even when
+/// the header model tags the label line as ordinary text.
+fn recover_title(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_core::layout::Document) {
+    if grobid_engine::tei::java_compat() {
+        return;
+    }
+    if biblio
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some()
+    {
+        return;
+    }
+    let text = doc
+        .tokenizations
+        .iter()
+        .filter(|token| token.page <= 1)
+        .map(|token| token.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for marker in ["题 目", "题目"] {
+        let Some(position) = text.find(marker) else {
+            continue;
+        };
+        let mut rest = text[position + marker.len()..].trim_start();
+        rest = rest.trim_start_matches([':', '：', ' ']);
+        let end = ["姓 名", "姓名", "学 院", "学院", "专 业", "专业", "学 号", "学号", "摘 要", "摘要"]
+            .iter()
+            .filter_map(|label| rest.find(label))
+            .min()
+            .unwrap_or(rest.len());
+        let title = rest[..end].trim();
+        if (4..=200).contains(&title.chars().count()) {
+            biblio.title = Some(title.to_string());
+            return;
+        }
+    }
+}
+
 /// Corrected header metadata can lose a DOI that is printed in a separate
 /// line or split across layout tokens.  Java keeps the raw token; recover a
 /// syntactically valid DOI while leaving the Java-compat profile untouched.
@@ -779,6 +821,7 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
         &lexicon,
     );
     biblio.labeled_abstract = None;
+    recover_title(&mut biblio, &doc);
     recover_doi(&mut biblio, &header_section.tokenizations, &doc);
     if std::env::var_os("GROBID_TRACE_FUNDING").is_some() {
         eprintln!("header funding={:?}", biblio.funding);
@@ -1637,6 +1680,7 @@ fn cmd_processheader(args: &[String]) -> Result<(), String> {
         &models,
         &lexicon,
     );
+    recover_title(&mut biblio, &doc);
     recover_doi(&mut biblio, &section.tokenizations, &doc);
     if args.iter().any(|a| a == "--debug") {
         for person in biblio.full_authors.as_deref().unwrap_or(&[]) {
