@@ -455,6 +455,9 @@ pub fn plausible_person(person: &Person) -> bool {
     if name.chars().any(|ch| ch.is_ascii_digit()) {
         return false;
     }
+    if name.starts_with("U C ") {
+        return false;
+    }
     const INSTITUTION_WORDS: &[&str] = &[
         "university",
         "universit",
@@ -470,6 +473,7 @@ pub fn plausible_person(person: &Person) -> bool {
         "corporation",
         "center",
         "centre",
+        "berkeley",
         "ltd",
         "gmbh",
     ];

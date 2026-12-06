@@ -708,6 +708,23 @@ fn compact_cjk_spaces(value: &str) -> String {
             if is_cjk(previous) && is_cjk(next) {
                 continue;
             }
+            let is_cjk_punct = |value: Option<char>| {
+                value
+                    .map(|value| matches!(value, '，' | '。' | '；' | '：' | '、' | '（' | '）' | '《' | '》'))
+                    .unwrap_or(false)
+            };
+            if is_cjk_punct(previous) || is_cjk_punct(next) {
+                continue;
+            }
+            if previous
+                .map(|value| matches!(value, '-' | '/' | '–'))
+                .unwrap_or(false)
+                || next
+                    .map(|value| matches!(value, '-' | '/' | '–'))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
         }
         out.push(ch);
     }
@@ -752,6 +769,65 @@ fn recover_title(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_core::
             return;
         }
     }
+}
+
+/// Corrected output should not keep a journal cover title as the abstract.
+/// When the header model copied an earlier page line, recover the paragraph
+/// printed after an explicit `Abstract`/`摘要` heading.
+fn recover_abstract(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_core::layout::Document) {
+    if grobid_engine::tei::java_compat() {
+        return;
+    }
+    let current = biblio.abstract_.as_deref().map(str::trim).unwrap_or("");
+    let title = biblio.title.as_deref().map(str::trim).unwrap_or("");
+    let text = doc
+        .tokenizations
+        .iter()
+        .filter(|token| token.page <= 3)
+        .map(|token| token.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = text.to_lowercase();
+    let marker = ["abstract", "摘 要", "摘要"]
+        .iter()
+        .filter_map(|needle| lower.find(needle).or_else(|| text.find(needle)))
+        .min();
+    let Some(marker) = marker else {
+        return;
+    };
+    let mut needs_recovery = current.is_empty() || current.chars().count() < 300;
+    if !needs_recovery && current.chars().count() > 40 {
+        if let Some(position) = text.find(current) {
+            if position < marker {
+                needs_recovery = true;
+            }
+        }
+    }
+    if !needs_recovery {
+        return;
+    }
+    let mut rest = text[marker..].trim_start();
+    for prefix in ["abstract", "Abstract", "ABSTRACT", "摘 要", "摘要"] {
+        if let Some(stripped) = rest.strip_prefix(prefix) {
+            rest = stripped.trim_start();
+            break;
+        }
+    }
+    rest = rest.trim_start_matches([':', '：', ' ', '—', '-']);
+    let end = ["introduction", "1. introduction", "keywords", "key words", "关键词", "acm reference"]
+        .iter()
+        .filter_map(|label| rest.to_lowercase().find(label))
+        .min()
+        .unwrap_or(rest.len());
+    let candidate = compact_cjk_spaces(rest[..end].trim());
+    let length = candidate.chars().count();
+    if length < 80 || length > 4000 || candidate == title {
+        return;
+    }
+    biblio.abstract_ = Some(candidate);
+    biblio.abstract_tokens.clear();
+    biblio.labeled_abstract = None;
 }
 
 /// Cover pages often print the author after a `姓名` label while the header
@@ -897,6 +973,7 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
     );
     biblio.labeled_abstract = None;
     recover_title(&mut biblio, &doc);
+    recover_abstract(&mut biblio, &doc);
     recover_author(&mut biblio, &doc);
     recover_doi(&mut biblio, &header_section.tokenizations, &doc);
     if std::env::var_os("GROBID_TRACE_FUNDING").is_some() {
@@ -1757,6 +1834,7 @@ fn cmd_processheader(args: &[String]) -> Result<(), String> {
         &lexicon,
     );
     recover_title(&mut biblio, &doc);
+    recover_abstract(&mut biblio, &doc);
     recover_author(&mut biblio, &doc);
     recover_doi(&mut biblio, &section.tokenizations, &doc);
     if args.iter().any(|a| a == "--debug") {
