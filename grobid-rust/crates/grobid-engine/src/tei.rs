@@ -415,28 +415,57 @@ fn dehyphenize_line_break(value: &str) -> String {
     out
 }
 
+fn clean_person_part(value: &str) -> &str {
+    value
+        .trim()
+        .trim_matches(|ch: char| matches!(ch, ',' | ';' | ':' | '，' | '；' | '、' | '：'))
+        .trim()
+}
+
 fn person_xml(person: &Person) -> Option<String> {
     if person.first_name.is_none() && person.middle_name.is_none() && person.last_name.is_none() {
         return None;
     }
+    let first = person.first_name.as_deref().filter(|s| !s.is_empty());
+    let first = if java_compat() {
+        first
+    } else {
+        first
+            .map(clean_person_part)
+            .filter(|value| !value.is_empty())
+    };
+    let middle = person.middle_name.as_deref().filter(|s| !s.is_empty());
+    let middle = if java_compat() {
+        middle
+    } else {
+        middle
+            .map(clean_person_part)
+            .filter(|value| !value.is_empty())
+    };
+    let last = person.last_name.as_deref().filter(|s| !s.is_empty());
+    let last = if java_compat() {
+        last
+    } else {
+        last.map(clean_person_part).filter(|value| !value.is_empty())
+    };
     let mut out = String::new();
     out.push_str("<persName>");
     if let Some(title) = person.title.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!("<roleName>{}</roleName>", xml_text(title)));
     }
-    if let Some(first) = person.first_name.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(first) = first {
         out.push_str(&format!(
             "<forename type=\"first\">{}</forename>",
             xml_text(first)
         ));
     }
-    if let Some(middle) = person.middle_name.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(middle) = middle {
         out.push_str(&format!(
             "<forename type=\"middle\">{}</forename>",
             xml_text(middle)
         ));
     }
-    if let Some(last) = person.last_name.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(last) = last {
         out.push_str(&format!(
             "<surname>{}</surname>",
             xml_text(&dehyphenize_line_break(last))
@@ -2840,6 +2869,83 @@ pub fn to_tei_document(
     }
 }
 
+/// Repairs the whitespace and truncation patterns that PDF line wrapping
+/// leaves in a funder name.  Only used by the corrected profile.
+fn normalize_funder_name(value: &str) -> Option<String> {
+    let mut name = value.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let mut repaired = String::with_capacity(name.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        repaired.push(ch);
+        index += 1;
+        if ch != '-' {
+            continue;
+        }
+        let mut next = index;
+        while next < chars.len() && chars[next].is_whitespace() {
+            next += 1;
+        }
+        if next < chars.len() && chars[next].is_ascii_lowercase() {
+            // `Develop- ment` / `High- end`: the hyphen was a line-break
+            // artifact, so drop the whitespace that followed it.
+            index = next;
+        } else if next > index {
+            repaired.push(' ');
+            index = next;
+        }
+    }
+    name = repaired;
+    if let Some(open) = name.find('(') {
+        if !name[open..].contains(')') {
+            name.truncate(open);
+        }
+    }
+    let mut spaced = String::with_capacity(name.len());
+    let chars: Vec<char> = name.chars().collect();
+    for (index, ch) in chars.iter().copied().enumerate() {
+        spaced.push(ch);
+        if ch == ')' {
+            if let Some(next) = chars.get(index + 1) {
+                if next.is_ascii_alphanumeric() {
+                    spaced.push(' ');
+                }
+            }
+        }
+    }
+    let name = spaced
+        .trim()
+        .trim_end_matches([',', ';', ':', '-'])
+        .trim()
+        .to_string();
+    if name.len() < 2 {
+        return None;
+    }
+    const COUNTRY_ONLY: &[&str] = &[
+        "china",
+        "pakistan",
+        "india",
+        "japan",
+        "germany",
+        "france",
+        "usa",
+        "united states",
+        "united kingdom",
+        "uk",
+    ];
+    if COUNTRY_ONLY
+        .iter()
+        .any(|country| name.eq_ignore_ascii_case(country))
+    {
+        return None;
+    }
+    Some(name)
+}
+
 /// `TEIFormatter.toTEIHeader` funder block: one `<funder>` per distinct
 /// funder, carrying the identifiers of the non-empty fundings attached to it.
 fn write_header_funders(out: &mut String, biblio: &BiblioItem) {
@@ -2852,6 +2958,11 @@ fn write_header_funders(out: &mut String, biblio: &BiblioItem) {
             .funder
             .as_ref()
             .and_then(|funder| funder.full_name.clone());
+        let name = if java_compat() {
+            name
+        } else {
+            name.as_deref().and_then(normalize_funder_name)
+        };
         if let Some((_, group)) = groups
             .iter_mut()
             .find(|(existing, _)| existing.as_deref() == name.as_deref())
@@ -2870,10 +2981,15 @@ fn write_header_funders(out: &mut String, biblio: &BiblioItem) {
         {
             continue;
         }
-        let funder = group
+        let mut funder = group
             .first()
             .and_then(|funding| funding.funder.clone())
             .unwrap_or_else(|| grobid_core::data::Funder::new_with_name("unknown"));
+        if !java_compat() {
+            if let Some(name) = name {
+                funder.full_name = Some(name);
+            }
+        }
         let mut piece = funder.to_tei(4);
         let mut references = String::new();
         for funding in group {
@@ -2892,7 +3008,6 @@ fn write_header_funders(out: &mut String, biblio: &BiblioItem) {
                 &format!("<funder ref=\"{}\">", references.trim()),
             );
         }
-        let _ = name;
         out.push_str(&piece);
     }
 }
