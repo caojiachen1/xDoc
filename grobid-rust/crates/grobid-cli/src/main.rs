@@ -1428,6 +1428,10 @@ fn cmd_processpdf(args: &[String]) -> Result<(), String> {
 fn cmd_processheader(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
+    let comparator = arg(args, "--compare").is_some();
+    let java_compat = args.iter().any(|value| value == "--java-compat")
+        || (comparator && !args.iter().any(|value| value == "--corrected"));
+    grobid_engine::tei::set_java_compat(java_compat);
 
     let alto = read_text_lossy(alto_path)?;
     let mut doc = grobid_alto::parse_alto(&alto)?;

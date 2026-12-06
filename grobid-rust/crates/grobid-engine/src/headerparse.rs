@@ -211,6 +211,11 @@ pub fn deduplicate(persons: Vec<Person>) -> Vec<Person> {
                 out[pos] = merged;
             } else {
                 out[pos].markers.extend(person.markers.iter().cloned());
+                if !crate::tei::java_compat() {
+                    for affiliation in person.affiliations {
+                        out[pos].add_affiliation(&affiliation);
+                    }
+                }
             }
         } else {
             out.push(person);
@@ -263,6 +268,82 @@ fn levenshtein(a: &str, b: &str) -> usize {
 /// `BiblioItem.attachAffiliations` as shipped in the 0.9.1 jar. The jar has no
 /// `AuthorAffiliationAssigner`: only single-affiliation/single-author
 /// distribution and a marker search in the raw author string.
+fn fill_missing_affiliation_strings(
+    groups: &[Vec<LayoutToken>],
+    affiliations: &mut [Affiliation],
+) {
+    for (index, group) in groups.iter().enumerate() {
+        let Some(affiliation) = affiliations.get_mut(index) else {
+            continue;
+        };
+        if affiliation.affiliation_string.is_some() {
+            continue;
+        }
+        let text = content(group);
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let text = affiliation
+            .marker
+            .as_deref()
+            .and_then(|marker| text.strip_prefix(marker))
+            .map(str::trim_start)
+            .unwrap_or(text);
+        affiliation.affiliation_string = Some(text.to_string());
+        if affiliation
+            .raw_affiliation_string
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_none()
+        {
+            affiliation.raw_affiliation_string = Some(text.to_string());
+        }
+    }
+}
+
+fn marker_parts(markers: &[String]) -> Vec<String> {
+    let mut parts = Vec::new();
+    for raw in markers {
+        for part in raw.split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace()) {
+            let marker = part.trim_matches('*').trim();
+            if !marker.is_empty() && !parts.iter().any(|existing| existing == marker) {
+                parts.push(marker.to_string());
+            }
+        }
+    }
+    parts
+}
+
+fn link_affiliations_by_markers(persons: &mut [Person], affiliations: &mut [Affiliation]) {
+    for person in persons.iter_mut() {
+        for marker in marker_parts(&person.markers) {
+            let Some(index) = affiliations.iter().position(|affiliation| {
+                affiliation
+                    .marker
+                    .as_deref()
+                    .map(|value| value.trim_matches('*') == marker)
+                    .unwrap_or(false)
+            }) else {
+                continue;
+            };
+            if person.affiliations.iter().any(|affiliation| {
+                affiliation
+                    .marker
+                    .as_deref()
+                    .map(|value| value.trim_matches('*') == marker)
+                    .unwrap_or(false)
+            }) {
+                continue;
+            }
+            affiliations[index].fail_affiliation = false;
+            let affiliation = affiliations[index].clone();
+            person.add_affiliation(&affiliation);
+        }
+    }
+}
+
 fn attach_affiliations(
     persons: &mut [Person],
     affiliations: &mut [Affiliation],
@@ -679,6 +760,10 @@ pub fn parse_header(
             &mut affiliations,
             biblio.authors.as_deref().unwrap_or(""),
         );
+    }
+    if !crate::tei::java_compat() {
+        fill_missing_affiliation_strings(&groups, &mut affiliations);
+        link_affiliations_by_markers(&mut persons, &mut affiliations);
     }
 
     // `Person.deduplicate` runs after affiliation attachment in the jar.

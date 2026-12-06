@@ -550,6 +550,37 @@ fn write_affiliation(out: &mut String, nb_tag: usize, affiliation: &Affiliation,
         tabs(out, nb_tag + 1);
         out.push_str("</address>\n");
     }
+    if !java_compat()
+        && affiliation.departments.is_none()
+        && affiliation.laboratories.is_none()
+        && affiliation.institutions.is_none()
+        && affiliation.addr_line.is_none()
+        && affiliation.post_box.is_none()
+        && affiliation.post_code.is_none()
+        && affiliation.settlement.is_none()
+        && affiliation.region.is_none()
+        && affiliation.country.is_none()
+    {
+        if let Some(raw) = affiliation
+            .affiliation_string
+            .as_deref()
+            .or(affiliation.raw_affiliation_string.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let raw = affiliation
+                .marker
+                .as_deref()
+                .and_then(|marker| raw.strip_prefix(marker))
+                .map(str::trim_start)
+                .unwrap_or(raw);
+            tabs(out, nb_tag + 1);
+            out.push_str(&format!(
+                "<orgName type=\"institution\">{}</orgName>\n",
+                html_encode(raw)
+            ));
+        }
+    }
     tabs(out, nb_tag);
     out.push_str("</affiliation>\n");
 }

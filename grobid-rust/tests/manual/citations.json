@@ -1,5 +1,5 @@
 {
-  "description": "Hand-checked citation and funding expectations from the PDFs. These are semantic checks, not a copy of Java GROBID output.",
+  "description": "Hand-checked citation, funding and affiliation expectations from the PDFs. These are semantic checks, not a copy of Java GROBID output.",
   "cases": [
     {
       "name": "miller_indices_stay_text",
@@ -40,6 +40,22 @@
         "<orgName type=\"full\">unknown</orgName>"
       ],
       "max_unresolved": 0
+    },
+    {
+      "name": "author_affiliations_preserved",
+      "alto": "oracle/work/sic/corpus/alto/928fd10b2341250a.alto.xml",
+      "required": [
+        "<orgName type=\"department\">Department of Materials Science and Engineering</orgName>",
+        "<orgName type=\"institution\">China University of Mining &amp; Technology",
+        "<orgName type=\"institution\">Georgia Institute of Technology</orgName>",
+        "<orgName type=\"laboratory\">State Key Laboratory of Coal Resources and Safe Mining</orgName>"
+      ],
+      "forbidden": [
+        "<affiliation/>"
+      ],
+      "max_unresolved": 0
     }
   ]
 }
+
+
