@@ -540,6 +540,9 @@ fn zone_fundings(
         }
     }
     let mut fundings = Vec::new();
+    let tokens = grobid_engine::fulltext::get_body_tokenizations(doc, pieces);
+    let raw_text = grobid_core::layout::Document::normalize_tokens_text(&tokens);
+    let raw_text = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
     for section in sections {
         for paragraph in section.paragraphs {
             let text = paragraph.text();
@@ -555,18 +558,53 @@ fn zone_fundings(
             }
         }
     }
+    if !grobid_engine::tei::java_compat() {
+        complete_funder_names(&mut fundings, &raw_text);
+    }
     if fundings.is_empty() && !grobid_engine::tei::java_compat() {
-        let tokens = grobid_engine::fulltext::get_body_tokenizations(doc, pieces);
-        let text = grobid_core::layout::Document::normalize_tokens_text(&tokens);
+        let text = raw_text.as_str();
         if !text.trim().is_empty() {
-            if let Some((_, parsed)) =
-                grobid_engine::funding::processing_string(&text, funding_model, lexicon)
+            if let Some((_, mut parsed)) =
+                grobid_engine::funding::processing_string(text, funding_model, lexicon)
             {
+                complete_funder_names(&mut parsed.fundings, text);
                 fundings.extend(parsed.fundings);
             }
         }
     }
     fundings
+}
+
+fn complete_funder_names(fundings: &mut [grobid_core::data::Funding], text: &str) {
+    let lower = text.to_lowercase();
+    for funding in fundings {
+        let Some(funder) = funding.funder.as_mut() else {
+            continue;
+        };
+        let Some(name) = funder.full_name.clone() else {
+            continue;
+        };
+        let Some(position) = lower.find(&name.to_lowercase()) else {
+            continue;
+        };
+        let tail = text[position + name.len()..].trim_start();
+        let stop = tail
+            .find(|ch: char| matches!(ch, '(' | ',' | ';' | '.' | '\n'))
+            .unwrap_or(tail.len());
+        let extension = tail[..stop].trim();
+        let words = extension.split_whitespace().count();
+        if extension.is_empty()
+            || words > 6
+            || !extension
+                .chars()
+                .next()
+                .map(|ch| ch.is_uppercase())
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        funder.full_name = Some(format!("{name} {extension}"));
+    }
 }
 
 fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
