@@ -692,6 +692,42 @@ fn find_doi(text: &str, require_label: bool) -> Option<String> {
     best.map(|(_, doi)| doi)
 }
 
+/// Corrected header metadata can lose a DOI that is printed in a separate
+/// line or split across layout tokens.  Java keeps the raw token; recover a
+/// syntactically valid DOI while leaving the Java-compat profile untouched.
+fn recover_doi(
+    biblio: &mut grobid_core::data::BiblioItem,
+    header_tokens: &[LayoutToken],
+    doc: &grobid_core::layout::Document,
+) {
+    if grobid_engine::tei::java_compat() {
+        return;
+    }
+    if let Some(doi) = biblio.doi.as_deref().and_then(|value| find_doi(value, false)) {
+        biblio.doi = Some(doi);
+    } else {
+        biblio.doi = None;
+    }
+    if biblio.doi.is_some() {
+        return;
+    }
+    let header_text = header_tokens
+        .iter()
+        .map(|token| token.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let page_text = doc
+        .tokenizations
+        .iter()
+        .filter(|token| token.page <= 1)
+        .map(|token| token.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(doi) = find_doi(&header_text, false).or_else(|| find_doi(&page_text, true)) {
+        biblio.doi = Some(doi);
+    }
+}
+
 fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
     let alto_path = arg(args, "--alto").ok_or("--alto is required")?;
     let grobid_home = arg(args, "--grobid-home").ok_or("--grobid-home is required")?;
@@ -743,31 +779,7 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
         &lexicon,
     );
     biblio.labeled_abstract = None;
-    if !grobid_engine::tei::java_compat() {
-        if let Some(doi) = biblio.doi.as_deref().and_then(|value| find_doi(value, false)) {
-            biblio.doi = Some(doi);
-        } else {
-            biblio.doi = None;
-        }
-    }
-    if !grobid_engine::tei::java_compat() && biblio.doi.is_none() {
-        let header_text = header_section
-            .tokenizations
-            .iter()
-            .map(|token| token.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let page_text = doc
-            .tokenizations
-            .iter()
-            .filter(|token| token.page <= 1)
-            .map(|token| token.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if let Some(doi) = find_doi(&header_text, false).or_else(|| find_doi(&page_text, true)) {
-            biblio.doi = Some(doi);
-        }
-    }
+    recover_doi(&mut biblio, &header_section.tokenizations, &doc);
     if std::env::var_os("GROBID_TRACE_FUNDING").is_some() {
         eprintln!("header funding={:?}", biblio.funding);
     }
@@ -1619,12 +1631,13 @@ fn cmd_processheader(args: &[String]) -> Result<(), String> {
         affiliation: &affiliation_model,
         date: &date_model,
     };
-    let biblio = grobid_engine::headerparse::parse_header(
+    let mut biblio = grobid_engine::headerparse::parse_header(
         &labelled,
         &section.tokenizations,
         &models,
         &lexicon,
     );
+    recover_doi(&mut biblio, &section.tokenizations, &doc);
     if args.iter().any(|a| a == "--debug") {
         for person in biblio.full_authors.as_deref().unwrap_or(&[]) {
             eprintln!(
