@@ -703,6 +703,14 @@ fn find_doi(text: &str, require_label: bool) -> Option<String> {
 
 /// Corrected output keeps the title printed on Chinese report covers even when
 /// the header model tags the label line as ordinary text.
+fn compact_match_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
 fn compact_cjk_spaces(value: &str) -> String {    let chars: Vec<char> = value.chars().collect();
     let mut out = String::with_capacity(value.len());
     for (index, ch) in chars.iter().copied().enumerate() {
@@ -866,12 +874,16 @@ fn title_boilerplate(value: &str) -> bool {
         "chinese chemical letters",
         "abstracts",
         "copyright",
+        "an international journal",
+        "international journal",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
         || lower.starts_with("journal of ")
         || lower == "paper"
         || lower == "communication"
+        || lower == "transactions"
+        || lower == "dalton"
 }
 
 fn title_like(value: &str) -> bool {
@@ -936,6 +948,13 @@ fn abstract_looks_like_highlights(value: &str) -> bool {
         || (value.chars().count() < 300 && (value.contains('•') || value.contains('●')))
 }
 
+fn abstract_looks_like_header_block(value: &str) -> bool {
+    value.contains("H I G H L I G H T S")
+        || value.contains("HIGHLIGHTS")
+        || value.contains("A R T I C L E  I N F O")
+        || (affiliation_like_line(value) && value.matches('•').count() >= 2)
+}
+
 fn affiliation_like_line(value: &str) -> bool {
     let lower = value.to_lowercase();
     [
@@ -970,6 +989,8 @@ fn title_continuation_like(value: &str) -> bool {
 fn title_is_journal(value: &str) -> bool {
     let lower = value.to_lowercase();
     lower == "chinese chemical letters"
+        || lower == "transactions"
+        || lower == "dalton"
         || lower.starts_with("rsc.li")
         || lower.contains("new carbon materials")
         || lower.contains("abstracts")
@@ -1068,6 +1089,50 @@ fn clean_title_text(value: &str) -> String {
     title
 }
 
+fn title_from_tiny_layout(lines: &[LayoutLine]) -> Option<String> {
+    let mut best: Option<usize> = None;
+    for (index, line) in lines.iter().enumerate() {
+        if line.page != 1 || !(1.5..=8.0).contains(&line.font_size) {
+            continue;
+        }
+        let count = line.text.chars().count();
+        if count < 20
+            || !title_like(&line.text)
+            || title_boilerplate(&line.text)
+            || title_is_journal(&line.text)
+            || author_like_line(&line.text)
+            || affiliation_like_line(&line.text)
+        {
+            continue;
+        }
+        if best
+            .map(|current| count > lines[current].text.chars().count())
+            .unwrap_or(true)
+        {
+            best = Some(index);
+        }
+    }
+    let best = best?;
+    let font_size = lines[best].font_size;
+    let mut title = clean_title_text(&lines[best].text);
+    for line in lines.iter().skip(best + 1) {
+        if line.page != 1
+            || (line.font_size - font_size).abs() > 0.25
+            || !title_continuation_like(&line.text)
+        {
+            break;
+        }
+        title.push(' ');
+        title.push_str(line.text.trim());
+    }
+    let title = clean_title_text(&title);
+    if title_like(&title) {
+        Some(title)
+    } else {
+        None
+    }
+}
+
 fn title_from_layout(doc: &grobid_core::layout::Document) -> Option<String> {
     let lines = layout_lines(doc)
         .into_iter()
@@ -1085,6 +1150,7 @@ fn title_from_layout(doc: &grobid_core::layout::Document) -> Option<String> {
         if line.font_size + 0.01 < threshold
             || line.y > 0.7 * lines.iter().map(|line| line.y).fold(0.0, f64::max).max(1.0)
             || !title_like(&line.text)
+            || title_is_journal(&line.text)
             || author_like_line(&line.text)
         {
             continue;
@@ -1094,7 +1160,10 @@ fn title_from_layout(doc: &grobid_core::layout::Document) -> Option<String> {
             _ => Some(index),
         };
     }
-    let best = best?;
+    let best = match best {
+        Some(index) if !title_is_journal(&lines[index].text) => index,
+        _ => return title_from_tiny_layout(&lines),
+    };
     let font_size = lines[best].font_size;
     let mut title = clean_title_text(&lines[best].text);
     for line in lines.iter().skip(best + 1) {
@@ -1196,7 +1265,13 @@ fn recover_title(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_core::
         .collect::<Vec<_>>()
         .join(" ");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let candidate = title_from_marker(&text).or_else(|| title_from_layout(doc));
+    let candidate = title_from_marker(&text).or_else(|| {
+        if title_is_journal(current) {
+            title_from_tiny_layout(&layout_lines(doc))
+        } else {
+            title_from_layout(doc)
+        }
+    });
     if let Some(candidate) = candidate {
         if should_replace_title(current, &candidate) {
             biblio.title = Some(candidate);
@@ -1214,22 +1289,19 @@ fn abstract_from_layout(doc: &grobid_core::layout::Document, title: &str) -> Opt
         return None;
     }
     let lines = layout_lines(doc);
-    let title_prefix = compact_cjk_spaces(
+    let title_prefix = compact_match_text(
         &title
             .split_whitespace()
             .take(4)
             .collect::<Vec<_>>()
             .join(" "),
-    )
-    .to_lowercase();
+    );
     if title_prefix.is_empty() {
         return None;
     }
-    let start = lines.iter().position(|line| {
-        compact_cjk_spaces(&line.text)
-            .to_lowercase()
-            .contains(&title_prefix)
-    })?;
+    let start = lines
+        .iter()
+        .position(|line| compact_match_text(&line.text).contains(&title_prefix))?;
     let mut parts = Vec::new();
     let mut started = false;
     for line in lines.iter().skip(start + 1) {
@@ -1297,6 +1369,7 @@ fn abstract_from_layout(doc: &grobid_core::layout::Document, title: &str) -> Opt
     if (80..=4000).contains(&length)
         && !abstract_looks_like_author(&candidate)
         && !abstract_looks_like_highlights(&candidate)
+        && !abstract_looks_like_header_block(&candidate)
     {
         Some(candidate)
     } else {
@@ -1407,10 +1480,29 @@ fn recover_abstract(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_cor
     if grobid_engine::tei::java_compat() {
         return;
     }
+    if !biblio.abstract_tokens.is_empty() {
+        let tokens = biblio
+            .abstract_tokens
+            .iter()
+            .map(|token| token.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if abstract_looks_like_header_block(&tokens) {
+            biblio.abstract_tokens.clear();
+            biblio.labeled_abstract = None;
+        }
+    }
     if let Some(value) = biblio.abstract_.as_deref().map(str::trim).map(str::to_string) {
         let cleaned = strip_abstract_heading(&value);
         if cleaned != value {
             biblio.abstract_ = Some(cleaned);
+            biblio.abstract_tokens.clear();
+            biblio.labeled_abstract = None;
+        }
+    }
+    if let Some(value) = biblio.abstract_.as_deref().map(str::trim).map(str::to_string) {
+        if abstract_looks_like_header_block(&value) {
+            biblio.abstract_ = None;
             biblio.abstract_tokens.clear();
             biblio.labeled_abstract = None;
         }
@@ -1504,10 +1596,33 @@ fn recover_abstract(biblio: &mut grobid_core::data::BiblioItem, doc: &grobid_cor
         || candidate == title
         || abstract_looks_like_author(&candidate)
         || abstract_looks_like_highlights(&candidate)
+        || abstract_looks_like_header_block(&candidate)
     {
         return;
     }
     biblio.abstract_ = Some(candidate);
+    biblio.abstract_tokens.clear();
+    biblio.labeled_abstract = None;
+}
+
+fn strip_abstract_title_prefix(biblio: &mut grobid_core::data::BiblioItem) {
+    let Some(title) = biblio.title.as_deref().map(str::trim) else {
+        return;
+    };
+    if title.is_empty() {
+        return;
+    }
+    let Some(value) = biblio.abstract_.as_deref().map(str::trim) else {
+        return;
+    };
+    if !value.starts_with(title) {
+        return;
+    }
+    let rest = value[title.len()..].trim_start_matches([' ', '.', ':', '—', '–', '-']);
+    if rest.chars().count() < 80 {
+        return;
+    }
+    biblio.abstract_ = Some(rest.to_string());
     biblio.abstract_tokens.clear();
     biblio.labeled_abstract = None;
 }
@@ -1656,6 +1771,7 @@ fn cmd_processfulltext(args: &[String]) -> Result<(), String> {
     biblio.labeled_abstract = None;
     recover_title(&mut biblio, &doc);
     recover_abstract(&mut biblio, &doc);
+    strip_abstract_title_prefix(&mut biblio);
     recover_author(&mut biblio, &doc);
     expand_cjk_author_line(&mut biblio, &doc);
     recover_doi(&mut biblio, &header_section.tokenizations, &doc);
@@ -2518,6 +2634,7 @@ fn cmd_processheader(args: &[String]) -> Result<(), String> {
     );
     recover_title(&mut biblio, &doc);
     recover_abstract(&mut biblio, &doc);
+    strip_abstract_title_prefix(&mut biblio);
     recover_author(&mut biblio, &doc);
     expand_cjk_author_line(&mut biblio, &doc);
     recover_doi(&mut biblio, &section.tokenizations, &doc);
