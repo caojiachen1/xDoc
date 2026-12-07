@@ -471,15 +471,142 @@ pub(crate) fn resolve_dll_dir() -> PathBuf {
     PathBuf::from("lib")
 }
 
+/// Directories a relative model path may be rooted at, most specific first.
+///
+/// A settings database written by one build has to keep working in the next:
+/// `model/PP-DocLayoutV4-f32.gguf` means the folder beside the executable for an
+/// installed app, but the repository root for a dev build running out of
+/// `target\debug`. Resolving against a single base silently misses the file in
+/// the other layout and surfaces as "model file not found" until the user picks
+/// the file again by hand, so every plausible base is tried.
+pub(crate) fn model_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !candidate.as_os_str().is_empty() && !roots.contains(&candidate) {
+            roots.push(candidate);
+        }
+    };
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // exe dir, then up to the repository root: target\debug -> target ->
+            // src-tauri -> repo.
+            for ancestor in dir.ancestors().take(5) {
+                push(ancestor.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        push(cwd);
+    }
+    roots
+}
+
 pub(crate) fn resolve_model_path(model_path: &str) -> PathBuf {
     let path = PathBuf::from(model_path);
     if path.is_absolute() {
         return path;
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            return exe_dir.join(path);
+    for root in model_roots() {
+        let candidate = root.join(&path);
+        if candidate.exists() {
+            return candidate;
         }
     }
-    path
+    // Nothing on disk yet (a fresh install before the download): keep the
+    // executable directory as the canonical place and let the caller create it.
+    model_roots()
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .join(path)
+}
+
+/// Find a layout checkpoint that is already on disk, for when the configured
+/// path no longer exists. Returns the first hit, preferring V4 over V3 and the
+/// converted GGUF over the raw exports.
+pub(crate) fn discover_layout_model() -> Option<PathBuf> {
+    const NAMES: [&str; 6] = [
+        "PP-DocLayoutV4-f32.gguf",
+        "PP-DocLayoutV4.safetensors",
+        "PP-DocLayoutV4.onnx",
+        "PP-DocLayoutV3-f32.gguf",
+        "PP-DocLayoutV3.safetensors",
+        "PP-DocLayoutV3.onnx",
+    ];
+    for root in model_roots() {
+        for dir in [root.join("model"), root.clone()] {
+            for name in NAMES {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    // Renamed checkpoints: accept anything that looks like a layout export.
+    for root in model_roots() {
+        let dir = root.join("model");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let supported = name.ends_with(".gguf")
+                || name.ends_with(".onnx")
+                || name.ends_with(".safetensors");
+            if supported && name.contains("doclayout") && entry.path().is_file() {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
+}
+
+/// Append one line to `C:\xDoc\xdoc.log`, rotating past 4 MB.
+///
+/// A model load that fails on the user's machine cannot be reproduced from the
+/// sources alone, and stderr goes nowhere when the app is started from Explorer,
+/// so the path and the error are recorded where they can be read afterwards.
+pub(crate) fn log_line(message: &str) {
+    use std::io::Write;
+
+    let dir = PathBuf::from("C:\\xDoc");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let file = dir.join("xdoc.log");
+    if std::fs::metadata(&file).map(|m| m.len() > 4 * 1024 * 1024).unwrap_or(false) {
+        let _ = std::fs::rename(&file, dir.join("xdoc.old.log"));
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| format_utc(d.as_secs()))
+        .unwrap_or_default();
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) else {
+        return;
+    };
+    let _ = writeln!(f, "[{stamp}] {message}");
+}
+
+/// `YYYY-MM-DD HH:MM:SS` in UTC, so the log needs no date dependency.
+fn format_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{year:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }

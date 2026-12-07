@@ -9,9 +9,9 @@ use std::sync::Arc;
 use tauri::{Emitter, State};
 
 use super::{
-    copy_from_cache, image_to_data_url, load_document_as_image, make_cache_key, resolve_model_path,
-    trim_cache, CachedInference, DetectionResponse, LayoutBox, ModelState, ModelDownloadProgress,
-    TauriProgress, V4Engine,
+    copy_from_cache, discover_layout_model, image_to_data_url, load_document_as_image, log_line,
+    make_cache_key, resolve_model_path, trim_cache, CachedInference, DetectionResponse,
+    LayoutBox, ModelDownloadProgress, ModelState, TauriProgress, V4Engine,
 };
 use crate::ppdl_gpu::PpdlV4Box;
 use crate::settings_db::SettingsDb;
@@ -33,11 +33,59 @@ pub(crate) const V4_ONNX_TARGET_NAME: &str = "PP-DocLayoutV4.onnx";
 pub(crate) async fn load_v4_model(
     model_path: String,
     state: State<'_, ModelState>,
+    db: State<'_, SettingsDb>,
 ) -> Result<String, String> {
-    let resolved = resolve_model_path(&model_path);
-    if !resolved.exists() {
-        return Err(format!("Model file not found: {}", resolved.display()));
-    }
+    load_engine_into_state(&model_path, &state, &db).await
+}
+
+/// Serialises model loads. Two cold starts running at once would each build a
+/// 1.3 GB activation arena, which is enough to run a smaller card out of memory.
+static LOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Load a checkpoint into `ModelState` and return the absolute file that was
+/// used.
+///
+/// The configured path is advisory. A database written by one build may name a
+/// file that only exists in another layout (installed folder vs. repository),
+/// and a moved folder leaves a stale absolute path behind; either way the user
+/// should not have to re-pick the file. When the named file is gone an existing
+/// checkpoint is adopted instead, and the resolved absolute path is written back
+/// so later launches are exact.
+async fn load_engine_into_state(
+    model_path: &str,
+    state: &ModelState,
+    db: &SettingsDb,
+) -> Result<String, String> {
+    let _serialised = LOAD_LOCK.lock().await;
+    load_engine_locked(model_path, state, db).await
+}
+
+/// Body of [`load_engine_into_state`]; the caller holds [`LOAD_LOCK`].
+async fn load_engine_locked(
+    model_path: &str,
+    state: &ModelState,
+    db: &SettingsDb,
+) -> Result<String, String> {
+    let configured = resolve_model_path(model_path);
+    let resolved = if configured.is_file() {
+        configured
+    } else {
+        match discover_layout_model() {
+            Some(found) => {
+                log_line(&format!(
+                    "layout model {model_path} missing at {}, using {}",
+                    configured.display(),
+                    found.display()
+                ));
+                found
+            }
+            None => {
+                let msg = format!("Model file not found: {}", configured.display());
+                log_line(&format!("layout load failed: {msg}"));
+                return Err(msg);
+            }
+        }
+    };
 
     let path = resolved.to_string_lossy().to_string();
     // The native engine reads all three weight formats for either revision: the
@@ -49,16 +97,21 @@ pub(crate) async fn load_v4_model(
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     if !matches!(format.as_str(), "gguf" | "safetensors" | "onnx") {
-        return Err(format!(
+        let msg = format!(
             "PP-DocLayout 需要 .gguf / .safetensors / .onnx 权重：{}",
             resolved.display()
-        ));
+        );
+        log_line(&format!("layout load failed: {msg}"));
+        return Err(msg);
     }
+
     let gpu = crate::ppdl_gpu::gpu_probe();
     eprintln!("[ppdl] startup probe: {} ({:?})", gpu.reason(), gpu);
+    let started = std::time::Instant::now();
 
+    let load_path = path.clone();
     let engine = tauri::async_runtime::spawn_blocking(move || -> Result<V4Engine, String> {
-        let p = std::path::Path::new(&path);
+        let p = std::path::Path::new(&load_path);
         if gpu.is_ready() {
             match crate::ppdl_rust::RustPpdl::load_and_init(p) {
                 Ok(b) => return Ok(V4Engine::Cuda(b)),
@@ -79,14 +132,60 @@ pub(crate) async fn load_v4_model(
         V4Engine::Cuda(_) => "CUDA",
         V4Engine::Cpu(_) => "CPU",
     };
-    let msg = format!("PP-DocLayoutV{revision} 原生 Rust 后端已加载（{where_}）");
     *state.v4.lock().await = Some(engine);
     state.inference_cache.lock().unwrap().clear();
     state.prefetch_tasks.lock().unwrap().clear();
     state.response_cache.lock().unwrap().clear();
 
-    eprintln!("[model] PP-DocLayoutV{revision} ready: {} ({msg})", resolved.display());
-    Ok(msg.to_string())
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[model] PP-DocLayoutV{revision} ready on {where_} in {elapsed:.0} ms: {}",
+        resolved.display()
+    );
+    log_line(&format!(
+        "layout V{revision} {where_} loaded in {elapsed:.0} ms from {} (gpu probe: {})",
+        resolved.display(),
+        gpu.reason()
+    ));
+
+    // Persist the concrete file so the next start does not have to resolve a
+    // relative path or fall back to discovery.
+    if let Err(e) = db.set("ui.layoutModelPath", &path) {
+        eprintln!("[model] persist ui.layoutModelPath failed: {e}");
+    }
+    let _ = db.set("ui.v4ModelPath", &path);
+    let _ = db.set("ui.layoutBackend", "v4");
+
+    Ok(path)
+}
+
+/// Make sure a layout engine is in memory, loading the configured checkpoint on
+/// demand.
+///
+/// The frontend loads the model once settings are read, which races the first
+/// document the user opens: on a cold start the engine can still be compiling
+/// kernels when the first page is rendered, and every page then fails with
+/// "model not loaded" until the user opens the settings dialog. Loading here
+/// closes that window instead of surfacing it.
+async fn ensure_layout_model(state: &ModelState, db: &SettingsDb) -> Result<(), String> {
+    if state.v4.lock().await.is_some() {
+        return Ok(());
+    }
+    let _serialised = LOAD_LOCK.lock().await;
+    // Re-check under the lock: the startup load may have finished while this
+    // call was queueing.
+    if state.v4.lock().await.is_some() {
+        return Ok(());
+    }
+    let stored = db
+        .get("ui.layoutModelPath")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| db.get("ui.v4ModelPath").ok().flatten().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "model/PP-DocLayoutV4-f32.gguf".to_string());
+    log_line(&format!("layout engine not loaded yet, loading {stored} on demand"));
+    load_engine_locked(&stored, state, db).await.map(|_| ())
 }
 
 #[tauri::command]
@@ -95,9 +194,12 @@ pub(crate) async fn run_doclayout(
     score_threshold: Option<f32>,
     page_index: Option<u32>,
     state: State<'_, ModelState>,
-    _db: State<'_, SettingsDb>,
+    db: State<'_, SettingsDb>,
 ) -> Result<DetectionResponse, String> {
     let threshold = score_threshold.unwrap_or(0.5).clamp(0.0, 1.0);
+    // Cold start: the engine may still be loading (or the startup load failed).
+    // Load it here rather than failing every page until the user visits settings.
+    ensure_layout_model(&state, &db).await?;
 
     // Check cache first
     {

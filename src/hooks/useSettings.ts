@@ -4,7 +4,7 @@
  * Covers: model path, score threshold, zoom mode, OCR config, font settings,
  * LLM settings, and their two-way sync with the Rust settings database.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { VENDOR_PRESETS, FONT_PRESETS, type LlmSettings } from "../components/SettingsDialog";
@@ -20,12 +20,17 @@ export interface AcceleratorInfo {
   cuda_download_url: string;
 }
 
+/** Shipped checkpoint, used until the user picks a file or the download runs. */
+const DEFAULT_LAYOUT_MODEL_PATH = "model/PP-DocLayoutV4-f32.gguf";
+
 export function useSettings(environmentReady: boolean) {
   // ── Model ────────────────────────────────────────────────────────
   // One engine, one model file: the native backend reads PP-DocLayout V3 and V4
   // in GGUF, safetensors or ONNX form and picks CUDA or CPU by itself.
-  const [layoutModelPath, setLayoutModelPath] = useState("model/PP-DocLayoutV4-f32.gguf");
+  const [layoutModelPath, setLayoutModelPath] = useState(DEFAULT_LAYOUT_MODEL_PATH);
   const [layoutLoaded, setLayoutLoaded] = useState(false);
+  // Guarantees exactly one startup load even when React remounts the effects.
+  const startupLoadStarted = useRef(false);
   const [scoreThreshold, setScoreThreshold] = useState(0.5);
   const [pdfTextExtractionEnabled, setPdfTextExtractionEnabled] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -105,8 +110,12 @@ export function useSettings(environmentReady: boolean) {
       setLayoutModelPath(selected);
       try {
         setLoading(true);
-        await invoke("load_v4_model", { modelPath: selected });
+        // The command replies with the absolute file it settled on, which is
+        // what gets persisted, so the next start loads without any guessing.
+        const loadedPath = await invoke<string>("load_v4_model", { modelPath: selected });
         setLayoutLoaded(true);
+        setErrorMessage("");
+        if (loadedPath) setLayoutModelPath(loadedPath);
       } catch (e) {
         setLayoutLoaded(false);
         setErrorMessage(`布局模型加载失败: ${String(e)}`);
@@ -121,10 +130,11 @@ export function useSettings(environmentReady: boolean) {
     try {
       setLoading(true);
       await invoke<string>("download_v4_model", { targetDir: "model" });
-      const path = "model/PP-DocLayoutV4-f32.gguf";
+      const path = DEFAULT_LAYOUT_MODEL_PATH;
       setLayoutModelPath(path);
-      await invoke("load_v4_model", { modelPath: path });
+      const loadedPath = await invoke<string>("load_v4_model", { modelPath: path });
       setLayoutLoaded(true);
+      if (loadedPath) setLayoutModelPath(loadedPath);
       return true;
     } catch (e) {
       setErrorMessage(`布局模型下载失败: ${String(e)}`);
@@ -138,6 +148,42 @@ export function useSettings(environmentReady: boolean) {
     setScoreThreshold(nextThreshold);
     // Caller should invoke runModel with the new threshold if needed
   }, []);
+
+  // ── Load the layout model as soon as the app is usable ───────────
+  // Deliberately independent of the hardware probe: that probe shells out to WMI
+  // and can take seconds, and the engine already chooses CUDA or CPU by itself,
+  // so waiting for it only delayed the load past the first document the user
+  // opened. The command answers with the absolute file it actually loaded.
+  useEffect(() => {
+    if (!environmentReady || startupLoadStarted.current) return;
+    startupLoadStarted.current = true;
+    void (async () => {
+      type DbEntry = { key: string; value: string };
+      let stored = "";
+      try {
+        const rows = await invoke<DbEntry[]>("db_get_all_settings");
+        const map: Record<string, string> = {};
+        for (const r of rows) map[r.key] = r.value;
+        stored = map["ui.layoutModelPath"] || map["ui.v4ModelPath"] || "";
+      } catch (e) {
+        console.warn("[settings] could not read the stored layout model path:", e);
+      }
+      const path = stored || DEFAULT_LAYOUT_MODEL_PATH;
+      setLayoutModelPath(path);
+      setLoading(true);
+      try {
+        const loadedPath = await invoke<string>("load_v4_model", { modelPath: path });
+        setLayoutLoaded(true);
+        setErrorMessage("");
+        if (loadedPath && loadedPath !== path) setLayoutModelPath(loadedPath);
+      } catch (e) {
+        setLayoutLoaded(false);
+        setErrorMessage(`自动加载布局模型失败（${path}）：${String(e)}`);
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, [environmentReady]);
 
   // ── Load settings from DB on environment ready ───────────────────
   useEffect(() => {
@@ -186,21 +232,16 @@ export function useSettings(environmentReady: boolean) {
       if (!nativeCudaReady) {
         console.info("[settings] cuda/nvrtc not detected, layout runs on the native CPU executor");
       }
-      const savedLayoutPath =
-        readStr("ui.layoutModelPath", "")
-        || readStr("ui.v4ModelPath", "")
-        || "model/PP-DocLayoutV4-f32.gguf";
-      setLayoutModelPath(savedLayoutPath);
-      setLoading(true);
-      invoke("load_v4_model", { modelPath: savedLayoutPath })
-        .then(() => { setLayoutLoaded(true); })
-        .catch((e) => {
-          setLayoutLoaded(false);
-          setErrorMessage(
-            `自动加载布局模型失败（缺少 ${savedLayoutPath}？请在设置里下载）：${String(e)}`,
-          );
-        })
-        .finally(() => { setLoading(false); });
+      // The startup load owns this value: it runs earlier and replaces the
+      // stored path with the absolute file it resolved, so do not clobber it
+      // with the raw database entry.
+      if (!startupLoadStarted.current) {
+        const savedLayoutPath =
+          readStr("ui.layoutModelPath", "")
+          || readStr("ui.v4ModelPath", "")
+          || DEFAULT_LAYOUT_MODEL_PATH;
+        setLayoutModelPath(savedLayoutPath);
+      }
 
       // OCR settings — same rule as the layout engine: use the native CUDA
       // GLM-OCR runtime when the probe cleared every prerequisite.
