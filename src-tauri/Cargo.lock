@@ -4457,7 +4457,7 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 [[package]]
 name = "ppdoclayout-cuda"
 version = "0.1.0"
-source = "git+https://github.com/caojiachen1/ppdoclayout-ggml#e53baf3b8c17bfba05098f415c3254411f72dde1"
+source = "git+https://github.com/caojiachen1/ppdoclayout-ggml#3830f655eb69a2d78fe638889101feeaf4f3d3c3"
 dependencies = [
  "anyhow",
  "cudarc",
