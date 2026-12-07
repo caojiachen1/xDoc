@@ -16,6 +16,8 @@ mod commands;
 pub mod ppdl_ffi;
 pub mod ppdl_rust;
 pub mod v4;
+#[cfg(feature = "ort_oracle")]
+pub mod onnx_oracle;
 
 pub use commands::grobid::grobid_worker_main;
 
@@ -93,7 +95,6 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(ModelState {
-            session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             ggml: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             v4: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             inference_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -125,12 +126,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             // Model & layout detection
             env_check::check_accelerator,
-            model::load_model,
             model::load_ggml_model,
             model::load_v4_model,
             model::set_ppdl_backend,
             model::run_doclayout,
-            model::download_onnx_model,
             model::download_ggml_model,
             model::download_v4_model,
             model::download_v4_onnx_model,

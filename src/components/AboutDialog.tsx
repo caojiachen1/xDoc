@@ -34,7 +34,7 @@ const SHORTCUTS: { label: string; keys: string }[] = [
 ];
 
 const FEATURES: { title: string; desc: string }[] = [
-  { title: "智能布局检测", desc: "基于 ONNX 模型自动识别文档中的标题、段落、图片、表格、公式等元素" },
+  { title: "智能布局检测", desc: "基于 PP-DocLayout 模型（GGML / 原生 Rust 引擎）自动识别文档中的标题、段落、图片、表格、公式等元素" },
   { title: "OCR 文字识别", desc: "集成 GLM-OCR 模型，支持对扫描版 PDF 进行高精度文字提取" },
   { title: "AI 智能解读", desc: "对接多种大语言模型，对选定段落进行翻译、摘要、深度解读" },
   { title: "全文解读", desc: "一键提取所有页面文本并生成全文 AI 分析报告" },

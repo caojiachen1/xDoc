@@ -10,13 +10,21 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { VENDOR_PRESETS, FONT_PRESETS, type LlmSettings } from "../components/SettingsDialog";
 import type { ZoomMode } from "../types";
 
-export type LayoutBackend = "ggml" | "onnx" | "v4";
+export type LayoutBackend = "ggml" | "v4";
+
+/** Result of the startup hardware probe (see `commands/env_check.rs`). */
+export interface AcceleratorInfo {
+  gpu_names: string[];
+  nvidia_gpu: boolean;
+  cuda: boolean;
+  nvrtc: boolean;
+  cuda_toolkit: string | null;
+  cuda_download_url: string;
+}
 
 export function useSettings(environmentReady: boolean) {
   // ── Model ────────────────────────────────────────────────────────
-  const [modelPath, setModelPath] = useState("");
-  const [modelLoaded, setModelLoaded] = useState(false);
-  const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>("ggml");
+  const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>("v4");
   const [ggmlModelPath, setGgmlModelPath] = useState("model/PP-DocLayoutV3-f32.gguf");
   const [ggmlLoaded, setGgmlLoaded] = useState(false);
   const [ggmlUsingCuda, setGgmlUsingCuda] = useState(true);
@@ -31,6 +39,27 @@ export function useSettings(environmentReady: boolean) {
   const [settingsHydrated, setSettingsHydrated] = useState(false);
   const persistReady = environmentReady && settingsHydrated;
 
+  // ── Hardware probe ───────────────────────────────────────────────
+  // Runs once at startup. `null` means "not known yet"; the UI treats that as
+  // "no acceleration" and keeps the ORT CPU path armed.
+  const [accelerator, setAccelerator] = useState<AcceleratorInfo | null>(null);
+  // True once the probe answered (success or failure), so the initial model
+  // load can wait for it instead of racing it.
+  const [acceleratorSettled, setAcceleratorSettled] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    invoke<AcceleratorInfo>("check_accelerator")
+      .then((info) => { if (alive) setAccelerator(info); })
+      .catch(() => { if (alive) setAccelerator(null); })
+      .finally(() => { if (alive) setAcceleratorSettled(true); });
+    return () => { alive = false; };
+  }, []);
+
+  // The native Rust backends need all three: an NVIDIA adapter, a working
+  // driver, and NVRTC from the CUDA toolkit. Anything less stays on ORT CPU.
+  const nativeCudaReady =
+    !!accelerator?.nvidia_gpu && accelerator.cuda && accelerator.nvrtc;
+
   // ── View ─────────────────────────────────────────────────────────
   const [zoomMode, setZoomMode] = useState<ZoomMode>("fit_page");
 
@@ -38,6 +67,17 @@ export function useSettings(environmentReady: boolean) {
   const [ocrEnabled, setOcrEnabled] = useState(true);
   const [ocrModelPath, setOcrModelPath] = useState("");
   const [ocrModelId, setOcrModelId] = useState("glm-ocr");
+
+  // Without an NVIDIA adapter the OCR engines (llama.cpp, ORT CUDA) drop to
+  // CPU at minutes per page, so OCR starts disabled on such machines. An
+  // explicit toggle wins: `ocr.userSet` records that the user made the call.
+  useEffect(() => {
+    if (!accelerator || !settingsHydrated) return;
+    if (accelerator.nvidia_gpu) return;
+    if (localStorage.getItem("xdoc.settings.ocr.userSet") === "true") return;
+    setOcrEnabled(false);
+    localStorage.setItem("xdoc.settings.ocr.enabled", "false");
+  }, [accelerator, settingsHydrated]);
 
   // ── Search index mode ────────────────────────────────────────────
   const [searchIndexMode, setSearchIndexMode] = useState<"pdf" | "ocr">("pdf");
@@ -57,39 +97,19 @@ export function useSettings(environmentReady: boolean) {
   });
 
   // ── Model operations ─────────────────────────────────────────────
-  const selectModel = useCallback(async () => {
-    setErrorMessage("");
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: "ONNX Model", extensions: ["onnx"] }],
-    });
-    if (selected && typeof selected === "string") {
-      setModelPath(selected);
-      try {
-        setLoading(true);
-        await invoke("load_model", { modelPath: selected });
-        setModelLoaded(true);
-      } catch (e) {
-        setModelLoaded(false);
-        setErrorMessage(`模型加载失败: ${String(e)}`);
-      } finally {
-        setLoading(false);
-      }
-    }
-  }, []);
-
   const selectV4Model = useCallback(async () => {
     setErrorMessage("");
     const selected = await open({
       multiple: false,
       filters: [
-        { name: "PP-DocLayoutV4", extensions: ["gguf", "onnx"] },
+        { name: "PP-DocLayoutV4", extensions: ["gguf", "safetensors", "onnx"] },
       ],
     });
     if (selected && typeof selected === "string") {
       setV4ModelPath(selected);
       try {
         setLoading(true);
+        await invoke("set_ppdl_backend", { backend: "rust" });
         await invoke("load_v4_model", { modelPath: selected });
         setV4Loaded(true);
       } catch (e) {
@@ -111,46 +131,26 @@ export function useSettings(environmentReady: boolean) {
         const msg = await invoke<string>("load_ggml_model", { modelPath: ggmlModelPath });
         setGgmlLoaded(true);
         setGgmlUsingCuda(msg.includes("CUDA"));
-      } else if (next === "v4") {
+      } else {
         const path = v4ModelPath || "model/PP-DocLayoutV4-f32.gguf";
         setV4ModelPath(path);
-        await invoke("load_v4_model", { modelPath: path });
+        await invoke("set_ppdl_backend", { backend: "rust" });
+        const msg = await invoke<string>("load_v4_model", { modelPath: path });
         setV4Loaded(true);
-      } else {
-        const path = modelPath || "model/PP-DocLayoutV3.onnx";
-        setModelPath(path);
-        await invoke("load_model", { modelPath: path });
-        setModelLoaded(true);
+        if (!String(msg).includes("Rust")) {
+          // The native crate failed to start and the loader parked layout on the
+          // GGML engine instead; keep the UI in sync with what actually runs.
+          console.warn("[settings] native ppdl backend unavailable:", msg);
+        }
       }
     } catch (e) {
       if (next === "ggml") setGgmlLoaded(false);
-      else if (next === "v4") setV4Loaded(false);
-      else setModelLoaded(false);
+      else setV4Loaded(false);
       setErrorMessage(`切换布局后端失败: ${String(e)}`);
     } finally {
       setLoading(false);
     }
-  }, [layoutBackend, ggmlModelPath, modelPath, v4ModelPath]);
-
-  const downloadOnnxModel = useCallback(async (): Promise<boolean> => {
-    setErrorMessage("");
-    try {
-      setLoading(true);
-      await invoke<string>("download_onnx_model", { targetDir: "model" });
-      const path = "model/PP-DocLayoutV3.onnx";
-      setModelPath(path);
-      if (layoutBackend === "onnx") {
-        await invoke("load_model", { modelPath: path });
-        setModelLoaded(true);
-      }
-      return true;
-    } catch (e) {
-      setErrorMessage(`ONNX 模型下载失败: ${String(e)}`);
-      return false;
-    } finally {
-      setLoading(false);
-    }
-  }, [layoutBackend]);
+  }, [layoutBackend, ggmlModelPath, v4ModelPath]);
 
   const downloadGgmlModel = useCallback(async (): Promise<boolean> => {
     setErrorMessage("");
@@ -181,6 +181,7 @@ export function useSettings(environmentReady: boolean) {
       const path = "model/PP-DocLayoutV4-f32.gguf";
       setV4ModelPath(path);
       if (layoutBackend === "v4") {
+        await invoke("set_ppdl_backend", { backend: "rust" });
         await invoke("load_v4_model", { modelPath: path });
         setV4Loaded(true);
       }
@@ -200,7 +201,7 @@ export function useSettings(environmentReady: boolean) {
 
   // ── Load settings from DB on environment ready ───────────────────
   useEffect(() => {
-    if (!environmentReady) return;
+    if (!environmentReady || !acceleratorSettled) return;
     (async () => {
       type DbEntry = { key: string; value: string };
       let rows: DbEntry[] = [];
@@ -239,23 +240,27 @@ export function useSettings(environmentReady: boolean) {
         setZoomMode(savedZoom);
       }
 
-      const savedModelPath = readStr("ui.modelPath", "") || "model/PP-DocLayoutV3.onnx";
-      setModelPath(savedModelPath);
-
-      // Layout backend: ggml (default), onnx (V3) or v4; load the matching model.
-      const backendRaw = readStr("ui.layoutBackend", "ggml");
+      // Layout backend: V3 runs on GGML, V4 on the native Rust engine, which
+      // picks CUDA vs the AVX-512 CPU executor itself. Older builds persisted
+      // the ONNX backend and its variants; both fold into the two live values.
+      const defaultBackend: LayoutBackend = "v4";
+      if (!nativeCudaReady) {
+        console.info("[settings] cuda/nvrtc not detected, layout runs on the native CPU executor");
+      }
+      const backendRaw = readStr("ui.layoutBackend", defaultBackend);
       const savedBackend: LayoutBackend =
-        backendRaw === "onnx" || backendRaw === "v4" ? backendRaw : "ggml";
+        backendRaw === "ggml" || backendRaw === "onnx"
+          ? "ggml"
+          : backendRaw === "v4" || backendRaw === "v4rust" || backendRaw === "v4onnx"
+            ? "v4"
+            : defaultBackend;
       setLayoutBackend(savedBackend);
       const savedGgmlPath = readStr("ui.ggmlModelPath", "") || "model/PP-DocLayoutV3-f32.gguf";
       setGgmlModelPath(savedGgmlPath);
+      // One path for all three weight formats; the native loader sniffs the file
+      // header, so a picked .safetensors or .onnx is as valid as the GGUF.
       const savedV4Path = readStr("ui.v4ModelPath", "") || "model/PP-DocLayoutV4-f32.gguf";
-      // Migrate the old ONNX default to the ggml default; custom .onnx paths
-      // are preserved so ORT can still be selected deliberately.
-      const v4Path = savedV4Path.endsWith("PP-DocLayoutV4.onnx")
-        ? "model/PP-DocLayoutV4-f32.gguf"
-        : savedV4Path;
-      setV4ModelPath(v4Path);
+      setV4ModelPath(savedV4Path);
       setLoading(true);
       if (savedBackend === "ggml") {
         invoke<string>("load_ggml_model", { modelPath: savedGgmlPath })
@@ -268,28 +273,26 @@ export function useSettings(environmentReady: boolean) {
             setErrorMessage(`自动加载 GGML 模型失败: ${String(e)}`);
           })
           .finally(() => { setLoading(false); });
-      } else if (savedBackend === "v4") {
-        invoke("load_v4_model", { modelPath: v4Path })
+      } else {
+        invoke("set_ppdl_backend", { backend: "rust" })
+          .then(() => invoke("load_v4_model", { modelPath: savedV4Path }))
           .then(() => { setV4Loaded(true); })
           .catch((e) => {
             setV4Loaded(false);
-            setErrorMessage(`自动加载 V4 模型失败: ${String(e)}`);
-          })
-          .finally(() => { setLoading(false); });
-      } else {
-        invoke("load_model", { modelPath: savedModelPath })
-          .then(() => { setModelLoaded(true); })
-          .catch((e) => {
-            setModelLoaded(false);
-            setErrorMessage(`自动加载模型失败: ${String(e)}`);
+            setErrorMessage(
+              `自动加载 V4 模型失败（缺少 ${savedV4Path}？请在设置里下载）：${String(e)}`,
+            );
           })
           .finally(() => { setLoading(false); });
       }
 
-      // OCR settings
+      // OCR settings — same rule as the layout engine: use the native CUDA
+      // GLM-OCR runtime when the probe cleared every prerequisite.
       setOcrEnabled(readBool("ocr.enabled", true));
       setOcrModelPath(readStr("ocr.modelPath", "") || "model/GLM-OCR-GGUF");
-      setOcrModelId(readStr("ocr.modelId", "") || "glm-ocr");
+      setOcrModelId(
+        readStr("ocr.modelId", "") || (nativeCudaReady ? "glm-ocr-rust-cuda" : "glm-ocr")
+      );
 
       // Search index mode
       const savedIndexMode = readStr("search.indexMode", "pdf");
@@ -342,7 +345,7 @@ export function useSettings(environmentReady: boolean) {
         model: savedLlmModel,
       });
     })().finally(() => setSettingsHydrated(true));
-  }, [environmentReady]);
+  }, [environmentReady, acceleratorSettled]);
 
   // ── Persist individual settings to DB ────────────────────────────
   useEffect(() => {
@@ -362,14 +365,6 @@ export function useSettings(environmentReady: boolean) {
     void invoke("db_set_setting", { key: "ui.zoomMode", value: zoomMode })
       .catch((e) => console.warn("[settings] persist ui.zoomMode failed:", e));
   }, [zoomMode, environmentReady]);
-
-  useEffect(() => {
-    if (!persistReady) return;
-    const op = modelPath
-      ? invoke("db_set_setting", { key: "ui.modelPath", value: modelPath })
-      : invoke("db_delete_setting", { key: "ui.modelPath" });
-    void op.catch((e) => console.warn("[settings] persist ui.modelPath failed:", e));
-  }, [modelPath, environmentReady]);
 
   useEffect(() => {
     if (!persistReady) return;
@@ -451,14 +446,14 @@ export function useSettings(environmentReady: boolean) {
 
   return {
     // Model
-    modelPath, setModelPath,
-    modelLoaded, setModelLoaded,
+    modelLoaded: ggmlLoaded || v4Loaded,
     layoutBackend, applyLayoutBackend,
     ggmlModelPath, setGgmlModelPath,
     ggmlLoaded, setGgmlLoaded,
     ggmlUsingCuda,
     v4ModelPath, setV4ModelPath,
     v4Loaded, setV4Loaded,
+    accelerator,
     scoreThreshold, setScoreThreshold,
     pdfTextExtractionEnabled, setPdfTextExtractionEnabled,
     loading, setLoading,
@@ -479,11 +474,9 @@ export function useSettings(environmentReady: boolean) {
     // LLM
     llmSettings, setLlmSettings,
     // Operations
-    selectModel,
     selectV4Model,
     applyScoreThreshold,
     downloadGgmlModel,
     downloadV4Model,
-    downloadOnnxModel,
   };
 }

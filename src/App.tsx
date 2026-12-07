@@ -3,6 +3,7 @@ import { getDocument, TextLayer } from "pdfjs-dist";
 import * as pdfjsWorker from "pdfjs-dist/build/pdf.worker.min.mjs";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Button,
   Card,
@@ -399,14 +400,15 @@ function App() {
 
   // ── Hook initialization (order matters: zoom before annotations, aiChat before ocr) ──
   const settings = useSettings(environmentReady);
+  // One-time, dismissible notice when GPU acceleration is unusable. The probe
+  // already ran; this only surfaces it outside the initial setup page.
+  const [hwNoticeDismissed, setHwNoticeDismissed] = useState(
+    () => localStorage.getItem("xdoc.env.hwNoticeDismissed") === "true"
+  );
   // Whether the active layout backend has a loaded model (gates box-select
   // mode and image analysis; run_doclayout dispatches on the same backend).
   const layoutReady =
-    settings.layoutBackend === "ggml"
-      ? settings.ggmlLoaded
-      : settings.layoutBackend === "v4"
-        ? settings.v4Loaded
-        : settings.modelLoaded;
+    settings.layoutBackend === "ggml" ? settings.ggmlLoaded : settings.v4Loaded;
   const tabs = useTabs((path) => setDocumentPath(path || ""), () => pdfPageIndex);
   const zoom = useZoom(imageSize, settings.zoomMode, settings.setZoomMode, tabs.activeTabId, previewSrc);
   const papers = usePapers((paper) => {
@@ -2769,8 +2771,6 @@ function App() {
       <SettingsDialog
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        modelPath={settings.modelPath}
-        modelLoaded={settings.modelLoaded}
         layoutBackend={settings.layoutBackend}
         onLayoutBackendChange={settings.applyLayoutBackend}
         ggmlModelPath={settings.ggmlModelPath}
@@ -2781,9 +2781,7 @@ function App() {
         scoreThreshold={settings.scoreThreshold}
         zoomMode={settings.zoomMode}
         pdfTextExtractionEnabled={settings.pdfTextExtractionEnabled}
-        onSelectModel={settings.selectModel}
         onSelectV4Model={settings.selectV4Model}
-        onDownloadOnnxModel={settings.downloadOnnxModel}
         onDownloadGgmlModel={settings.downloadGgmlModel}
         onDownloadV4Model={settings.downloadV4Model}
         onScoreThresholdChange={settings.applyScoreThreshold}
@@ -2839,6 +2837,86 @@ function App() {
         onSearchIndexModeChange={settings.setSearchIndexMode}
         ocrEnabled={settings.ocrEnabled}
       />
+
+      {settings.accelerator &&
+        (!settings.accelerator.cuda || !settings.accelerator.nvrtc) &&
+        !hwNoticeDismissed && (
+          <div
+            style={{
+              position: "fixed",
+              right: 20,
+              bottom: 20,
+              width: 360,
+              zIndex: 900,
+              background: "rgb(43, 43, 43)",
+              border: "1px solid rgba(255, 185, 0, 0.5)",
+              borderRadius: 8,
+              boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
+              padding: "12px 14px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong style={{ fontSize: 13 }}>
+                {settings.accelerator.nvidia_gpu ? "CUDA 工具链不完整" : "GPU 加速不可用"}
+              </strong>
+              <X
+                size={16}
+                style={{ cursor: "pointer", opacity: 0.7 }}
+                onClick={() => {
+                  localStorage.setItem("xdoc.env.hwNoticeDismissed", "true");
+                  setHwNoticeDismissed(true);
+                }}
+              />
+            </div>
+            <div style={{ fontSize: 12, color: "rgb(180, 180, 180)", lineHeight: 1.5 }}>
+              {!settings.accelerator.nvidia_gpu
+                ? `未检测到 NVIDIA 显卡（${settings.accelerator.gpu_names.join(" / ") || "纯 CPU"}）。版面分析改用原生 Rust CPU 执行器，OCR 默认关闭。`
+                : !settings.accelerator.cuda
+                  ? "检测到 NVIDIA 显卡，但 CUDA 运行环境不可用。安装驱动与 CUDA Toolkit 后可启用 GPU 推理。"
+                  : "已检测到 CUDA 驱动，但缺少 NVRTC（CUDA Toolkit），原生 Rust 后端不可用。"}
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 2 }}>
+              {settings.accelerator.nvidia_gpu && (
+                <button
+                  type="button"
+                  onClick={() => void openUrl(settings.accelerator?.cuda_download_url || "https://developer.nvidia.com/cuda-downloads").catch(() => {})}
+                  style={{
+                    fontSize: 12,
+                    padding: "4px 10px",
+                    borderRadius: 4,
+                    border: "none",
+                    cursor: "pointer",
+                    background: "rgb(0, 120, 212)",
+                    color: "#fff",
+                  }}
+                >
+                  下载 CUDA Toolkit
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  localStorage.setItem("xdoc.env.hwNoticeDismissed", "true");
+                  setHwNoticeDismissed(true);
+                }}
+                style={{
+                  fontSize: 12,
+                  padding: "4px 10px",
+                  borderRadius: 4,
+                  cursor: "pointer",
+                  background: "transparent",
+                  color: "rgb(200,200,200)",
+                  border: "1px solid rgb(90,90,90)",
+                }}
+              >
+                知道了
+              </button>
+            </div>
+          </div>
+        )}
     </div>
   );
 }

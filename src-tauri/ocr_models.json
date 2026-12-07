@@ -18,6 +18,22 @@
       "description": "智谱AI开源OCR模型，支持文字/公式/表格识别，中文效果优秀"
     },
     {
+      "label": "GLM-OCR (rust-cuda, 0.9B)",
+      "id": "glm-ocr-rust-cuda",
+      "engine": "rust_cuda",
+      "repo_id": "ggml-org/GLM-OCR-GGUF",
+      "text_model_q8": "GLM-OCR-Q8_0.gguf",
+      "text_model_f16": "GLM-OCR-f16.gguf",
+      "mmproj_q8": "mmproj-GLM-OCR-Q8_0.gguf",
+      "mmproj_f16": null,
+      "prompt_template": "[gMASK]<sop><|user|>\n<|begin_of_image|>{marker}<|end_of_image|>\nText Recognition:\n<|assistant|>\n",
+      "eos_token_ids": [59246, 59253, 59252, 59251],
+      "n_vocab": 59392,
+      "n_ctx": 8192,
+      "params": "0.9B",
+      "description": "与 GLM-OCR 共用同一份 Q8_0 权重，改由自研 CUDA 引擎推理，单图约快 1.3x，不依赖 llama.cpp"
+    },
+    {
       "label": "DeepSeek-OCR (深度求索, 3B)",
       "id": "deepseek-ocr",
       "repo_id": "ggml-org/DeepSeek-OCR-GGUF",

@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Button,
   Card,
@@ -23,16 +24,31 @@ import {
 } from "@fluentui/react-icons";
 import { VENDOR_PRESETS, type LlmSettings } from "./SettingsDialog";
 
-const DEFAULT_LAYOUT_MODEL_PATH = "model/PP-DocLayoutV3.onnx";
 const DEFAULT_GGML_MODEL_PATH = "model/PP-DocLayoutV3-f32.gguf";
 const DEFAULT_V4_MODEL_PATH = "model/PP-DocLayoutV4-f32.gguf";
 
-type LayoutBackend = "ggml" | "onnx" | "v4";
+// V3 runs on the GGML engine; V4 on the native Rust engine, which picks CUDA or
+// the AVX-512 CPU executor from the hardware probe.
+type LayoutBackend = "ggml" | "v4";
 
 function modelPathForBackend(backend: LayoutBackend): string {
-  if (backend === "ggml") return DEFAULT_GGML_MODEL_PATH;
-  if (backend === "v4") return DEFAULT_V4_MODEL_PATH;
-  return DEFAULT_LAYOUT_MODEL_PATH;
+  return backend === "ggml" ? DEFAULT_GGML_MODEL_PATH : DEFAULT_V4_MODEL_PATH;
+}
+
+// Values persisted by builds that still shipped the ONNX backend.
+function migrateBackend(raw: string | null): LayoutBackend | null {
+  if (raw === "ggml" || raw === "onnx") return "ggml";
+  if (raw === "v4" || raw === "v4rust" || raw === "v4onnx") return "v4";
+  return null;
+}
+
+interface AcceleratorInfo {
+  gpu_names: string[];
+  nvidia_gpu: boolean;
+  cuda: boolean;
+  nvrtc: boolean;
+  cuda_toolkit: string | null;
+  cuda_download_url: string;
 }
 
 interface DownloadProgress {
@@ -60,6 +76,7 @@ interface OcrModelInfo {
   params: string;
   downloaded: boolean;
   repo_dir: string;
+  available: boolean;
 }
 
 interface Props {
@@ -69,9 +86,24 @@ interface Props {
 export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
   const [checking, setChecking] = useState(true);
 
+  // Hardware probe: decides whether any CUDA backend can be offered at all.
+  const [accelerator, setAccelerator] = useState<AcceleratorInfo | null>(null);
+  useEffect(() => {
+    let alive = true;
+    invoke<AcceleratorInfo>("check_accelerator")
+      .then((info) => { if (alive) setAccelerator(info); })
+      .catch(() => { if (alive) setAccelerator(null); });
+    return () => { alive = false; };
+  }, []);
+
+  const openCudaDownload = () => {
+    const url = accelerator?.cuda_download_url || "https://developer.nvidia.com/cuda-downloads";
+    void openUrl(url).catch(() => {});
+  };
+
   // Layout model
   const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>(
-    () => (localStorage.getItem("xdoc.settings.layoutBackend") as LayoutBackend) || "ggml"
+    () => migrateBackend(localStorage.getItem("xdoc.settings.layoutBackend")) ?? "v4"
   );
   const [layoutModelOk, setLayoutModelOk] = useState<boolean | null>(null);
   const [layoutDownload, setLayoutDownload] = useState<ModelDownloadState>({
@@ -98,6 +130,33 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
   );
   const [ocrModelList, setOcrModelList] = useState<OcrModelInfo[]>([]);
   const [ocrModelExists, setOcrModelExists] = useState<boolean | null>(null);
+
+  // First install has no stored choice: default to V4, whose native engine picks
+  // CUDA or the CPU executor itself.
+  useEffect(() => {
+    if (!accelerator) return;
+    const nativeReady =
+      accelerator.nvidia_gpu && accelerator.cuda && accelerator.nvrtc;
+    if (!localStorage.getItem("xdoc.settings.layoutBackend")) {
+      const preferred: LayoutBackend = "v4";
+      setLayoutBackend(preferred);
+      void invoke<boolean>("check_model_exists", { modelPath: modelPathForBackend(preferred) })
+        .then(setLayoutModelOk)
+        .catch(() => setLayoutModelOk(false));
+    }
+    if (!localStorage.getItem("xdoc.settings.ocr.modelId")) {
+      setOcrModelId(nativeReady ? "glm-ocr-rust-cuda" : "glm-ocr");
+    }
+  }, [accelerator]);
+
+  // Keep the page in sync with the startup policy: no NVIDIA adapter means OCR
+  // starts off, unless the user already made an explicit choice.
+  useEffect(() => {
+    if (!accelerator || accelerator.nvidia_gpu) return;
+    if (localStorage.getItem("xdoc.settings.ocr.userSet") === "true") return;
+    setOcrEnabled(false);
+    localStorage.setItem("xdoc.settings.ocr.enabled", "false");
+  }, [accelerator]);
   const [ocrDownload, setOcrDownload] = useState<ModelDownloadState>({
     downloading: false, progress: 0, message: "", status: "idle",
   });
@@ -164,7 +223,8 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
           if (p.model_type === "layout") {
             setLayoutDownload(state);
             if (p.status === "completed") {
-              const backend = (localStorage.getItem("xdoc.settings.layoutBackend") as LayoutBackend) || "ggml";
+              const backend =
+                migrateBackend(localStorage.getItem("xdoc.settings.layoutBackend")) ?? "v4";
               checkLayoutModel(modelPathForBackend(backend));
             }
           } else if (p.model_type === "ocr") {
@@ -187,12 +247,7 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
   const checkLayoutModel = async (path: string) => {
     if (!path) { setLayoutModelOk(false); return; }
     try {
-      let ok = await invoke<boolean>("check_model_exists", { modelPath: path });
-      // V4 may still be a local ONNX export; the hosted default is GGUF.
-      if (!ok && path === DEFAULT_V4_MODEL_PATH) {
-        ok = await invoke<boolean>("check_model_exists", { modelPath: "model/PP-DocLayoutV4.onnx" });
-      }
-      setLayoutModelOk(ok);
+      setLayoutModelOk(await invoke<boolean>("check_model_exists", { modelPath: path }));
     } catch { setLayoutModelOk(false); }
   };
 
@@ -238,12 +293,9 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
       if (layoutBackend === "ggml") {
         await invoke<string>("download_ggml_model", { targetDir: "model" });
         localStorage.setItem("xdoc.settings.ggmlModelPath", DEFAULT_GGML_MODEL_PATH);
-      } else if (layoutBackend === "v4") {
+      } else {
         await invoke<string>("download_v4_model", { targetDir: "model" });
         localStorage.setItem("xdoc.settings.v4ModelPath", DEFAULT_V4_MODEL_PATH);
-      } else {
-        await invoke<string>("download_onnx_model", { targetDir: "model" });
-        localStorage.setItem("xdoc.settings.modelPath", DEFAULT_LAYOUT_MODEL_PATH);
       }
     } catch (e) {
       setLayoutDownload({ downloading: false, progress: 0, message: String(e), status: "error" });
@@ -279,6 +331,8 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
   const handleOcrToggle = (checked: boolean) => {
     setOcrEnabled(checked);
     localStorage.setItem("xdoc.settings.ocr.enabled", checked.toString());
+    // Marks the choice as deliberate so the hardware probe stops overriding it.
+    localStorage.setItem("xdoc.settings.ocr.userSet", "true");
   };
 
   const handleOcrModelSelect = (id: string) => {
@@ -291,7 +345,7 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
 
   const isReady = !checking;
   const selectedOcrModel = ocrModelList.find((m) => m.id === ocrModelId);
-  const ggufModels = ocrModelList.filter((m) => m.engine === "gguf");
+  const ggufModels = ocrModelList.filter((m) => m.engine !== "ppocrv6");
   const ppocrModels = ocrModelList.filter((m) => m.engine === "ppocrv6");
 
   return (
@@ -321,6 +375,82 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
         <Text style={{ color: "gray" }}>
           本地模型和 LLM 服务均为可选配置，未安装不影响基础 PDF 阅读功能。下方可一键下载所需模型。
         </Text>
+
+        {accelerator && !accelerator.nvidia_gpu && (
+          <div
+            style={{
+              background: "rgba(255, 185, 0, 0.10)",
+              border: "1px solid rgba(255, 185, 0, 0.45)",
+              borderRadius: 6,
+              padding: "10px 12px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+            }}
+          >
+            <Text weight="semibold">未检测到 NVIDIA 显卡，不支持 CUDA 加速</Text>
+            <Text size={200} style={{ color: "gray" }}>
+              当前显卡：{accelerator.gpu_names.join(" / ") || "系统未报告显示适配器（纯 CPU）"}。
+              版面分析改用原生 Rust CPU 执行器，OCR 功能默认关闭。
+            </Text>
+          </div>
+        )}
+
+        {accelerator?.nvidia_gpu && !accelerator.cuda && (
+          <div
+            style={{
+              background: "rgba(255, 185, 0, 0.10)",
+              border: "1px solid rgba(255, 185, 0, 0.45)",
+              borderRadius: 6,
+              padding: "10px 12px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <Text weight="semibold">检测到 NVIDIA 显卡，但 CUDA 运行环境不可用</Text>
+            <Text size={200} style={{ color: "gray" }}>
+              {accelerator.gpu_names.join(" / ")} 需要安装 NVIDIA 驱动与 CUDA Toolkit 后才能启用 GPU 推理。
+            </Text>
+            <div>
+              <Button size="small" appearance="primary" onClick={openCudaDownload}>
+                下载 CUDA Toolkit
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {accelerator?.nvidia_gpu && accelerator.cuda && !accelerator.nvrtc && (
+          <div
+            style={{
+              background: "rgba(255, 185, 0, 0.10)",
+              border: "1px solid rgba(255, 185, 0, 0.45)",
+              borderRadius: 6,
+              padding: "10px 12px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <Text weight="semibold">缺少 CUDA Toolkit（NVRTC），原生 Rust CUDA 后端不可用</Text>
+            <Text size={200} style={{ color: "gray" }}>
+              已检测到 {accelerator.gpu_names.join(" / ")} 与 CUDA 驱动，但未找到 NVRTC 运行时。
+              GGML CUDA 后端仍可使用；安装 CUDA Toolkit 12 或 13 后即可启用最快的原生 Rust 后端。
+            </Text>
+            <div>
+              <Button size="small" appearance="primary" onClick={openCudaDownload}>
+                下载 CUDA Toolkit
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {accelerator?.nvidia_gpu && accelerator.cuda && accelerator.nvrtc && (
+          <Text size={100} style={{ color: "rgb(108, 203, 95)" }}>
+            CUDA 加速可用：{accelerator.gpu_names.join(" / ")}
+            {accelerator.cuda_toolkit ? ` · ${accelerator.cuda_toolkit}` : ""}
+          </Text>
+        )}
 
         <Divider />
 
@@ -365,10 +495,8 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
                   <Dropdown
                     value={
                       layoutBackend === "ggml"
-                        ? "V3 · GGML GPU 加速（推荐）"
-                        : layoutBackend === "v4"
-                          ? "V4 · GGML / ONNX（四边形 + D²RO）"
-                          : "V3 · ONNX CPU 兼容"
+                        ? "V3 · GGML"
+                        : "V4 · 原生 Rust"
                     }
                     selectedOptions={[layoutBackend]}
                     onOptionSelect={(_, d) => {
@@ -378,18 +506,17 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
                     style={{ width: "100%", marginTop: 4 }}
                     size="small"
                   >
-                    <Option key="ggml" value="ggml">V3 · GGML GPU 加速（推荐）</Option>
-                    <Option key="onnx" value="onnx">V3 · ONNX CPU 兼容</Option>
-                    <Option key="v4" value="v4">V4 · GGML / ONNX（四边形 + D²RO）</Option>
+                    <Option key="ggml" value="ggml">V3 · GGML</Option>
+                    <Option key="v4" value="v4">V4 · 原生 Rust</Option>
                   </Dropdown>
                   {layoutBackend === "ggml" && (
-                    <Text size={100} style={{ color: "gray" }}>
+                    <Text size={100} style={{ color: accelerator && !accelerator.nvidia_gpu ? "rgb(255, 185, 0)" : "gray" }}>
                       需要 NVIDIA GPU（CUDA 13）；GPU 不可用时自动回退 CPU，速度较慢
                     </Text>
                   )}
                   {layoutBackend === "v4" && (
-                    <Text size={100} style={{ color: "gray" }}>
-                      PP-DocLayoutV4：四边形检测 + D²RO 阅读顺序，GGML CUDA / ONNX CPU
+                    <Text size={100} style={{ color: accelerator && !accelerator.cuda ? "rgb(255, 185, 0)" : "gray" }}>
+                      PP-DocLayoutV4：四边形检测 + D²RO 阅读顺序，CUDA 与 AVX-512 CPU 由启动探测自动选择；权重支持 GGUF / safetensors / ONNX
                     </Text>
                   )}
                 </div>
@@ -457,19 +584,19 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
                       {ggufModels.length > 0 ? (
                         <>
                           <Option key="__gguf_header" value="" text="" disabled>
-                            <Text weight="semibold" size={100}>── GGUF 模型 (llama.cpp) ──</Text>
+                            <Text weight="semibold" size={100}>── GGUF 模型 (llama.cpp / rust-cuda) ──</Text>
                           </Option>
                           {ggufModels.map((m) => (
-                            <Option key={m.id} value={m.id} text={m.label}>
+                            <Option key={m.id} value={m.id} text={m.label} disabled={m.available === false}>
                               {m.label} {m.params && <Text size={100} style={{ color: "gray" }}>({m.params})</Text>}{" "}
-                              {m.downloaded ? "✅" : ""}
+                              {m.available === false ? "（需要 NVIDIA GPU）" : m.downloaded ? "✅" : ""}
                             </Option>
                           ))}
                           <Option key="__ppocr_header" value="" text="" disabled>
                             <Text weight="semibold" size={100}>── PPOCRv6 (ONNX) ──</Text>
                           </Option>
                           {ppocrModels.map((m) => (
-                            <Option key={m.id} value={m.id} text={m.label}>
+                            <Option key={m.id} value={m.id} text={m.label} disabled={m.available === false}>
                               {m.label} {m.params && <Text size={100} style={{ color: "gray" }}>({m.params})</Text>}{" "}
                               {m.downloaded ? "✅" : ""}
                             </Option>

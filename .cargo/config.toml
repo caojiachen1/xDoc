@@ -1,0 +1,6 @@
+[build]
+# The PP-DocLayout CPU executor is written against AVX-512 intrinsics. Without
+# this flag rustc cannot inline them (each one becomes an out-of-line call) and
+# the same graph runs ~25x slower, so the layout backend must never be built with
+# the default target. `native` keeps it correct on whatever machine compiles it.
+rustflags = ["-C", "target-cpu=native"]

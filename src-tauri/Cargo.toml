@@ -14,6 +14,15 @@ edition = "2021"
 name = "xdoc_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# ORT implementation of PP-DocLayoutV4, kept only so the oracle examples can be
+# diffed against the native engine. Off by default: the app never links it.
+ort_oracle = []
+
+[[example]]
+name = "v4_oracle"
+required-features = ["ort_oracle"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -46,4 +55,7 @@ sentencex = "0.1"
 ppt-rs = "0.2"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 pptx2html-core = { git = "https://github.com/kim62210/pptx2html-turbo" }
+ppdoclayout-cuda = { git = "https://github.com/caojiachen1/ppdoclayout-ggml" }
+# Rust-native CUDA GLM-OCR engine, linked in-process so the weights stay resident between crops.
+glmocr_rs = { git = "https://github.com/caojiachen1/glmocr-rs", default-features = false, features = ["rust-cuda"] }
 

@@ -25,7 +25,7 @@ use super::{
     bind_pdfium_with_candidates, LayoutBox, ModelState,
     resolve_model_path, resolve_dll_dir,
 };
-use super::model::infer_layout_boxes_ctx;
+use super::model::infer_with_engine;
 use super::ocr::OcrState;
 use pdfium_render::prelude::{PdfPageObjectsCommon, PdfRenderConfig, PdfPageRenderRotation};
 
@@ -463,7 +463,11 @@ pub(crate) async fn search_index_paper_ocr(
     eprintln!("[search] === OCR INDEX PAPER ===");
     eprintln!("[search] paper_id: {}, file_path: {}, force_refresh: {}", paper_id, file_path, do_refresh);
 
-    let session_arc = model_state.session.clone();
+    let layout_engine = super::LayoutEngine::from_setting(
+        db.get("ui.layoutBackend").ok().flatten().as_deref(),
+    );
+    let layout_ggml = model_state.ggml.clone();
+    let layout_v4 = model_state.v4.clone();
     let gguf_backend = ocr_state.gguf_backend.clone();
     let ppocrv6_backend = ocr_state.ppocrv6_backend.clone();
     let rust_cuda_backend = ocr_state.rust_cuda_backend.clone();
@@ -642,13 +646,22 @@ pub(crate) async fn search_index_paper_ocr(
         let img_w = page_image.width() as f32;
         let img_h = page_image.height() as f32;
 
-        // ── Layout detection (async lock → sync inference while holding guard) ──
+        // ── Layout detection: same engine dispatch as page rendering ──
         let boxes: Vec<LayoutBox> = {
-            let mut guard = session_arc.lock().await;
-            if let Some(ref mut session) = *guard {
-                infer_layout_boxes_ctx(session, &page_image, threshold, Some((file_path.as_str(), page_idx))).unwrap_or_default()
-            } else {
-                vec![LayoutBox {
+            match infer_with_engine(
+                layout_engine,
+                &layout_ggml,
+                &layout_v4,
+                &page_image,
+                threshold,
+                Some((file_path.as_str(), page_idx)),
+            )
+            .await
+            {
+                Ok(boxes) => boxes,
+                // No model loaded: index the page as one text block rather than
+                // dropping it from the search index.
+                Err(_) => vec![LayoutBox {
                     cls_id: 22,
                     score: 1.0,
                     xmin: 0.0,
@@ -657,7 +670,7 @@ pub(crate) async fn search_index_paper_ocr(
                     ymax: img_h,
                     read_order: 0,
                     quad: None,
-                }]
+                }],
             }
         };
 

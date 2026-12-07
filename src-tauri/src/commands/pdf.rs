@@ -17,7 +17,7 @@ use super::{
     make_cache_key, make_prefetch_task_key, render_pdf_page, trim_cache, CachedInference,
     ExtractContentResponse, LayoutBox, LayoutEngine, ModelState, TextSegment,
 };
-use super::model::{infer_layout_boxes_ctx, infer_with_engine};
+use super::model::infer_with_engine;
 use crate::settings_db::SettingsDb;
 
 // ── PDF types ──────────────────────────────────────────────────────────────
@@ -510,7 +510,6 @@ pub(crate) fn spawn_prefetch_for_pdf(
     requested_page: u32,
     threshold: f32,
     engine: LayoutEngine,
-    session: Arc<tokio::sync::Mutex<Option<ort::session::Session>>>,
     ggml: Arc<tokio::sync::Mutex<Option<crate::ppdl_ffi::PpdlBackend>>>,
     v4: Arc<tokio::sync::Mutex<Option<super::V4Engine>>>,
     inference_cache: Arc<Mutex<HashMap<String, CachedInference>>>,
@@ -569,7 +568,6 @@ pub(crate) fn spawn_prefetch_for_pdf(
 
             let infer_res = handle.block_on(infer_with_engine(
                 engine,
-                &session,
                 &ggml,
                 &v4,
                 &image,
@@ -655,7 +653,6 @@ pub(crate) async fn get_pdf_paragraphs(
                 page_index,
                 threshold,
                 engine,
-                state.session.clone(),
                 state.ggml.clone(),
                 state.v4.clone(),
                 state.inference_cache.clone(),
@@ -682,7 +679,6 @@ pub(crate) async fn get_pdf_paragraphs(
     } else {
         match infer_with_engine(
             engine,
-            &state.session,
             &state.ggml,
             &state.v4,
             &image,
@@ -729,7 +725,6 @@ pub(crate) async fn get_pdf_paragraphs(
             actual_page_index,
             threshold,
             engine,
-            state.session.clone(),
             state.ggml.clone(),
             state.v4.clone(),
             state.inference_cache.clone(),
@@ -829,7 +824,6 @@ pub(crate) async fn prefetch_document(
         current_page,
         threshold,
         engine,
-        state.session.clone(),
         state.ggml.clone(),
         state.v4.clone(),
         state.inference_cache.clone(),
@@ -945,6 +939,7 @@ pub(crate) async fn extract_first_page_metadata(
     score_threshold: Option<f32>,
     state: State<'_, ModelState>,
     ocr_state: State<'_, crate::commands::ocr::OcrState>,
+    db: State<'_, SettingsDb>,
 ) -> Result<FirstPageMetadata, String> {
     let path = Path::new(&file_path);
     if !path.exists() {
@@ -953,7 +948,9 @@ pub(crate) async fn extract_first_page_metadata(
 
     let threshold = score_threshold.unwrap_or(0.5).clamp(0.0, 1.0);
 
-    let session_arc = state.session.clone();
+    let engine = LayoutEngine::from_setting(db.get("ui.layoutBackend").ok().flatten().as_deref());
+    let ggml_arc = state.ggml.clone();
+    let v4_arc = state.v4.clone();
     let inference_cache_arc = state.inference_cache.clone();
     let fp = file_path.clone();
 
@@ -1132,7 +1129,7 @@ pub(crate) async fn extract_first_page_metadata(
                     image.width(),
                     image.height()
                 ));
-                let cache_key = make_cache_key(&fp, 0, threshold, LayoutEngine::Onnx);
+                let cache_key = make_cache_key(&fp, 0, threshold, engine);
                 let cached_boxes = {
                     let cache = inference_cache_arc.lock().unwrap();
                     cache.get(&cache_key).map(|e| e.boxes.clone())
@@ -1142,37 +1139,36 @@ pub(crate) async fn extract_first_page_metadata(
                     log("using cached layout boxes");
                     Some(boxes)
                 } else {
-                    log("running ONNX inference...");
+                    log("running layout inference...");
                     let handle = tokio::runtime::Handle::current();
-                    let mut session_guard = handle.block_on(session_arc.lock());
-                    if let Some(ref mut session) = *session_guard {
-                        match infer_layout_boxes_ctx(session, &image, threshold, Some((fp.as_str(), 0))) {
-                            Ok(boxes) => {
-                                drop(session_guard);
-                                log(&format!("ONNX inference done: {} boxes", boxes.len()));
-                                let entry = CachedInference {
-                                    boxes: boxes.clone(),
-                                    width: image.width(),
-                                    height: image.height(),
-                                    source_type: "pdf".to_string(),
-                                    page_count: 1,
-                                    preview_data_url: None,
-                                };
-                                inference_cache_arc
-                                    .lock()
-                                    .unwrap()
-                                    .insert(cache_key, entry);
-                                Some(boxes)
-                            }
-                            Err(e) => {
-                                drop(session_guard);
-                                log(&format!("ONNX inference FAILED: {}", e));
-                                None
-                            }
+                    match handle.block_on(infer_with_engine(
+                        engine,
+                        &ggml_arc,
+                        &v4_arc,
+                        &image,
+                        threshold,
+                        Some((fp.as_str(), 0)),
+                    )) {
+                        Ok(boxes) => {
+                            log(&format!("layout inference done: {} boxes", boxes.len()));
+                            let entry = CachedInference {
+                                boxes: boxes.clone(),
+                                width: image.width(),
+                                height: image.height(),
+                                source_type: "pdf".to_string(),
+                                page_count: 1,
+                                preview_data_url: None,
+                            };
+                            inference_cache_arc
+                                .lock()
+                                .unwrap()
+                                .insert(cache_key, entry);
+                            Some(boxes)
                         }
-                    } else {
-                        log("no ONNX session loaded, skipping layout detection");
-                        None
+                        Err(e) => {
+                            log(&format!("layout inference FAILED: {}", e));
+                            None
+                        }
                     }
                 };
 

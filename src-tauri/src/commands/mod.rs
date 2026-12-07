@@ -40,7 +40,6 @@ use base64::Engine;
 use image::{DynamicImage, ImageFormat};
 use models_cat::asynchronous::{Progress, ProgressUnit};
 use models_cat::OpsError;
-use ort::session::Session;
 use pdfium_render::prelude::*;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -59,27 +58,29 @@ pub struct LayoutBox {
     pub quad: Option<[[f32; 2]; 4]>,
 }
 
-/// Layout model backend selected by `ui.layoutBackend`.
+/// Layout model backend selected by `ui.layoutBackend`: the legacy GGML engine
+/// that runs PP-DocLayoutV3, and the native Rust engine that runs V4.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LayoutEngine {
     Ggml,
-    Onnx,
     V4,
 }
 
 impl LayoutEngine {
     pub(crate) fn from_setting(value: Option<&str>) -> Self {
         match value {
-            Some("onnx") => Self::Onnx,
-            Some("v4") => Self::V4,
-            _ => Self::Ggml,
+            // `onnx` and `v3` are values older builds persisted for the V3
+            // model; V3 means the GGML engine now.
+            Some("ggml") | Some("v3") | Some("onnx") => Self::Ggml,
+            // `v4rust` and `v4onnx` named the engines V4 used to have; both are
+            // the native one now.
+            _ => Self::V4,
         }
     }
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Ggml => "ggml",
-            Self::Onnx => "onnx",
+            Self::Ggml => "v3",
             Self::V4 => "v4",
         }
     }
@@ -135,7 +136,6 @@ pub(crate) struct CachedInference {
 // ── State structs (managed by Tauri) ──────────────────────────────────────
 
 pub struct ModelState {
-    pub session: Arc<tokio::sync::Mutex<Option<Session>>>,
     pub ggml: Arc<tokio::sync::Mutex<Option<crate::ppdl_ffi::PpdlBackend>>>,
     pub v4: Arc<tokio::sync::Mutex<Option<V4Engine>>>,
     pub inference_cache: Arc<Mutex<HashMap<String, CachedInference>>>,
@@ -143,8 +143,9 @@ pub struct ModelState {
     pub prefetch_tasks: Arc<Mutex<HashSet<String>>>,
 }
 
-/// V4 runs on the native Rust backend only: CUDA when the startup probe finds
-/// a driver, a device and NVRTC, the AVX-512 CPU executor otherwise.
+/// V4 runs on the native Rust backend: CUDA when the startup probe finds a
+/// driver, a device and NVRTC, the AVX-512 CPU executor otherwise. The choice
+/// is made by the probe, never by the user.
 pub(crate) enum V4Engine {
     Cuda(crate::ppdl_rust::RustPpdl),
     Cpu(crate::ppdl_rust::RustPpdlCpu),

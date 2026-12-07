@@ -73,14 +73,12 @@ export const VENDOR_PRESETS: Record<string, { label: string; baseUrl: string; mo
   custom: { label: "自定义", baseUrl: "", models: [] },
 };
 
-export type LayoutBackend = "ggml" | "onnx" | "v4";
+export type LayoutBackend = "ggml" | "v4";
 
 interface Props {
   open: boolean;
   onClose: () => void;
   /* general */
-  modelPath: string;
-  modelLoaded: boolean;
   layoutBackend: LayoutBackend;
   onLayoutBackendChange: (v: LayoutBackend) => void;
   ggmlModelPath: string;
@@ -90,9 +88,7 @@ interface Props {
   v4Loaded: boolean;
   scoreThreshold: number;
   zoomMode: ZoomMode;
-  onSelectModel: () => Promise<void>;
   onSelectV4Model: () => Promise<void>;
-  onDownloadOnnxModel: () => Promise<boolean>;
   onDownloadGgmlModel: () => Promise<boolean>;
   onDownloadV4Model: () => Promise<boolean>;
   onScoreThresholdChange: (v: number) => void;
@@ -142,13 +138,12 @@ const NAV_ITEMS: { key: SettingsSection; label: string; icon: React.ReactNode }[
 function SettingsDialog(props: Props) {
   const {
     open, onClose,
-    modelPath, modelLoaded,
     layoutBackend, onLayoutBackendChange,
     ggmlModelPath, ggmlLoaded, ggmlUsingCuda,
     v4ModelPath, v4Loaded,
     scoreThreshold, zoomMode,
-    onSelectModel, onSelectV4Model, onScoreThresholdChange, onZoomModeChange,
-    onDownloadOnnxModel, onDownloadGgmlModel, onDownloadV4Model,
+    onSelectV4Model, onScoreThresholdChange, onZoomModeChange,
+    onDownloadGgmlModel, onDownloadV4Model,
     pdfTextExtractionEnabled, onPdfTextExtractionEnabledChange,
     textFontFamily, onTextFontFamilyChange,
     textFontSize, onTextFontSizeChange,
@@ -175,7 +170,7 @@ function SettingsDialog(props: Props) {
 
   // OCR model catalog
   const [ocrModelList, setOcrModelList] = useState<Array<{
-    id: string; label: string; engine: string; description: string; params: string; downloaded: boolean; repo_dir: string;
+    id: string; label: string; engine: string; description: string; params: string; downloaded: boolean; repo_dir: string; available: boolean;
   }>>([]);
 
   // Check if OCR model files actually exist on disk
@@ -192,7 +187,7 @@ function SettingsDialog(props: Props) {
 
   // Fetch OCR model list
   useEffect(() => {
-    invoke<Array<{ id: string; label: string; engine: string; description: string; params: string; downloaded: boolean; repo_dir: string }>>("list_ocr_models")
+    invoke<Array<{ id: string; label: string; engine: string; description: string; params: string; downloaded: boolean; repo_dir: string; available: boolean }>>("list_ocr_models")
       .then(setOcrModelList)
       .catch((e) => console.warn("[OCR] list_ocr_models failed:", e));
   }, []);
@@ -304,9 +299,7 @@ function SettingsDialog(props: Props) {
     const ok =
       layoutBackend === "ggml"
         ? await onDownloadGgmlModel()
-        : layoutBackend === "v4"
-          ? await onDownloadV4Model()
-          : await onDownloadOnnxModel();
+        : await onDownloadV4Model();
     setLayoutDownload(prev => ({
       ...prev,
       downloading: false,
@@ -314,7 +307,7 @@ function SettingsDialog(props: Props) {
       message: ok ? "布局模型下载完成" : "布局模型下载失败，请检查网络或日志",
       status: ok ? "completed" : "error",
     }));
-  }, [layoutBackend, onDownloadGgmlModel, onDownloadV4Model, onDownloadOnnxModel]);
+  }, [layoutBackend, onDownloadGgmlModel, onDownloadV4Model]);
 
   const handleFetchModels = useCallback(async () => {
     if (!llmSettings.baseUrl || !currentApiKey) {
@@ -414,15 +407,9 @@ function SettingsDialog(props: Props) {
                           ? ggmlLoaded
                             ? ggmlUsingCuda ? "✅ GGML 已加载（CUDA）" : "⚠ GGML 已加载（CPU 回退，较慢）"
                             : "未加载"
-                          : layoutBackend === "v4"
-                            ? v4Loaded
-                              ? v4ModelPath.toLowerCase().endsWith(".gguf")
-                                ? "✅ V4 GGML 已加载"
-                                : "✅ V4 ONNX 已加载（CPU）"
-                              : v4ModelPath ? "⚠ 加载失败" : "未选择"
-                            : modelLoaded
-                              ? "✅ V3 ONNX 已加载"
-                              : modelPath ? "⚠ 加载失败" : "未选择"}
+                          : v4Loaded
+                            ? "✅ V4 原生 Rust 已加载"
+                            : v4ModelPath ? "⚠ 加载失败" : "未选择"}
                       </Text>
                     </div>
                     <div className="sf-control compact">
@@ -430,9 +417,7 @@ function SettingsDialog(props: Props) {
                         value={
                           layoutBackend === "ggml"
                             ? "V3 · GGML（GPU 加速）"
-                            : layoutBackend === "v4"
-                              ? "V4 · GGML / ONNX（四边形 + D²RO）"
-                              : "V3 · ONNX（CPU 兼容）"
+                            : "V4 · 原生 Rust（四边形 + D²RO）"
                         }
                         selectedOptions={[layoutBackend]}
                         onOptionSelect={(_, d) => {
@@ -443,8 +428,7 @@ function SettingsDialog(props: Props) {
                         size="small"
                       >
                         <Option key="ggml" value="ggml">V3 · GGML（GPU 加速）</Option>
-                        <Option key="onnx" value="onnx">V3 · ONNX（CPU 兼容）</Option>
-                        <Option key="v4" value="v4">V4 · GGML / ONNX（四边形 + D²RO）</Option>
+                        <Option key="v4" value="v4">V4 · 原生 Rust（四边形 + D²RO）</Option>
                       </Dropdown>
                     </div>
                   </div>
@@ -453,17 +437,17 @@ function SettingsDialog(props: Props) {
                       <Text size={100} className="settings-hint">
                         {layoutBackend === "ggml"
                           ? ggmlModelPath || "model/PP-DocLayoutV3-f32.gguf"
-                          : layoutBackend === "v4"
-                            ? v4ModelPath || "model/PP-DocLayoutV4-f32.gguf"
-                            : modelPath || "未选择模型"}
+                          : v4ModelPath || "model/PP-DocLayoutV4-f32.gguf"}
                       </Text>
                     </div>
                     <div className="sf-control compact">
-                      {layoutBackend === "onnx" && (
-                        <Input value={modelPath || ""} readOnly placeholder="未选择模型" className="settings-input-flex" />
-                      )}
                       {layoutBackend === "v4" && (
-                        <Input value={v4ModelPath || ""} readOnly placeholder="未选择模型" className="settings-input-flex" />
+                        <Input
+                          value={v4ModelPath || ""}
+                          readOnly
+                          placeholder="未选择模型"
+                          className="settings-input-flex"
+                        />
                       )}
                       <Button
                         appearance="primary"
@@ -473,9 +457,6 @@ function SettingsDialog(props: Props) {
                       >
                         {layoutDownload.downloading ? "下载中..." : "下载模型"}
                       </Button>
-                      {layoutBackend === "onnx" && (
-                        <Button appearance="subtle" size="small" onClick={() => void onSelectModel()}>选择</Button>
-                      )}
                       {layoutBackend === "v4" && (
                         <Button appearance="subtle" size="small" onClick={() => void onSelectV4Model()}>选择</Button>
                       )}
@@ -748,19 +729,19 @@ function SettingsDialog(props: Props) {
                         {ocrModelList.length > 0 ? (
                           <>
                             <Option key="__gguf_header" value="" text="── GGUF ──" disabled>
-                              <Text weight="semibold" size={100}>── GGUF 模型 (llama.cpp) ──</Text>
+                              <Text weight="semibold" size={100}>── GGUF 模型 (llama.cpp / rust-cuda) ──</Text>
                             </Option>
-                            {ocrModelList.filter(m => m.engine === "gguf").map(m => (
-                              <Option key={m.id} value={m.id} text={m.label}>
-                                {m.label} {m.downloaded ? "✅" : ""}
+                            {ocrModelList.filter(m => m.engine !== "ppocrv6").map(m => (
+                              <Option key={m.id} value={m.id} text={m.label} disabled={m.available === false}>
+                                {m.label} {m.available === false ? "（需要 NVIDIA GPU）" : m.downloaded ? "✅" : ""}
                               </Option>
                             ))}
                             <Option key="__ppocr_header" value="" text="── PPOCRv6 ──" disabled>
                               <Text weight="semibold" size={100}>── PPOCRv6 (ONNX) ──</Text>
                             </Option>
                             {ocrModelList.filter(m => m.engine === "ppocrv6").map(m => (
-                              <Option key={m.id} value={m.id} text={m.label}>
-                                {m.label} {m.downloaded ? "✅" : ""}
+                              <Option key={m.id} value={m.id} text={m.label} disabled={m.available === false}>
+                                {m.label} {m.available === false ? "（需要 NVIDIA GPU）" : m.downloaded ? "✅" : ""}
                               </Option>
                             ))}
                           </>

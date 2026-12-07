@@ -31,6 +31,10 @@ oracle/
 *.sln
 *.sw?
 .*/
+# ...except the cargo config, which carries the AVX-512 target flags the layout
+# backend needs; without it a clean clone builds a ~25x slower CPU executor.
+!/.cargo/
+!/.cargo/config.toml
 lib/
 !lib/pdfium.dll
 *.md
