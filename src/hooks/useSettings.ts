@@ -102,7 +102,7 @@ export function useSettings(environmentReady: boolean) {
     const selected = await open({
       multiple: false,
       filters: [
-        { name: "PP-DocLayoutV4", extensions: ["gguf", "safetensors", "onnx"] },
+        { name: "PP-DocLayout V3/V4", extensions: ["gguf", "safetensors", "onnx"] },
       ],
     });
     if (selected && typeof selected === "string") {
@@ -114,7 +114,7 @@ export function useSettings(environmentReady: boolean) {
         setV4Loaded(true);
       } catch (e) {
         setV4Loaded(false);
-        setErrorMessage(`V4 模型加载失败: ${String(e)}`);
+        setErrorMessage(`布局模型加载失败: ${String(e)}`);
       } finally {
         setLoading(false);
       }

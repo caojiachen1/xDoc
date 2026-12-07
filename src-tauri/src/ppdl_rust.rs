@@ -1,9 +1,13 @@
-//! Native Rust backend for PP-DocLayoutV4 (`ppdoclayout-cuda` crate).
+//! Native Rust backend for PP-DocLayout (`ppdoclayout-cuda` crate).
 //!
-//! Two engines share the same GGUF weights and the same post-processing:
-//! a CUDA one (NVRTC kernels + cuBLAS) and a pure-CPU one (AVX-512 kernels).
-//! Startup picks CUDA when driver + device + NVRTC are all present and falls
-//! back to CPU otherwise; there is no ONNX path any more.
+//! The engine runs both checkpoint revisions: V4 (quads, deformation head,
+//! D²RO ordering) and V3 (axis-aligned boxes, mask-derived reference boxes,
+//! vote-based ordering), detected from the weight names at load time.
+//!
+//! Two executors share the same weights and the same post-processing: a CUDA
+//! one (NVRTC kernels + cuBLAS) and a pure-CPU one (AVX-512 kernels). Startup
+//! picks CUDA when driver + device + NVRTC are all present and falls back to CPU
+//! otherwise; there is no ONNX path any more.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,8 +19,10 @@ use ppdoclayout_cuda::Net;
 
 use crate::ppdl_ffi::{PpdlV4Box, PpdlV4Output, PPDL_IMG_SIZE};
 
-/// Activation arena: the graph peaks at ~944 MB of f32 at 800x800; 1.12 GB leaves headroom.
-const ARENA_FLOATS: usize = 280_000_000;
+/// Activation arena: the V4 graph peaks at ~944 MB of f32 at 800x800 and V3 at
+/// ~1.05 GB (the mask head keeps 200x200x32 plus two 400x400 attention tensors);
+/// 1.28 GB leaves headroom for both.
+const ARENA_FLOATS: usize = 320_000_000;
 
 /// Set from the settings UI; `XDOC_PPDL_BACKEND=rust` also turns it on.
 static WANT_RUST: AtomicBool = AtomicBool::new(false);
@@ -54,8 +60,13 @@ impl RustPpdl {
         Ok(Self { net, captured: false })
     }
 
+    /// Checkpoint revision the loaded weights belong to (3 or 4).
+    pub fn version(&self) -> i32 {
+        self.net.version
+    }
+
     /// Same contract as [`crate::ppdl_ffi::PpdlBackend::infer_v4`]: /255 CHW
-    /// 3x800x800 input, quads returned in original image pixel coordinates and
+    /// 3x800x800 input, boxes returned in original image pixel coordinates and
     /// already sorted by reading order.
     pub fn infer_v4(
         &mut self,
@@ -88,32 +99,23 @@ impl RustPpdl {
         let graph_ms = t_graph.elapsed().as_secs_f64() * 1000.0;
 
         let t_post = Instant::now();
-        let out: PostOut = post::run(
-            &mut self.net,
-            Path::new(""),
-            ori_h as usize,
-            ori_w as usize,
-            threshold,
-            false,
-        )
-        .map_err(|e| err("postprocess", e))?;
-        let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
-
-        Ok(PpdlV4Output {
-            boxes: out
-                .dets
-                .into_iter()
-                .map(|d| PpdlV4Box {
-                    cls_id: d.cls_id,
-                    score: d.score,
-                    quad: d.quad,
-                    read_order: d.order,
-                })
-                .collect(),
-            warp: out.warp,
-            infer_ms: graph_ms + post_ms,
-            graph_ms,
-        })
+        let out = if self.net.version == 3 {
+            let dets = post::run_v3(&mut self.net, ori_h as usize, ori_w as usize)
+                .map_err(|e| err("postprocess", e))?;
+            v3_output(dets, threshold, graph_ms, t_post)
+        } else {
+            let out: PostOut = post::run(
+                &mut self.net,
+                Path::new(""),
+                ori_h as usize,
+                ori_w as usize,
+                threshold,
+                false,
+            )
+            .map_err(|e| err("postprocess", e))?;
+            v4_output(out, graph_ms, t_post)
+        };
+        Ok(out)
     }
 }
 
@@ -126,6 +128,11 @@ impl RustPpdlCpu {
     pub fn load_and_init(model_path: &Path) -> Result<Self, String> {
         let net = CpuNet::load(model_path).map_err(|e| err("cpu init", e))?;
         Ok(Self { net })
+    }
+
+    /// Checkpoint revision the loaded weights belong to (3 or 4).
+    pub fn version(&self) -> i32 {
+        self.net.version
     }
 
     /// Same contract as [`RustPpdl::infer_v4`].
@@ -147,36 +154,73 @@ impl RustPpdlCpu {
         let graph_ms = t_graph.elapsed().as_secs_f64() * 1000.0;
 
         let t_post = Instant::now();
-        let out: PostOut = post::run_data(
-            &o.logits,
-            &o.boxes,
-            &o.rel,
-            &o.roor,
-            &o.warp,
-            &self.net.warp_centers,
-            Path::new(""),
-            ori_h as usize,
-            ori_w as usize,
-            threshold,
-            false,
-        )
-        .map_err(|e| err("postprocess", e))?;
-        let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
+        let out = if self.net.version == 3 {
+            let dets = post::run_v3_data(&o.logits, &o.boxes, &o.rel, ori_h as usize, ori_w as usize);
+            v3_output(dets, threshold, graph_ms, t_post)
+        } else {
+            let out: PostOut = post::run_data(
+                &o.logits,
+                &o.boxes,
+                &o.rel,
+                &o.roor,
+                &o.warp,
+                &self.net.warp_centers,
+                Path::new(""),
+                ori_h as usize,
+                ori_w as usize,
+                threshold,
+                false,
+            )
+            .map_err(|e| err("postprocess", e))?;
+            v4_output(out, graph_ms, t_post)
+        };
+        Ok(out)
+    }
+}
 
-        Ok(PpdlV4Output {
-            boxes: out
-                .dets
-                .into_iter()
-                .map(|d| PpdlV4Box {
-                    cls_id: d.cls_id,
-                    score: d.score,
-                    quad: d.quad,
-                    read_order: d.order,
-                })
-                .collect(),
-            warp: out.warp,
-            infer_ms: graph_ms + post_ms,
-            graph_ms,
-        })
+fn v4_output(out: PostOut, graph_ms: f64, t_post: Instant) -> PpdlV4Output {
+    let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
+    PpdlV4Output {
+        boxes: out
+            .dets
+            .into_iter()
+            .map(|d| PpdlV4Box {
+                cls_id: d.cls_id,
+                score: d.score,
+                quad: d.quad,
+                read_order: d.order,
+            })
+            .collect(),
+        warp: out.warp,
+        infer_ms: graph_ms + post_ms,
+        graph_ms,
+    }
+}
+
+/// V3 predicts rectangles, so each detection is lifted to its four corners; the
+/// downstream layout code only ever reads the corner bounds. V3 has no per-image
+/// warp, so that field stays at zero. The reference decoder emits all 300 rows
+/// unfiltered, so the score cut happens here to match the GGML path.
+fn v3_output(dets: Vec<post::V3Det>, threshold: f32, graph_ms: f64, t_post: Instant) -> PpdlV4Output {
+    let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
+    PpdlV4Output {
+        boxes: dets
+            .into_iter()
+            .filter(|d| d.score > threshold)
+            .map(|d| PpdlV4Box {
+                cls_id: d.cls_id,
+                score: d.score,
+                quad: [
+                    [d.x0, d.y0],
+                    [d.x1, d.y0],
+                    [d.x1, d.y1],
+                    [d.x0, d.y1],
+                ],
+                read_order: d.order,
+            })
+            .collect(),
+        warp: [0.0; 5],
+        infer_ms: graph_ms + post_ms,
+        graph_ms,
     }
 }

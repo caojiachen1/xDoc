@@ -84,8 +84,9 @@ pub(crate) async fn load_v4_model(
     }
 
     let path = resolved.to_string_lossy().to_string();
-    // The native engine reads all three weight formats: the converted GGUF, the
-    // ModelScope safetensors checkpoint, and Paddle's official ONNX export.
+    // The native engine reads all three weight formats for either revision: the
+    // converted GGUF, the ModelScope safetensors checkpoint, and Paddle's
+    // official ONNX export.
     let format = resolved
         .extension()
         .and_then(|e| e.to_str())
@@ -93,7 +94,7 @@ pub(crate) async fn load_v4_model(
         .unwrap_or_default();
     if !matches!(format.as_str(), "gguf" | "safetensors" | "onnx") {
         return Err(format!(
-            "PP-DocLayoutV4 需要 .gguf / .safetensors / .onnx 权重：{}",
+            "PP-DocLayout 需要 .gguf / .safetensors / .onnx 权重：{}",
             resolved.display()
         ));
     }
@@ -114,16 +115,21 @@ pub(crate) async fn load_v4_model(
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))??;
 
-    let msg = match &engine {
-        V4Engine::Cuda(_) => "PP-DocLayoutV4 原生 Rust 后端已加载（CUDA）",
-        V4Engine::Cpu(_) => "PP-DocLayoutV4 原生 Rust 后端已加载（CPU）",
+    let revision = match &engine {
+        V4Engine::Cuda(b) => b.version(),
+        V4Engine::Cpu(b) => b.version(),
     };
+    let where_ = match &engine {
+        V4Engine::Cuda(_) => "CUDA",
+        V4Engine::Cpu(_) => "CPU",
+    };
+    let msg = format!("PP-DocLayoutV{revision} 原生 Rust 后端已加载（{where_}）");
     *state.v4.lock().await = Some(engine);
     state.inference_cache.lock().unwrap().clear();
     state.prefetch_tasks.lock().unwrap().clear();
     state.response_cache.lock().unwrap().clear();
 
-    eprintln!("[model] PP-DocLayoutV4 ready: {} ({msg})", resolved.display());
+    eprintln!("[model] PP-DocLayoutV{revision} ready: {} ({msg})", resolved.display());
     Ok(msg.to_string())
 }
 
@@ -430,7 +436,7 @@ pub(crate) async fn infer_with_engine(
         }
         LayoutEngine::V4 => {
             let mut guard = v4.lock().await;
-            let model = guard.as_mut().ok_or("PP-DocLayoutV4 model not loaded")?;
+            let model = guard.as_mut().ok_or("PP-DocLayout model not loaded")?;
             let t_pre = std::time::Instant::now();
             let input = crate::v4::preprocess(image);
             let preprocess_ms = t_pre.elapsed().as_secs_f64() * 1000.0;

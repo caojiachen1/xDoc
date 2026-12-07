@@ -408,7 +408,7 @@ function SettingsDialog(props: Props) {
                             ? ggmlUsingCuda ? "✅ GGML 已加载（CUDA）" : "⚠ GGML 已加载（CPU 回退，较慢）"
                             : "未加载"
                           : v4Loaded
-                            ? "✅ V4 原生 Rust 已加载"
+                            ? "✅ 原生 Rust 已加载"
                             : v4ModelPath ? "⚠ 加载失败" : "未选择"}
                       </Text>
                     </div>
@@ -417,7 +417,7 @@ function SettingsDialog(props: Props) {
                         value={
                           layoutBackend === "ggml"
                             ? "V3 · GGML（GPU 加速）"
-                            : "V4 · 原生 Rust（四边形 + D²RO）"
+                            : "原生 Rust（V3 / V4 自适应）"
                         }
                         selectedOptions={[layoutBackend]}
                         onOptionSelect={(_, d) => {
@@ -428,7 +428,7 @@ function SettingsDialog(props: Props) {
                         size="small"
                       >
                         <Option key="ggml" value="ggml">V3 · GGML（GPU 加速）</Option>
-                        <Option key="v4" value="v4">V4 · 原生 Rust（四边形 + D²RO）</Option>
+                        <Option key="v4" value="v4">原生 Rust（V3 / V4 自适应）</Option>
                       </Dropdown>
                     </div>
                   </div>
@@ -438,6 +438,9 @@ function SettingsDialog(props: Props) {
                         {layoutBackend === "ggml"
                           ? ggmlModelPath || "model/PP-DocLayoutV3-f32.gguf"
                           : v4ModelPath || "model/PP-DocLayoutV4-f32.gguf"}
+                      </Text>
+                      <Text size={100} className="settings-hint">
+                        原生引擎自适应 V3 / V4 权重，支持 .gguf、.safetensors、.onnx
                       </Text>
                     </div>
                     <div className="sf-control compact">
