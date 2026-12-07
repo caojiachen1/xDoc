@@ -1,5 +1,5 @@
 {
-  "_comment": "OCR model catalog. To add a new OCR model, add an entry here — no source-code changes needed. 'gguf' = llama.cpp multimodal models; 'ppocrv6' = PaddleOCR ONNX detection+recognition models.",
+  "_comment": "OCR model catalog. To add a new OCR model, add an entry here — no source-code changes needed. 'gguf' = llama.cpp / rust-cuda multimodal models; 'ppocrv6' = PaddleOCR ONNX detection+recognition models. Entries that share a repo_id are one set of weights offered by two runtimes: the picker shows a single row and init_ocr picks the engine.",
 
   "gguf": [
     {

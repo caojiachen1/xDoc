@@ -61,6 +61,8 @@ interface OcrModelInfo {
   downloaded: boolean;
   repo_dir: string;
   available: boolean;
+  /** Ids of sibling catalog entries that share these weights (one per runtime). */
+  aliases?: string[];
 }
 
 interface Props {
@@ -120,8 +122,6 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
   // First install has no stored choice: point at the shipped V4 GGUF.
   useEffect(() => {
     if (!accelerator) return;
-    const nativeReady =
-      accelerator.nvidia_gpu && accelerator.cuda && accelerator.nvrtc;
     if (!localStorage.getItem("xdoc.settings.layoutModelPath")) {
       localStorage.setItem("xdoc.settings.layoutModelPath", DEFAULT_LAYOUT_MODEL_PATH);
       void invoke<boolean>("check_model_exists", { modelPath: DEFAULT_LAYOUT_MODEL_PATH })
@@ -129,7 +129,8 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
         .catch(() => setLayoutModelOk(false));
     }
     if (!localStorage.getItem("xdoc.settings.ocr.modelId")) {
-      setOcrModelId(nativeReady ? "glm-ocr-rust-cuda" : "glm-ocr");
+      // One model, engine chosen at load time: no separate CUDA variant to pick.
+      setOcrModelId("glm-ocr");
     }
   }, [accelerator]);
 
@@ -178,7 +179,8 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
 
   // Resolve a model id to its backend-provided repo directory name.
   const getRepoDirName = useCallback(
-    (id: string): string => ocrModelList.find((m) => m.id === id)?.repo_dir ?? "",
+    (id: string): string =>
+      ocrModelList.find((m) => m.id === id || m.aliases?.includes(id))?.repo_dir ?? "",
     [ocrModelList]
   );
 
@@ -314,7 +316,9 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
   };
 
   const isReady = !checking;
-  const selectedOcrModel = ocrModelList.find((m) => m.id === ocrModelId);
+  const selectedOcrModel = ocrModelList.find(
+    (m) => m.id === ocrModelId || m.aliases?.includes(ocrModelId)
+  );
   const ggufModels = ocrModelList.filter((m) => m.engine !== "ppocrv6");
   const ppocrModels = ocrModelList.filter((m) => m.engine === "ppocrv6");
 
@@ -516,7 +520,7 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
                     <Text size={100} weight="semibold">选择 OCR 模型</Text>
                     <Dropdown
                       value={selectedOcrModel?.label || ocrModelId}
-                      selectedOptions={[ocrModelId]}
+                      selectedOptions={[selectedOcrModel?.id || ocrModelId]}
                       onOptionSelect={(_, d) => {
                         const id = d.optionValue as string;
                         if (id) handleOcrModelSelect(id);

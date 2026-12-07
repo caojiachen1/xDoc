@@ -247,9 +247,11 @@ export function useSettings(environmentReady: boolean) {
       // GLM-OCR runtime when the probe cleared every prerequisite.
       setOcrEnabled(readBool("ocr.enabled", true));
       setOcrModelPath(readStr("ocr.modelPath", "") || "model/GLM-OCR-GGUF");
-      setOcrModelId(
-        readStr("ocr.modelId", "") || (nativeCudaReady ? "glm-ocr-rust-cuda" : "glm-ocr")
-      );
+      // One row per set of weights: the OCR engine is chosen when the model is
+      // initialized, so a stored CUDA-variant id from an older build maps back to
+      // the plain model id.
+      const storedOcrModel = readStr("ocr.modelId", "") || "glm-ocr";
+      setOcrModelId(storedOcrModel === "glm-ocr-rust-cuda" ? "glm-ocr" : storedOcrModel);
 
       // Search index mode
       const savedIndexMode = readStr("search.indexMode", "pdf");

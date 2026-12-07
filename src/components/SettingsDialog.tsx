@@ -160,8 +160,13 @@ function SettingsDialog(props: Props) {
 
   // OCR model catalog
   const [ocrModelList, setOcrModelList] = useState<Array<{
-    id: string; label: string; engine: string; description: string; params: string; downloaded: boolean; repo_dir: string; available: boolean;
+    id: string; label: string; engine: string; description: string; params: string; downloaded: boolean; repo_dir: string; available: boolean; aliases?: string[];
   }>>([]);
+  // One set of weights can be registered under several ids (one per runtime), and
+  // the backend reports a single row for all of them. A database written by an
+  // older build may still hold one of the hidden ids.
+  const findOcrModel = (id: string) =>
+    ocrModelList.find((m) => m.id === id || m.aliases?.includes(id));
 
   // Check if OCR model files actually exist on disk
   const [ocrModelExists, setOcrModelExists] = useState<boolean | null>(null);
@@ -177,7 +182,7 @@ function SettingsDialog(props: Props) {
 
   // Fetch OCR model list
   useEffect(() => {
-    invoke<Array<{ id: string; label: string; engine: string; description: string; params: string; downloaded: boolean; repo_dir: string; available: boolean }>>("list_ocr_models")
+    invoke<Array<{ id: string; label: string; engine: string; description: string; params: string; downloaded: boolean; repo_dir: string; available: boolean; aliases?: string[] }>>("list_ocr_models")
       .then(setOcrModelList)
       .catch((e) => console.warn("[OCR] list_ocr_models failed:", e));
   }, []);
@@ -189,7 +194,8 @@ function SettingsDialog(props: Props) {
 
   // Resolve a model id to its backend-provided repo directory name.
   const getRepoDirName = useCallback(
-    (id: string): string => ocrModelListRef.current.find((m) => m.id === id)?.repo_dir ?? "",
+    (id: string): string =>
+      ocrModelListRef.current.find((m) => m.id === id || m.aliases?.includes(id))?.repo_dir ?? "",
     []
   );
 
@@ -662,12 +668,12 @@ function SettingsDialog(props: Props) {
                   <div className="sf-row">
                     <div className="sf-label">
                       <Text weight="semibold">OCR 模型</Text>
-                      <Text size={100} className="settings-hint">选择 OCR 引擎和模型</Text>
+                      <Text size={100} className="settings-hint">选择模型，推理引擎自动匹配硬件</Text>
                     </div>
                     <div className="sf-control">
                       <Dropdown
-                        value={ocrModelList.find(m => m.id === ocrModelId)?.label || ocrModelId || "GLM-OCR"}
-                        selectedOptions={[ocrModelId]}
+                        value={findOcrModel(ocrModelId)?.label || ocrModelId || "GLM-OCR"}
+                        selectedOptions={[findOcrModel(ocrModelId)?.id || ocrModelId]}
                         onOptionSelect={(_, d) => {
                           const id = d.optionValue as string;
                           if (id) {

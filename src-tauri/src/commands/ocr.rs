@@ -196,6 +196,11 @@ pub struct OcrModelInfo {
     /// Directory name (under `model/`) where this model is stored/downloaded.
     /// Lets the frontend derive the model path without a hard-coded map.
     pub repo_dir: String,
+    /// Ids this row also answers to. One set of weights can be registered once per
+    /// runtime, and the engine is chosen at load time; the extra ids stay valid so
+    /// a database written by an older build keeps resolving to this row.
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 // ── Commands ───────────────────────────────────────────────────────────────
@@ -239,11 +244,31 @@ pub(crate) async fn init_ocr(
         let requested = ocr_models::find_gguf_model(&ocr_model_id)
             .ok_or_else(|| format!("Unknown GGUF OCR model: {}", ocr_model_id))?;
 
+        // The picker offers one row per set of weights, so the stored id no longer
+        // pins a runtime: pick the fastest engine this machine can run. Both
+        // entries of a model point at the same repository, so the files on disk do
+        // not change — only which code executes them.
+        let cuda_ready = crate::cuda_ocr::available();
+        // `XDOC_OCR_FORCE_GGUF` keeps a machine on llama.cpp without hiding the
+        // CUDA device from the rest of the app (layout still uses it).
+        let prefer_cuda = cuda_ready && std::env::var("XDOC_OCR_FORCE_GGUF").is_err();
+        let mut model_cfg = requested;
+        if model_cfg.engine == OcrEngine::Gguf && prefer_cuda {
+            if let Some(sibling) = ocr_models::gguf_ocr_models()
+                .iter()
+                .find(|m| m.repo_id == requested.repo_id && m.engine == OcrEngine::RustCuda)
+            {
+                model_cfg = sibling;
+                eprintln!(
+                    "[ocr] CUDA available; using the rust-cuda engine for '{}'",
+                    requested.id
+                );
+            }
+        }
         // A stored selection has to stay usable on a machine with no NVIDIA GPU. The same weights
         // are registered a second time for llama.cpp, so fall back to that sibling entry instead of
         // failing: it runs on the CPU (slow, ~42 s for a full page crop, but correct).
-        let mut model_cfg = requested;
-        if model_cfg.engine == OcrEngine::RustCuda && !crate::cuda_ocr::available() {
+        if model_cfg.engine == OcrEngine::RustCuda && !cuda_ready {
             model_cfg = ocr_models::gguf_ocr_models()
                 .iter()
                 .find(|m| m.repo_id == requested.repo_id && m.engine == OcrEngine::Gguf)
@@ -255,7 +280,7 @@ pub(crate) async fn init_ocr(
                 requested.id, model_cfg.id
             );
         }
-        let fell_back = model_cfg.id != requested.id;
+        let fell_back = model_cfg.engine == OcrEngine::Gguf && requested.engine == OcrEngine::RustCuda;
 
         let gguf_file = model_root.join(model_cfg.text_model_q8);
         let mmproj_file = model_root.join(model_cfg.mmproj_q8);
@@ -957,17 +982,58 @@ pub(crate) async fn download_ppocrv6_models(
 pub(crate) async fn list_ocr_models() -> Result<Vec<OcrModelInfo>, String> {
     let mut models = Vec::new();
 
+    // One row per set of weights. The catalog registers some models once per
+    // runtime (llama.cpp and the in-house CUDA engine share a repository), which
+    // used to surface as two identically named entries in the picker even though
+    // they download into the same folder. The engine is picked by `init_ocr`,
+    // not by the user, so the duplicates collapse here.
+    let mut listed: Vec<&str> = Vec::new();
     for m in ocr_models::gguf_ocr_models() {
+        if listed.contains(&m.repo_id) {
+            continue;
+        }
+        listed.push(m.repo_id);
+        let siblings: Vec<&ocr_models::GgufOcrModel> = ocr_models::gguf_ocr_models()
+            .iter()
+            .filter(|s| s.repo_id == m.repo_id)
+            .collect();
+        // The llama.cpp entry is canonical: its id predates the CUDA variant and
+        // is what existing databases store.
+        let canonical = siblings
+            .iter()
+            .copied()
+            .find(|s| s.engine == OcrEngine::Gguf)
+            .unwrap_or(m);
         let repo_dir = repo_dir_name(m.repo_id).to_string();
         let model_dir = resolve_model_path(&format!("model/{}", repo_dir));
-        let downloaded = model_dir.join(m.text_model_q8).exists();
+        let downloaded = model_dir.join(canonical.text_model_q8).exists();
+        let available = siblings
+            .iter()
+            .any(|s| s.engine != OcrEngine::RustCuda || crate::cuda_ocr::available());
+        let multi_engine = siblings.iter().any(|s| s.engine != canonical.engine);
+        let description = if multi_engine {
+            format!(
+                "{}；推理引擎自动选择：检测到可用 CUDA 时用 rust-cuda，否则用 llama.cpp",
+                canonical.description
+            )
+        } else {
+            canonical.description.to_string()
+        };
         models.push(OcrModelInfo {
-            id: m.id.to_string(), label: m.label.to_string(),
-            engine: m.engine.as_str().to_string(), description: m.description.to_string(),
-            params: m.params.to_string(), downloaded,
-            end_to_end: m.end_to_end,
-            available: m.engine != OcrEngine::RustCuda || crate::cuda_ocr::available(),
+            id: canonical.id.to_string(),
+            label: canonical.label.to_string(),
+            engine: canonical.engine.as_str().to_string(),
+            description,
+            params: canonical.params.to_string(),
+            downloaded,
+            end_to_end: canonical.end_to_end,
+            available,
             repo_dir,
+            aliases: siblings
+                .iter()
+                .filter(|s| s.id != canonical.id)
+                .map(|s| s.id.to_string())
+                .collect(),
         });
     }
 
@@ -981,6 +1047,7 @@ pub(crate) async fn list_ocr_models() -> Result<Vec<OcrModelInfo>, String> {
             end_to_end: false,
             available: true,
             repo_dir: m.id.to_string(),
+            aliases: Vec::new(),
         });
     }
 
