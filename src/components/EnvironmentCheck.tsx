@@ -24,23 +24,7 @@ import {
 } from "@fluentui/react-icons";
 import { VENDOR_PRESETS, type LlmSettings } from "./SettingsDialog";
 
-const DEFAULT_GGML_MODEL_PATH = "model/PP-DocLayoutV3-f32.gguf";
-const DEFAULT_V4_MODEL_PATH = "model/PP-DocLayoutV4-f32.gguf";
-
-// V3 runs on the GGML engine; V4 on the native Rust engine, which picks CUDA or
-// the AVX-512 CPU executor from the hardware probe.
-type LayoutBackend = "ggml" | "v4";
-
-function modelPathForBackend(backend: LayoutBackend): string {
-  return backend === "ggml" ? DEFAULT_GGML_MODEL_PATH : DEFAULT_V4_MODEL_PATH;
-}
-
-// Values persisted by builds that still shipped the ONNX backend.
-function migrateBackend(raw: string | null): LayoutBackend | null {
-  if (raw === "ggml" || raw === "onnx") return "ggml";
-  if (raw === "v4" || raw === "v4rust" || raw === "v4onnx") return "v4";
-  return null;
-}
+const DEFAULT_LAYOUT_MODEL_PATH = "model/PP-DocLayoutV4-f32.gguf";
 
 interface AcceleratorInfo {
   gpu_names: string[];
@@ -101,16 +85,18 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
     void openUrl(url).catch(() => {});
   };
 
-  // Layout model
-  const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>(
-    () => migrateBackend(localStorage.getItem("xdoc.settings.layoutBackend")) ?? "v4"
+  // Layout model — one file, one engine. The native backend reads V3 or V4
+  // weights in GGUF, safetensors or ONNX form.
+  const [layoutModelPath, setLayoutModelPath] = useState(
+    () =>
+      localStorage.getItem("xdoc.settings.layoutModelPath")
+      || localStorage.getItem("xdoc.settings.v4ModelPath")
+      || DEFAULT_LAYOUT_MODEL_PATH
   );
   const [layoutModelOk, setLayoutModelOk] = useState<boolean | null>(null);
   const [layoutDownload, setLayoutDownload] = useState<ModelDownloadState>({
     downloading: false, progress: 0, message: "", status: "idle",
   });
-
-  const layoutModelPath = modelPathForBackend(layoutBackend);
 
   // Grobid assets
   const [grobidAssetsOk, setGrobidAssetsOk] = useState<boolean | null>(null);
@@ -131,16 +117,14 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
   const [ocrModelList, setOcrModelList] = useState<OcrModelInfo[]>([]);
   const [ocrModelExists, setOcrModelExists] = useState<boolean | null>(null);
 
-  // First install has no stored choice: default to V4, whose native engine picks
-  // CUDA or the CPU executor itself.
+  // First install has no stored choice: point at the shipped V4 GGUF.
   useEffect(() => {
     if (!accelerator) return;
     const nativeReady =
       accelerator.nvidia_gpu && accelerator.cuda && accelerator.nvrtc;
-    if (!localStorage.getItem("xdoc.settings.layoutBackend")) {
-      const preferred: LayoutBackend = "v4";
-      setLayoutBackend(preferred);
-      void invoke<boolean>("check_model_exists", { modelPath: modelPathForBackend(preferred) })
+    if (!localStorage.getItem("xdoc.settings.layoutModelPath")) {
+      localStorage.setItem("xdoc.settings.layoutModelPath", DEFAULT_LAYOUT_MODEL_PATH);
+      void invoke<boolean>("check_model_exists", { modelPath: DEFAULT_LAYOUT_MODEL_PATH })
         .then(setLayoutModelOk)
         .catch(() => setLayoutModelOk(false));
     }
@@ -223,9 +207,9 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
           if (p.model_type === "layout") {
             setLayoutDownload(state);
             if (p.status === "completed") {
-              const backend =
-                migrateBackend(localStorage.getItem("xdoc.settings.layoutBackend")) ?? "v4";
-              checkLayoutModel(modelPathForBackend(backend));
+              checkLayoutModel(
+                localStorage.getItem("xdoc.settings.layoutModelPath") || DEFAULT_LAYOUT_MODEL_PATH
+              );
             }
           } else if (p.model_type === "ocr") {
             setOcrDownload(state);
@@ -270,33 +254,19 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
 
   const runChecks = async () => {
     setChecking(true);
-    await checkLayoutModel(modelPathForBackend(layoutBackend));
+    await checkLayoutModel(layoutModelPath);
     await checkGrobidAssets();
     setChecking(false);
   };
 
   useEffect(() => { runChecks(); }, []);
 
-  const handleLayoutBackendChange = (backend: LayoutBackend) => {
-    setLayoutBackend(backend);
-    localStorage.setItem("xdoc.settings.layoutBackend", backend);
-    void invoke("db_set_setting", { key: "ui.layoutBackend", value: backend }).catch(() => {});
-    setLayoutModelOk(null);
-    setChecking(true);
-    checkLayoutModel(modelPathForBackend(backend))
-      .finally(() => setChecking(false));
-  };
-
   const downloadLayoutModel = async () => {
     setLayoutDownload({ downloading: true, progress: 0, message: "准备下载...", status: "downloading" });
     try {
-      if (layoutBackend === "ggml") {
-        await invoke<string>("download_ggml_model", { targetDir: "model" });
-        localStorage.setItem("xdoc.settings.ggmlModelPath", DEFAULT_GGML_MODEL_PATH);
-      } else {
-        await invoke<string>("download_v4_model", { targetDir: "model" });
-        localStorage.setItem("xdoc.settings.v4ModelPath", DEFAULT_V4_MODEL_PATH);
-      }
+      await invoke<string>("download_v4_model", { targetDir: "model" });
+      setLayoutModelPath(DEFAULT_LAYOUT_MODEL_PATH);
+      localStorage.setItem("xdoc.settings.layoutModelPath", DEFAULT_LAYOUT_MODEL_PATH);
     } catch (e) {
       setLayoutDownload({ downloading: false, progress: 0, message: String(e), status: "error" });
     }
@@ -435,7 +405,7 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
             <Text weight="semibold">缺少 CUDA Toolkit（NVRTC），原生 Rust CUDA 后端不可用</Text>
             <Text size={200} style={{ color: "gray" }}>
               已检测到 {accelerator.gpu_names.join(" / ")} 与 CUDA 驱动，但未找到 NVRTC 运行时。
-              GGML CUDA 后端仍可使用；安装 CUDA Toolkit 12 或 13 后即可启用最快的原生 Rust 后端。
+              布局分析会先用 AVX-512 CPU 执行；安装 CUDA Toolkit 12 或 13 后即可启用 CUDA 后端。
             </Text>
             <div>
               <Button size="small" appearance="primary" onClick={openCudaDownload}>
@@ -490,36 +460,9 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
                     </Button>
                   )}
                 </div>
-                <div>
-                  <Text size={100} weight="semibold">推理后端</Text>
-                  <Dropdown
-                    value={
-                      layoutBackend === "ggml"
-                        ? "V3 · GGML"
-                        : "V4 · 原生 Rust"
-                    }
-                    selectedOptions={[layoutBackend]}
-                    onOptionSelect={(_, d) => {
-                      const v = d.optionValue as LayoutBackend;
-                      if (v) handleLayoutBackendChange(v);
-                    }}
-                    style={{ width: "100%", marginTop: 4 }}
-                    size="small"
-                  >
-                    <Option key="ggml" value="ggml">V3 · GGML</Option>
-                    <Option key="v4" value="v4">V4 · 原生 Rust</Option>
-                  </Dropdown>
-                  {layoutBackend === "ggml" && (
-                    <Text size={100} style={{ color: accelerator && !accelerator.nvidia_gpu ? "rgb(255, 185, 0)" : "gray" }}>
-                      需要 NVIDIA GPU（CUDA 13）；GPU 不可用时自动回退 CPU，速度较慢
-                    </Text>
-                  )}
-                  {layoutBackend === "v4" && (
-                    <Text size={100} style={{ color: accelerator && !accelerator.cuda ? "rgb(255, 185, 0)" : "gray" }}>
-                      PP-DocLayoutV4：四边形检测 + D²RO 阅读顺序，CUDA 与 AVX-512 CPU 由启动探测自动选择；权重支持 GGUF / safetensors / ONNX
-                    </Text>
-                  )}
-                </div>
+                <Text size={100} style={{ color: accelerator && !accelerator.cuda ? "rgb(255, 185, 0)" : "gray" }}>
+                  支持 PP-DocLayout V3 / V4 的 GGUF、safetensors、ONNX 权重，加载时自动识别版本；CUDA 与 AVX-512 CPU 由启动探测自动选择
+                </Text>
                 <Text size={100} style={{ color: "gray" }}>
                   {layoutModelPath}
                 </Text>

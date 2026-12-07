@@ -405,10 +405,9 @@ function App() {
   const [hwNoticeDismissed, setHwNoticeDismissed] = useState(
     () => localStorage.getItem("xdoc.env.hwNoticeDismissed") === "true"
   );
-  // Whether the active layout backend has a loaded model (gates box-select
-  // mode and image analysis; run_doclayout dispatches on the same backend).
-  const layoutReady =
-    settings.layoutBackend === "ggml" ? settings.ggmlLoaded : settings.v4Loaded;
+  // Whether the layout model is loaded (gates box-select mode and image
+  // analysis). There is one engine, so one flag.
+  const layoutReady = settings.layoutLoaded;
   const tabs = useTabs((path) => setDocumentPath(path || ""), () => pdfPageIndex);
   const zoom = useZoom(imageSize, settings.zoomMode, settings.setZoomMode, tabs.activeTabId, previewSrc);
   const papers = usePapers((paper) => {
@@ -2771,19 +2770,13 @@ function App() {
       <SettingsDialog
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        layoutBackend={settings.layoutBackend}
-        onLayoutBackendChange={settings.applyLayoutBackend}
-        ggmlModelPath={settings.ggmlModelPath}
-        ggmlLoaded={settings.ggmlLoaded}
-        ggmlUsingCuda={settings.ggmlUsingCuda}
-        v4ModelPath={settings.v4ModelPath}
-        v4Loaded={settings.v4Loaded}
+        layoutModelPath={settings.layoutModelPath}
+        layoutLoaded={settings.layoutLoaded}
         scoreThreshold={settings.scoreThreshold}
         zoomMode={settings.zoomMode}
         pdfTextExtractionEnabled={settings.pdfTextExtractionEnabled}
-        onSelectV4Model={settings.selectV4Model}
-        onDownloadGgmlModel={settings.downloadGgmlModel}
-        onDownloadV4Model={settings.downloadV4Model}
+        onSelectLayoutModel={settings.selectLayoutModel}
+        onDownloadLayoutModel={settings.downloadLayoutModel}
         onScoreThresholdChange={settings.applyScoreThreshold}
         onZoomModeChange={settings.setZoomMode}
         onPdfTextExtractionEnabledChange={settings.setPdfTextExtractionEnabled}

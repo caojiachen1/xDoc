@@ -58,33 +58,10 @@ pub struct LayoutBox {
     pub quad: Option<[[f32; 2]; 4]>,
 }
 
-/// Layout model backend selected by `ui.layoutBackend`: the legacy GGML engine
-/// that runs PP-DocLayoutV3, and the native Rust engine that runs V4.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum LayoutEngine {
-    Ggml,
-    V4,
-}
-
-impl LayoutEngine {
-    pub(crate) fn from_setting(value: Option<&str>) -> Self {
-        match value {
-            // `onnx` and `v3` are values older builds persisted for the V3
-            // model; V3 means the GGML engine now.
-            Some("ggml") | Some("v3") | Some("onnx") => Self::Ggml,
-            // `v4rust` and `v4onnx` named the engines V4 used to have; both are
-            // the native one now.
-            _ => Self::V4,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Ggml => "v3",
-            Self::V4 => "v4",
-        }
-    }
-}
+/// Cache-key tag for the layout engine. There is only one engine — the native
+/// Rust one — but the tag stays in the keys so caches written by older builds
+/// cannot be mistaken for new results.
+pub(crate) const LAYOUT_ENGINE_TAG: &str = "v4";
 
 #[derive(Serialize, Clone)]
 pub struct TextSegment {
@@ -136,16 +113,15 @@ pub(crate) struct CachedInference {
 // ── State structs (managed by Tauri) ──────────────────────────────────────
 
 pub struct ModelState {
-    pub ggml: Arc<tokio::sync::Mutex<Option<crate::ppdl_ffi::PpdlBackend>>>,
     pub v4: Arc<tokio::sync::Mutex<Option<V4Engine>>>,
     pub inference_cache: Arc<Mutex<HashMap<String, CachedInference>>>,
     pub response_cache: Arc<Mutex<HashMap<String, ExtractContentResponse>>>,
     pub prefetch_tasks: Arc<Mutex<HashSet<String>>>,
 }
 
-/// V4 runs on the native Rust backend: CUDA when the startup probe finds a
-/// driver, a device and NVRTC, the AVX-512 CPU executor otherwise. The choice
-/// is made by the probe, never by the user.
+/// The only layout engine: CUDA when the startup probe finds a driver, a device
+/// and NVRTC, the AVX-512 CPU executor otherwise. The choice is made by the
+/// probe, never by the user.
 pub(crate) enum V4Engine {
     Cuda(crate::ppdl_rust::RustPpdl),
     Cpu(crate::ppdl_rust::RustPpdlCpu),
@@ -236,7 +212,6 @@ pub(crate) fn make_cache_key(
     file_path: &str,
     page_index: u32,
     threshold: f32,
-    engine: LayoutEngine,
 ) -> String {
     // Include the file fingerprint so replacing a PDF in place invalidates
     // cached boxes and previews instead of serving content from the old file.
@@ -258,7 +233,7 @@ pub(crate) fn make_cache_key(
         file_path,
         page_index,
         threshold_cache_key(threshold),
-        engine.as_str(),
+        LAYOUT_ENGINE_TAG,
         len,
         modified
     )
@@ -267,13 +242,12 @@ pub(crate) fn make_cache_key(
 pub(crate) fn make_prefetch_task_key(
     file_path: &str,
     threshold: f32,
-    engine: LayoutEngine,
 ) -> String {
     format!(
         "{}::{}::{}",
         file_path,
         threshold_cache_key(threshold),
-        engine.as_str()
+        LAYOUT_ENGINE_TAG
     )
 }
 

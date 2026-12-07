@@ -34,8 +34,7 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../lib/*.dll": "./",
-      "../lib/ppdl/*": "./ppdl"
+      "../lib/*.dll": "./"
     },
     "windows": {
       "nsis": {

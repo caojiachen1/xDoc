@@ -10,34 +10,18 @@
 //! otherwise; there is no ONNX path any more.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use ppdoclayout_cuda::cpu::CpuNet;
 use ppdoclayout_cuda::post::{self, PostOut};
 use ppdoclayout_cuda::Net;
 
-use crate::ppdl_ffi::{PpdlV4Box, PpdlV4Output, PPDL_IMG_SIZE};
+use crate::ppdl_gpu::{PpdlV4Box, PpdlV4Output, PPDL_IMG_SIZE};
 
 /// Activation arena: the V4 graph peaks at ~944 MB of f32 at 800x800 and V3 at
 /// ~1.05 GB (the mask head keeps 200x200x32 plus two 400x400 attention tensors);
 /// 1.28 GB leaves headroom for both.
 const ARENA_FLOATS: usize = 320_000_000;
-
-/// Set from the settings UI; `XDOC_PPDL_BACKEND=rust` also turns it on.
-static WANT_RUST: AtomicBool = AtomicBool::new(false);
-
-pub fn set_enabled(on: bool) {
-    WANT_RUST.store(on, Ordering::SeqCst);
-}
-
-/// Whether the next V4 load should instantiate the native backend.
-pub fn wanted() -> bool {
-    WANT_RUST.load(Ordering::Relaxed)
-        || std::env::var("XDOC_PPDL_BACKEND")
-            .map(|v| v.eq_ignore_ascii_case("rust"))
-            .unwrap_or(false)
-}
 
 fn err<E: std::fmt::Display>(what: &str, e: E) -> String {
     format!("rust ppdl {what} failed: {e}")
@@ -65,9 +49,8 @@ impl RustPpdl {
         self.net.version
     }
 
-    /// Same contract as [`crate::ppdl_ffi::PpdlBackend::infer_v4`]: /255 CHW
-    /// 3x800x800 input, boxes returned in original image pixel coordinates and
-    /// already sorted by reading order.
+    /// Contract: /255 CHW 3x800x800 input, boxes returned in original image
+    /// pixel coordinates and already sorted by reading order.
     pub fn infer_v4(
         &mut self,
         image_chw: &[f32],
@@ -200,7 +183,7 @@ fn v4_output(out: PostOut, graph_ms: f64, t_post: Instant) -> PpdlV4Output {
 /// V3 predicts rectangles, so each detection is lifted to its four corners; the
 /// downstream layout code only ever reads the corner bounds. V3 has no per-image
 /// warp, so that field stays at zero. The reference decoder emits all 300 rows
-/// unfiltered, so the score cut happens here to match the GGML path.
+/// unfiltered, so the score cut happens here.
 fn v3_output(dets: Vec<post::V3Det>, threshold: f32, graph_ms: f64, t_post: Instant) -> PpdlV4Output {
     let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
     PpdlV4Output {

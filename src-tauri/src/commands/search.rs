@@ -463,10 +463,6 @@ pub(crate) async fn search_index_paper_ocr(
     eprintln!("[search] === OCR INDEX PAPER ===");
     eprintln!("[search] paper_id: {}, file_path: {}, force_refresh: {}", paper_id, file_path, do_refresh);
 
-    let layout_engine = super::LayoutEngine::from_setting(
-        db.get("ui.layoutBackend").ok().flatten().as_deref(),
-    );
-    let layout_ggml = model_state.ggml.clone();
     let layout_v4 = model_state.v4.clone();
     let gguf_backend = ocr_state.gguf_backend.clone();
     let ppocrv6_backend = ocr_state.ppocrv6_backend.clone();
@@ -646,11 +642,9 @@ pub(crate) async fn search_index_paper_ocr(
         let img_w = page_image.width() as f32;
         let img_h = page_image.height() as f32;
 
-        // ── Layout detection: same engine dispatch as page rendering ──
+        // ── Layout detection ──
         let boxes: Vec<LayoutBox> = {
             match infer_with_engine(
-                layout_engine,
-                &layout_ggml,
                 &layout_v4,
                 &page_image,
                 threshold,

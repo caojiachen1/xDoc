@@ -73,24 +73,16 @@ export const VENDOR_PRESETS: Record<string, { label: string; baseUrl: string; mo
   custom: { label: "自定义", baseUrl: "", models: [] },
 };
 
-export type LayoutBackend = "ggml" | "v4";
-
 interface Props {
   open: boolean;
   onClose: () => void;
   /* general */
-  layoutBackend: LayoutBackend;
-  onLayoutBackendChange: (v: LayoutBackend) => void;
-  ggmlModelPath: string;
-  ggmlLoaded: boolean;
-  ggmlUsingCuda: boolean;
-  v4ModelPath: string;
-  v4Loaded: boolean;
+  layoutModelPath: string;
+  layoutLoaded: boolean;
   scoreThreshold: number;
   zoomMode: ZoomMode;
-  onSelectV4Model: () => Promise<void>;
-  onDownloadGgmlModel: () => Promise<boolean>;
-  onDownloadV4Model: () => Promise<boolean>;
+  onSelectLayoutModel: () => Promise<void>;
+  onDownloadLayoutModel: () => Promise<boolean>;
   onScoreThresholdChange: (v: number) => void;
   onZoomModeChange: (v: ZoomMode) => void;
   pdfTextExtractionEnabled: boolean;
@@ -138,12 +130,10 @@ const NAV_ITEMS: { key: SettingsSection; label: string; icon: React.ReactNode }[
 function SettingsDialog(props: Props) {
   const {
     open, onClose,
-    layoutBackend, onLayoutBackendChange,
-    ggmlModelPath, ggmlLoaded, ggmlUsingCuda,
-    v4ModelPath, v4Loaded,
+    layoutModelPath, layoutLoaded,
     scoreThreshold, zoomMode,
-    onSelectV4Model, onScoreThresholdChange, onZoomModeChange,
-    onDownloadGgmlModel, onDownloadV4Model,
+    onSelectLayoutModel, onScoreThresholdChange, onZoomModeChange,
+    onDownloadLayoutModel,
     pdfTextExtractionEnabled, onPdfTextExtractionEnabledChange,
     textFontFamily, onTextFontFamilyChange,
     textFontSize, onTextFontSizeChange,
@@ -296,10 +286,7 @@ function SettingsDialog(props: Props) {
       message: "准备下载...",
       status: "downloading",
     });
-    const ok =
-      layoutBackend === "ggml"
-        ? await onDownloadGgmlModel()
-        : await onDownloadV4Model();
+    const ok = await onDownloadLayoutModel();
     setLayoutDownload(prev => ({
       ...prev,
       downloading: false,
@@ -307,7 +294,7 @@ function SettingsDialog(props: Props) {
       message: ok ? "布局模型下载完成" : "布局模型下载失败，请检查网络或日志",
       status: ok ? "completed" : "error",
     }));
-  }, [layoutBackend, onDownloadGgmlModel, onDownloadV4Model]);
+  }, [onDownloadLayoutModel]);
 
   const handleFetchModels = useCallback(async () => {
     if (!llmSettings.baseUrl || !currentApiKey) {
@@ -401,57 +388,20 @@ function SettingsDialog(props: Props) {
                 <div className="sf-group">
                   <div className="sf-row">
                     <div className="sf-label">
-                      <Text weight="semibold">布局分析引擎</Text>
+                      <Text weight="semibold">布局分析模型</Text>
                       <Text size={100} className="settings-hint">
-                        {layoutBackend === "ggml"
-                          ? ggmlLoaded
-                            ? ggmlUsingCuda ? "✅ GGML 已加载（CUDA）" : "⚠ GGML 已加载（CPU 回退，较慢）"
-                            : "未加载"
-                          : v4Loaded
-                            ? "✅ 原生 Rust 已加载"
-                            : v4ModelPath ? "⚠ 加载失败" : "未选择"}
+                        {layoutLoaded
+                          ? "✅ 已加载"
+                          : layoutModelPath ? "⚠ 加载失败" : "未选择"}
                       </Text>
                     </div>
                     <div className="sf-control compact">
-                      <Dropdown
-                        value={
-                          layoutBackend === "ggml"
-                            ? "V3 · GGML（GPU 加速）"
-                            : "原生 Rust（V3 / V4 自适应）"
-                        }
-                        selectedOptions={[layoutBackend]}
-                        onOptionSelect={(_, d) => {
-                          const v = d.optionValue as LayoutBackend | undefined;
-                          if (v) onLayoutBackendChange(v);
-                        }}
-                        className="settings-dropdown"
-                        size="small"
-                      >
-                        <Option key="ggml" value="ggml">V3 · GGML（GPU 加速）</Option>
-                        <Option key="v4" value="v4">原生 Rust（V3 / V4 自适应）</Option>
-                      </Dropdown>
-                    </div>
-                  </div>
-                  <div className="sf-row">
-                    <div className="sf-label">
-                      <Text size={100} className="settings-hint">
-                        {layoutBackend === "ggml"
-                          ? ggmlModelPath || "model/PP-DocLayoutV3-f32.gguf"
-                          : v4ModelPath || "model/PP-DocLayoutV4-f32.gguf"}
-                      </Text>
-                      <Text size={100} className="settings-hint">
-                        原生引擎自适应 V3 / V4 权重，支持 .gguf、.safetensors、.onnx
-                      </Text>
-                    </div>
-                    <div className="sf-control compact">
-                      {layoutBackend === "v4" && (
-                        <Input
-                          value={v4ModelPath || ""}
-                          readOnly
-                          placeholder="未选择模型"
-                          className="settings-input-flex"
-                        />
-                      )}
+                      <Input
+                        value={layoutModelPath || ""}
+                        readOnly
+                        placeholder="未选择模型"
+                        className="settings-input-flex"
+                      />
                       <Button
                         appearance="primary"
                         size="small"
@@ -460,11 +410,12 @@ function SettingsDialog(props: Props) {
                       >
                         {layoutDownload.downloading ? "下载中..." : "下载模型"}
                       </Button>
-                      {layoutBackend === "v4" && (
-                        <Button appearance="subtle" size="small" onClick={() => void onSelectV4Model()}>选择</Button>
-                      )}
+                      <Button appearance="subtle" size="small" onClick={() => void onSelectLayoutModel()}>选择</Button>
                     </div>
                   </div>
+                  <Text size={100} className="settings-hint">
+                    支持 PP-DocLayout V3 / V4 的 .gguf、.safetensors、.onnx 权重，加载时自动识别版本并选择 CUDA / CPU 推理后端
+                  </Text>
                   {layoutDownload.status !== "idle" && (
                     <div className="settings-progress-header">
                       <Text weight="semibold" size={200}>

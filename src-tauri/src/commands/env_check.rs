@@ -38,7 +38,7 @@ fn probe() -> AcceleratorInfo {
     let info = AcceleratorInfo {
         gpu_names,
         nvidia_gpu,
-        cuda: crate::ppdl_ffi::cuda_available(),
+        cuda: crate::ppdl_gpu::cuda_available(),
         nvrtc: nvrtc_status().0,
         cuda_toolkit: cuda_toolkit_dir(),
         cuda_download_url: "https://developer.nvidia.com/cuda-downloads".to_string(),
