@@ -45,13 +45,6 @@ impl NativeOcr {
         }
     }
 
-    pub fn engine_name(&self) -> &'static str {
-        match self {
-            Self::Glm(_) | Self::Dots(_) => "rust_cuda",
-            Self::Paddle(_) => "paddle_rust",
-        }
-    }
-
     /// Upload the weights ahead of the first crop. Only the GLM engine exposes an explicit preload;
     /// the other two load on their first inference.
     pub fn preload(&mut self, model_root: &Path) -> Result<()> {

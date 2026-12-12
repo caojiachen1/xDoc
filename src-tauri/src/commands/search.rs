@@ -374,7 +374,7 @@ pub(crate) fn run_ocr_for_index(
     region_index: u32,
 ) -> Result<String, String> {
     match engine {
-        OcrEngine::RustCuda | OcrEngine::PaddleRust => {
+        OcrEngine::RustCuda => {
             let temp_path = super::ocr::unique_temp_path(
                 &format!("xdoc_ocr_index_p{page_index}_r{region_index}"),
                 "png",

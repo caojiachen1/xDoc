@@ -28,7 +28,7 @@
     {
       "label": "PaddleOCR-VL 1.6 (百度飞桨, 0.9B)",
       "id": "paddleocr-vl-1.6",
-      "engine": "paddle_rust",
+      "engine": "rust_cuda",
       "repo_id": "PaddlePaddle/PaddleOCR-VL-1.6-GGUF",
       "text_model_q8": "PaddleOCR-VL-1.6-GGUF.gguf",
       "text_model_f16": null,
@@ -47,7 +47,7 @@
     {
       "label": "PaddleOCR-VL 1.8 (百度飞桨, 0.9B)",
       "id": "paddleocr-vl-1.8",
-      "engine": "paddle_rust",
+      "engine": "rust_cuda",
       "aliases": [
         "paddleocr-vl-1.8-rust-cuda"
       ],

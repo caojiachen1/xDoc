@@ -311,7 +311,7 @@ pub(crate) async fn run_ocr_region(
     let cropped = image.crop_imm(cx.0, cx.1, crop_w, crop_h);
 
     let text = match engine {
-        OcrEngine::RustCuda | OcrEngine::PaddleRust => {
+        OcrEngine::RustCuda => {
             run_native_ocr(&app, &state, &model_id, &model_root, &cropped, request_id.as_deref())?
         }
         OcrEngine::Ppocrv6 => run_ppocrv6_ocr(&app, &state, &model_id, &model_root, &cropped, request_id.as_deref())?,

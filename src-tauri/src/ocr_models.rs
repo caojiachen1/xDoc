@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OcrEngine {
+    /// The VLM family — GLM-OCR, PaddleOCR-VL and dots.ocr all run through one code path.
     RustCuda,
-    PaddleRust,
     Ppocrv6,
 }
 
@@ -26,9 +26,7 @@ impl OcrEngine {
     /// Value surfaced to the frontend in `OcrModelInfo.engine`.
     pub fn as_str(self) -> &'static str {
         match self {
-
             Self::RustCuda => "rust_cuda",
-            Self::PaddleRust => "paddle_rust",
             Self::Ppocrv6 => "ppocrv6",
         }
     }
@@ -36,7 +34,7 @@ impl OcrEngine {
     /// Engines that need an NVIDIA device.
     #[allow(dead_code)]
     pub fn is_native(self) -> bool {
-        matches!(self, Self::RustCuda | Self::PaddleRust)
+        matches!(self, Self::RustCuda)
     }
 }
 
@@ -45,8 +43,6 @@ impl std::str::FromStr for OcrEngine {
     /// Unknown engine names fall back to the in-house CUDA engine.
     fn from_str(s: &str) -> Result<Self, ()> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "rust_cuda" | "rust-cuda" | "rustcuda" => Ok(Self::RustCuda),
-            "paddle_rust" | "paddle-rust" | "paddlerust" => Ok(Self::PaddleRust),
             "ppocrv6" => Ok(Self::Ppocrv6),
             _ => Ok(Self::RustCuda),
         }
@@ -60,8 +56,8 @@ impl std::str::FromStr for OcrEngine {
 pub struct OcrModelSpec {
     pub label: &'static str,
     pub id: &'static str,
-    /// Which native backend executes this entry: `rust_cuda` for the GLM engine, `paddle_rust` for
-    /// PaddleOCR-VL. Both are built into the same `ocr-rs` crate.
+    /// Informational tag surfaced to the frontend: which family this entry belongs to. Execution is
+    /// chosen from the model id in `cuda_ocr`.
     pub engine: OcrEngine,
     /// Ids this entry also answers to. A database written by an older build may hold the id of a
     /// retired sibling (`glm-ocr-rust-cuda`), which has to keep resolving to the same weights.
