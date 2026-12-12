@@ -938,9 +938,8 @@ pub(crate) async fn extract_first_page_metadata(
     let ocr_active_engine = ocr_state.active_engine.clone();
     let ocr_active_model_id = ocr_state.active_model_id.clone();
     let ocr_model_root = ocr_state.model_root.clone();
-    let ocr_gguf_backend = ocr_state.gguf_backend.clone();
+    let ocr_native_backend = ocr_state.native_backend.clone();
     let ocr_ppocrv6_backend = ocr_state.ppocrv6_backend.clone();
-    let ocr_rust_cuda_backend = ocr_state.rust_cuda_backend.clone();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<FirstPageMetadata, String> {
         let t0 = std::time::Instant::now();
@@ -1235,9 +1234,8 @@ pub(crate) async fn extract_first_page_metadata(
                                     &ocr_active_model_id.lock().unwrap().clone().unwrap_or_default(),
                                     &ocr_model_root.lock().unwrap().clone().unwrap_or_default(),
                                     &cropped,
-                                    &ocr_gguf_backend,
+                                    &ocr_native_backend,
                                     &ocr_ppocrv6_backend,
-                                    &ocr_rust_cuda_backend,
                                     0, 0,
                                 ) {
                                     Ok(text) => {
@@ -1275,9 +1273,8 @@ pub(crate) async fn extract_first_page_metadata(
                                     &ocr_active_model_id.lock().unwrap().clone().unwrap_or_default(),
                                     &ocr_model_root.lock().unwrap().clone().unwrap_or_default(),
                                     &cropped,
-                                    &ocr_gguf_backend,
+                                    &ocr_native_backend,
                                     &ocr_ppocrv6_backend,
-                                    &ocr_rust_cuda_backend,
                                     0, 1,
                                 ) {
                                     Ok(text) => {
@@ -1304,9 +1301,8 @@ pub(crate) async fn extract_first_page_metadata(
                             &ocr_active_model_id.lock().unwrap().clone().unwrap_or_default(),
                             &ocr_model_root.lock().unwrap().clone().unwrap_or_default(),
                             &image,
-                            &ocr_gguf_backend,
+                            &ocr_native_backend,
                             &ocr_ppocrv6_backend,
-                            &ocr_rust_cuda_backend,
                             0, 2,
                         ) {
                             Ok(text) => {

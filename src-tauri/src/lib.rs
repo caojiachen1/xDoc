@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 #[allow(dead_code)]
-mod gguf_ocr;
 mod cuda_ocr;
 mod ocr_models;
 mod ppocrv6;
@@ -59,8 +58,18 @@ pub fn run() {
     let dll_dir = commands::resolve_dll_dir();
     eprintln!("[init] lib dir resolved to: {}", dll_dir.display());
 
-    // Add the DLL directory to Windows DLL search path so that
-    // llama.dll can find its dependencies (ggml.dll etc.) in the same folder.
+    // The GPU engine resolves its ggml loader DLLs through this variable, and its own fallback only
+    // looks at the process working directory. A Tauri app starts with an unrelated CWD, so hand it
+    // the folder that actually carries those DLLs; without them the engine cannot build its vision
+    // graph and falls back to a slower path.
+    if std::env::var_os("GGML_LIB_DIR").is_none() {
+        let ggml_dir = commands::resolve_ggml_dir().unwrap_or_else(|| dll_dir.clone());
+        eprintln!("[init] ggml dir resolved to: {}", ggml_dir.display());
+        std::env::set_var("GGML_LIB_DIR", &ggml_dir);
+    }
+
+    // Add the DLL directory to the Windows DLL search path. pdfium and the CUDA runtime DLLs
+    // (cudart/cublas) live there, so a bare `Path` lookup from the app folder is not enough.
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -101,10 +110,9 @@ pub fn run() {
             prefetch_tasks: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         })
         .manage(OcrState {
-            gguf_backend: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            rust_cuda_backend: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            native_backend: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ppocrv6_backend: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            active_engine: std::sync::Arc::new(std::sync::Mutex::new(OcrEngine::Gguf)),
+            active_engine: std::sync::Arc::new(std::sync::Mutex::new(OcrEngine::RustCuda)),
             active_model_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
             model_root: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ocr_cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),

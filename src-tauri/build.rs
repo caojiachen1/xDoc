@@ -30,10 +30,15 @@ fn collect_pdfium_source_candidates(manifest_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn find_lib_dir(manifest_dir: &Path) -> Option<PathBuf> {
-    for ancestor in manifest_dir.ancestors().take(8) {
-        let candidate = ancestor.join("lib").join("llama.dll");
-        if candidate.exists() {
-            return Some(ancestor.join("lib"));
+    // Anchor on the DLLs that are still shipped, so a lib/ folder without the old loader still
+    // resolves.
+    const ANCHORS: [&str; 2] = ["pdfium.dll", "ggml.dll"];
+    for anchor in ANCHORS {
+        for ancestor in manifest_dir.ancestors().take(8) {
+            let candidate = ancestor.join("lib").join(anchor);
+            if candidate.exists() {
+                return Some(ancestor.join("lib"));
+            }
         }
     }
     let workspace_lib = manifest_dir.parent()?.join("lib");

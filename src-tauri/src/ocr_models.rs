@@ -14,42 +14,58 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum OcrEngine { Gguf, RustCuda, Ppocrv6 }
+pub enum OcrEngine {
+    RustCuda,
+    PaddleRust,
+    Ppocrv6,
+}
 
-impl Default for OcrEngine { fn default() -> Self { Self::Gguf } }
+impl Default for OcrEngine { fn default() -> Self { Self::RustCuda } }
 
 impl OcrEngine {
     /// Value surfaced to the frontend in `OcrModelInfo.engine`.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Gguf => "gguf",
+
             Self::RustCuda => "rust_cuda",
+            Self::PaddleRust => "paddle_rust",
             Self::Ppocrv6 => "ppocrv6",
         }
+    }
+
+    /// Engines that need an NVIDIA device.
+    #[allow(dead_code)]
+    pub fn is_native(self) -> bool {
+        matches!(self, Self::RustCuda | Self::PaddleRust)
     }
 }
 
 impl std::str::FromStr for OcrEngine {
     type Err = ();
-    /// Unknown engine names fall back to `Gguf` so an older catalog keeps loading.
+    /// Unknown engine names fall back to the in-house CUDA engine.
     fn from_str(s: &str) -> Result<Self, ()> {
         match s.trim().to_ascii_lowercase().as_str() {
             "rust_cuda" | "rust-cuda" | "rustcuda" => Ok(Self::RustCuda),
+            "paddle_rust" | "paddle-rust" | "paddlerust" => Ok(Self::PaddleRust),
             "ppocrv6" => Ok(Self::Ppocrv6),
-            _ => Ok(Self::Gguf),
+            _ => Ok(Self::RustCuda),
         }
     }
 }
 
 // ── Public catalog types (kept with `&'static str` fields for zero-churn consumers) ──
 
+/// One vision-OCR entry. Every entry runs on the in-house CUDA stack.
 #[derive(Debug, Clone, Serialize)]
-pub struct GgufOcrModel {
+pub struct OcrModelSpec {
     pub label: &'static str,
     pub id: &'static str,
-    /// Which runtime executes this entry. Entries sharing a `repo_id` share one model directory,
-    /// so the same weights can be offered by both the llama.cpp and the in-house CUDA engine.
+    /// Which native backend executes this entry: `rust_cuda` for the GLM engine, `paddle_rust` for
+    /// PaddleOCR-VL. Both are built into the same `ocr-rs` crate.
     pub engine: OcrEngine,
+    /// Ids this entry also answers to. A database written by an older build may hold the id of a
+    /// retired sibling (`glm-ocr-rust-cuda`), which has to keep resolving to the same weights.
+    pub aliases: &'static [&'static str],
     pub repo_id: &'static str,
     pub text_model_q8: &'static str,
     pub text_model_f16: Option<&'static str>,
@@ -61,7 +77,8 @@ pub struct GgufOcrModel {
     pub n_ctx: u32,
     pub params: &'static str,
     pub description: &'static str,
-    /// Whether the model performs end-to-end (page-level) document parsing.
+    /// Whether the model performs end-to-end (page-level) document parsing. No shipping entry
+    /// carries this today.
     pub end_to_end: bool,
 }
 
@@ -94,14 +111,16 @@ pub struct Ppocrv6ModelInfo {
 
 #[derive(Deserialize)]
 struct RawCatalog {
-    gguf: Vec<RawGgufModel>,
+    models: Vec<RawModel>,
     ppocrv6: Vec<RawPpocrv6Model>,
 }
 
 #[derive(Deserialize)]
-struct RawGgufModel {
+struct RawModel {
     label: String,
     id: String,
+    #[serde(default)]
+    aliases: Vec<String>,
     #[serde(default)]
     engine: Option<String>,
     repo_id: String,
@@ -139,7 +158,7 @@ struct RawPpocrv6Model {
 const CATALOG_JSON: &str = include_str!("../ocr_models.json");
 
 struct Catalog {
-    gguf: &'static [GgufOcrModel],
+    models: &'static [OcrModelSpec],
     ppocrv6: &'static [Ppocrv6ModelInfo],
 }
 
@@ -157,10 +176,13 @@ fn load_catalog() -> Catalog {
     let raw: RawCatalog = serde_json::from_str(CATALOG_JSON)
         .expect("Failed to parse embedded ocr_models.json — check its syntax");
 
-    let gguf: Vec<GgufOcrModel> = raw.gguf.into_iter().map(|m| GgufOcrModel {
+    let models: Vec<OcrModelSpec> = raw.models.into_iter().map(|m| OcrModelSpec {
         label: leak_str(m.label),
         id: leak_str(m.id),
-        engine: m.engine.as_deref().unwrap_or("gguf").parse().unwrap_or(OcrEngine::Gguf),
+        engine: m.engine.as_deref().unwrap_or("rust_cuda").parse().unwrap_or(OcrEngine::RustCuda),
+        aliases: Box::leak(
+            m.aliases.into_iter().map(leak_str).collect::<Vec<&'static str>>().into_boxed_slice(),
+        ),
         repo_id: leak_str(m.repo_id),
         text_model_q8: leak_str(m.text_model_q8),
         text_model_f16: leak_opt(m.text_model_f16),
@@ -189,7 +211,7 @@ fn load_catalog() -> Catalog {
     }).collect();
 
     Catalog {
-        gguf: Box::leak(gguf.into_boxed_slice()),
+        models: Box::leak(models.into_boxed_slice()),
         ppocrv6: Box::leak(ppocrv6.into_boxed_slice()),
     }
 }
@@ -198,9 +220,9 @@ fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(load_catalog)
 }
 
-/// All GGUF (llama.cpp) OCR models defined in the catalog.
-pub fn gguf_ocr_models() -> &'static [GgufOcrModel] {
-    catalog().gguf
+/// All vision-OCR models defined in the catalog.
+pub fn models() -> &'static [OcrModelSpec] {
+    catalog().models
 }
 
 /// All PP-OCRv6 (ONNX) OCR models defined in the catalog.
@@ -210,10 +232,13 @@ pub fn ppocrv6_models() -> &'static [Ppocrv6ModelInfo] {
 
 // ── Lookups ──────────────────────────────────────────────────────────────
 
-pub fn find_gguf_model(id: &str) -> Option<&'static GgufOcrModel> {
-    gguf_ocr_models().iter().find(|m| m.id == id)
+/// Resolve an id, including the aliases an entry also answers to. A stored selection has to keep
+/// resolving to the same weights.
+pub fn find_model(id: &str) -> Option<&'static OcrModelSpec> {
+    models().iter().find(|m| m.id == id || m.aliases.contains(&id))
 }
 
+#[allow(dead_code)]
 pub fn find_ppocrv6_model(size: Ppocrv6Size) -> &'static Ppocrv6ModelInfo {
     let models = ppocrv6_models();
     models.iter().find(|m| m.size == size).unwrap_or(&models[0])
@@ -223,8 +248,13 @@ pub fn find_ppocrv6_model_by_id(id: &str) -> Option<&'static Ppocrv6ModelInfo> {
     ppocrv6_models().iter().find(|m| m.id == id)
 }
 
+#[allow(dead_code)]
 pub fn all_ocr_model_ids() -> Vec<&'static str> {
-    let mut ids: Vec<&'static str> = gguf_ocr_models().iter().map(|m| m.id).collect();
+    let mut ids: Vec<&'static str> = Vec::new();
+    for m in models() {
+        ids.push(m.id);
+        ids.extend(m.aliases.iter().copied());
+    }
     ids.extend(ppocrv6_models().iter().map(|m| m.id));
     ids
 }

@@ -319,7 +319,7 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
   const selectedOcrModel = ocrModelList.find(
     (m) => m.id === ocrModelId || m.aliases?.includes(ocrModelId)
   );
-  const ggufModels = ocrModelList.filter((m) => m.engine !== "ppocrv6");
+  const ocrModels = ocrModelList.filter((m) => m.engine !== "ppocrv6");
   const ppocrModels = ocrModelList.filter((m) => m.engine === "ppocrv6");
 
   return (
@@ -406,7 +406,7 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
               gap: 6,
             }}
           >
-            <Text weight="semibold">缺少 CUDA Toolkit（NVRTC），原生 Rust CUDA 后端不可用</Text>
+            <Text weight="semibold">缺少 CUDA Toolkit（NVRTC），视觉 OCR 不可用</Text>
             <Text size={200} style={{ color: "gray" }}>
               已检测到 {accelerator.gpu_names.join(" / ")} 与 CUDA 驱动，但未找到 NVRTC 运行时。
               布局分析会先用 AVX-512 CPU 执行；安装 CUDA Toolkit 12 或 13 后即可启用 CUDA 后端。
@@ -528,12 +528,12 @@ export default function EnvironmentCheck({ onAllChecksPassed }: Props) {
                       style={{ width: "100%", marginTop: 4 }}
                       size="small"
                     >
-                      {ggufModels.length > 0 ? (
+                      {ocrModels.length > 0 ? (
                         <>
-                          <Option key="__gguf_header" value="" text="" disabled>
-                            <Text weight="semibold" size={100}>── GGUF 模型 (llama.cpp / rust-cuda) ──</Text>
+                          <Option key="__ocr_header" value="" text="" disabled>
+                            <Text weight="semibold" size={100}>── 视觉 OCR 模型 ──</Text>
                           </Option>
-                          {ggufModels.map((m) => (
+                          {ocrModels.map((m) => (
                             <Option key={m.id} value={m.id} text={m.label} disabled={m.available === false}>
                               {m.label} {m.params && <Text size={100} style={{ color: "gray" }}>({m.params})</Text>}{" "}
                               {m.available === false ? "（需要 NVIDIA GPU）" : m.downloaded ? "✅" : ""}

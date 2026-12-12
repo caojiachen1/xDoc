@@ -688,8 +688,8 @@ function SettingsDialog(props: Props) {
                       >
                         {ocrModelList.length > 0 ? (
                           <>
-                            <Option key="__gguf_header" value="" text="── GGUF ──" disabled>
-                              <Text weight="semibold" size={100}>── GGUF 模型 (llama.cpp / rust-cuda) ──</Text>
+                            <Option key="__ocr_header" value="" text="── 视觉 OCR ──" disabled>
+                              <Text weight="semibold" size={100}>── 视觉 OCR 模型 ──</Text>
                             </Option>
                             {ocrModelList.filter(m => m.engine !== "ppocrv6").map(m => (
                               <Option key={m.id} value={m.id} text={m.label} disabled={m.available === false}>

@@ -69,7 +69,7 @@ export function useSettings(environmentReady: boolean) {
   const [ocrModelPath, setOcrModelPath] = useState("");
   const [ocrModelId, setOcrModelId] = useState("glm-ocr");
 
-  // Without an NVIDIA adapter the OCR engines (llama.cpp, ORT CUDA) drop to
+  // Without an NVIDIA adapter the OCR engines (native CUDA, ORT) drop to
   // CPU at minutes per page, so OCR starts disabled on such machines. An
   // explicit toggle wins: `ocr.userSet` records that the user made the call.
   useEffect(() => {

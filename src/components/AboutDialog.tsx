@@ -51,7 +51,7 @@ const TECH_STACK: { category: string; items: string[] }[] = [
   { category: "前端", items: ["React 19", "TypeScript", "Vite"] },
   { category: "UI 组件", items: ["Fluent UI React v9", "Lucide Icons"] },
   { category: "PDF 渲染", items: ["PDF.js (pdfjs-dist)", "PDFium (原生)"] },
-  { category: "AI / ML", items: ["llama.cpp (GGUF)", "ONNX Runtime", "GLM-OCR"] },
+  { category: "AI / ML", items: ["CUDA", "ONNX Runtime", "GLM-OCR"] },
   { category: "学术解析", items: ["GROBID", "CrossRef API"] },
   { category: "数据存储", items: ["SQLite (rusqlite)", "localStorage"] },
 ];

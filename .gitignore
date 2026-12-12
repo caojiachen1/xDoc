@@ -43,3 +43,6 @@ lib/
 !OCR_MODEL_GUIDE.md
 # ZCode tool config
 .zcodeignore
+
+# Local-only backups; never committed.
+archive/

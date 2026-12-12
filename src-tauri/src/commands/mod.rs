@@ -453,17 +453,57 @@ pub(crate) fn copy_from_cache(
     Err(format!("在缓存中未找到文件: {}", filename))
 }
 
+/// Folder holding the ggml loader DLLs the GPU engine links against at runtime.
+///
+/// `resolve_dll_dir` is anchored on pdfium, which the build stages beside the executable, while the
+/// ggml DLLs only ever live in a `lib/` folder (source tree or install). Handing the engine the
+/// pdfium folder would leave the engine without its vision graph, so this resolver insists on the
+/// DLLs themselves.
+pub(crate) fn resolve_ggml_dir() -> Option<PathBuf> {
+    const NEEDED: [&str; 2] = ["ggml-base.dll", "ggml-cuda.dll"];
+    let ok = |d: &Path| NEEDED.iter().all(|n| d.join(n).exists());
+
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for ancestor in dir.ancestors().take(6) {
+                if ok(ancestor) {
+                    return Some(ancestor.to_path_buf());
+                }
+                let sub = ancestor.join("lib");
+                if ok(&sub) {
+                    return Some(sub);
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        if ok(&cwd) {
+            return Some(cwd.clone());
+        }
+        let sub = cwd.join("lib");
+        if ok(&sub) {
+            return Some(sub);
+        }
+    }
+    None
+}
+
 pub(crate) fn resolve_dll_dir() -> PathBuf {
+    // Anchored on the DLLs that actually load at runtime.
+    const ANCHORS: [&str; 2] = ["pdfium.dll", "cudart64_13.dll"];
     if let Ok(exe) = env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            let bundled = exe_dir.join("llama.dll");
-            if bundled.exists() {
-                return exe_dir.to_path_buf();
+            for anchor in ANCHORS {
+                if exe_dir.join(anchor).exists() {
+                    return exe_dir.to_path_buf();
+                }
             }
-            for ancestor in exe_dir.ancestors() {
-                let candidate = ancestor.join("lib").join("llama.dll");
-                if candidate.exists() {
-                    return ancestor.join("lib");
+            for anchor in ANCHORS {
+                for ancestor in exe_dir.ancestors() {
+                    let candidate = ancestor.join("lib").join(anchor);
+                    if candidate.exists() {
+                        return ancestor.join("lib");
+                    }
                 }
             }
         }
