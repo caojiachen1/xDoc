@@ -192,19 +192,16 @@ pub(crate) fn load_ocr_engine(
     }
 
     // Only one engine stays resident: each one holds a full copy of its weights in VRAM, and a
-    // 16 GB card cannot afford two of them plus the KV cache.
-    //
-    // A resident engine also pins the thread-local ggml context it was built against, so swapping to
-    // a model with a different width in the same process corrupts the next tower run. Until that is
-    // fixed engine-side, a switch is refused with a message the user can act on instead of a crash.
-    if let Some(current) = state.active_model_id.lock().unwrap().clone() {
-        if current != cfg.id {
-            return Err(format!(
-                "已加载 “{current}”，同一进程内暂不支持切换模型，请重启应用后再选择 “{}”。",
-                cfg.id
-            ));
+    // 16 GB card cannot afford two of them plus the KV cache. The old engine is released before the
+    // next one is built, so its weight arena and captured graphs are gone by the time the new
+    // tower allocates.
+    {
+        let mut slot = state.native_backend.lock().unwrap();
+        if slot.is_some() {
+            *slot = None;
         }
     }
+    *state.active_model_id.lock().unwrap() = None;
 
     let backend = NativeOcr::for_model(cfg.id)
         .ok_or_else(|| format!("模型 “{}” 没有可用的推理后端", cfg.label))?;

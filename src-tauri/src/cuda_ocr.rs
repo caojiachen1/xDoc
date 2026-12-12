@@ -109,8 +109,18 @@ mod smoke {
         }
     }
 
-    fn model_root(repo_dir: &str) -> PathBuf {
-        PathBuf::from(std::env::var("XDOC_OCR_MODELS").expect("set XDOC_OCR_MODELS"))
+    /// Free VRAM after the previous engine went away: what tells a leak apart from a slow load.
+    fn vram_note() -> String {
+        std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=memory.used", "--format=csv,noheader"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn model_root(repo_dir: &str) -> PathBuf {        PathBuf::from(std::env::var("XDOC_OCR_MODELS").expect("set XDOC_OCR_MODELS"))
             .join(repo_dir)
     }
 
@@ -133,8 +143,10 @@ mod smoke {
         for (id, dir, want) in cases {
             // `XDOC_OCR_ONLY=<substring>` narrows the run to one model, which is how a failure is
             // told apart from state left behind by the previously loaded engine.
+            // `XDOC_OCR_ONLY` takes a comma separated list of substrings so any pair can be tried.
             if let Ok(only) = std::env::var("XDOC_OCR_ONLY") {
-                if !id.contains(&only) {
+                let keep = only.split(',').any(|o| !o.is_empty() && id.contains(o.trim()));
+                if !keep {
                     continue;
                 }
             }
@@ -162,6 +174,6 @@ mod smoke {
                 assert_eq!(chars, want, "{id}: text length drifted from the reference run");
                 assert_eq!(streamed, res.text, "{id}: streamed text != final text");
             }
-        }
+            eprintln!("[smoke] after {id}: {}", vram_note());        }
     }
 }

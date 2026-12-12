@@ -58,5 +58,7 @@ pptx2html-core = { git = "https://github.com/kim62210/pptx2html-turbo" }
 ppdoclayout-cuda = { git = "https://github.com/caojiachen1/ppdoclayout-ggml" }
 # Rust-native CUDA GLM-OCR engine, linked in-process so the weights stay resident between crops.
 # Pinned to a revision so the OCR numerics do not drift under the app between builds.
-ocr_engine = { git = "https://github.com/caojiachen1/ocr-rs.git", rev = "3303ea4", default-features = false, features = ["rust-cuda"] }
+ocr_engine = { git = "https://github.com/caojiachen1/ocr-rs.git", rev = "d7fde7a", default-features = false, features = ["rust-cuda"] }
+
+
 

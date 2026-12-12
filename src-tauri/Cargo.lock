@@ -3988,7 +3988,7 @@ dependencies = [
 [[package]]
 name = "ocr_engine"
 version = "0.1.0"
-source = "git+https://github.com/caojiachen1/ocr-rs.git?rev=3303ea4#3303ea40bb688e469e201f7b0950722676e3b7b4"
+source = "git+https://github.com/caojiachen1/ocr-rs.git?rev=d7fde7a#d7fde7ae9aa17ba3a5277e934f809c7844db814b"
 dependencies = [
  "anyhow",
  "candle-core",
