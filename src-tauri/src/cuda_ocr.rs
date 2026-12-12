@@ -174,6 +174,11 @@ mod smoke {
                 assert_eq!(chars, want, "{id}: text length drifted from the reference run");
                 assert_eq!(streamed, res.text, "{id}: streamed text != final text");
             }
-            eprintln!("[smoke] after {id}: {}", vram_note());        }
+            eprintln!("[smoke] after {id}: {}", vram_note());
+            // Release the whole CUDA backend, the way a model switch does, and show what the card
+            // holds afterwards: the point of the switch path is that this returns to the idle figure.
+            let freed = ocr_engine::engine::gpu::mm_ref::MmRef::teardown();
+            eprintln!("[smoke]   released backend={freed}: {}", vram_note());
+        }
     }
 }

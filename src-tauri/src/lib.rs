@@ -235,6 +235,13 @@ pub fn run() {
             plugin_host::plugin_write_file,
             plugin_host::plugin_read_file,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            // The engine frees its CUDA backend when the last model handle goes away; at shutdown the
+            // driver is already tearing the primary context down, so tell it to leave that one alone.
+            if let tauri::RunEvent::Exit = event {
+                ocr_engine::engine::gpu::mm_ref::mark_exiting();
+            }
+        });
 }
